@@ -668,24 +668,26 @@ internal func getIOName(_ entry: io_registry_entry_t) -> String? {
 //
 internal func convertCFDataToArr(_ data: CFData, _ isM4: Bool = false) -> [Int32] {
     let length = CFDataGetLength(data)
+    guard length >= 4 else { return [] }
     var bytes = [UInt8](repeating: 0, count: length)
     CFDataGetBytes(data, CFRange(location: 0, length: length), &bytes)
     
-    var multiplier: UInt32 = 1000 * 1000
-    if isM4 {
-        multiplier = 1000
+    var rawValues: [UInt32] = []
+    rawValues.reserveCapacity(bytes.count / 8)
+    for offset in stride(from: 0, to: bytes.count, by: 8) {
+        guard offset + 4 <= bytes.count else { break }
+        let v = UInt32(bytes[offset])
+            | UInt32(bytes[offset + 1]) << 8
+            | UInt32(bytes[offset + 2]) << 16
+            | UInt32(bytes[offset + 3]) << 24
+        rawValues.append(v)
     }
     
-    var arr: [Int32] = []
-    var chunks = stride(from: 0, to: bytes.count, by: 8).map { Array(bytes[$0..<min($0 + 8, bytes.count)])}
-    for chunk in chunks {
-        let v = UInt32(chunk[0]) | UInt32(chunk[1]) << 8 | UInt32(chunk[2]) << 16 | UInt32(chunk[3]) << 24
-        arr.append(Int32(v / multiplier))
-    }
-    bytes.removeAll()
-    chunks.removeAll()
+    let maxRaw = rawValues.max() ?? 0
+    // M1-M3 store Hz (~600_000_000...4_056_000_000); M4+ store kHz (~600_000...5_000_000).
+    let multiplier: UInt32 = (isM4 || (maxRaw > 0 && maxRaw < 100_000_000)) ? 1000 : 1_000_000
     
-    return arr
+    return rawValues.map { Int32($0 / multiplier) }
 }
 //
 //public class ColorView: NSView {

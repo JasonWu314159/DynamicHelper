@@ -31,6 +31,8 @@ struct IslandView: View {
     @State private var resizeCompletionWorkItem: DispatchWorkItem? = nil
     @State private var dragPollWorkItem: DispatchWorkItem? = nil
     @State private var pendingTargetType: IslandTypeManager.IslandType? = nil
+    @State private var isContextMenuOpen: Bool = false
+    @State private var menuCloseCheckWorkItem: DispatchWorkItem? = nil
     
 
     var body: some View {
@@ -140,7 +142,24 @@ struct IslandView: View {
                     resizeCompletionWorkItem = nil
                     dragPollWorkItem?.cancel()
                     dragPollWorkItem = nil
+                    menuCloseCheckWorkItem?.cancel()
+                    menuCloseCheckWorkItem = nil
                     pendingTargetType = nil
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+                    menuCloseCheckWorkItem?.cancel()
+                    menuCloseCheckWorkItem = nil
+                    isContextMenuOpen = true
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+                    isContextMenuOpen = false
+                    menuCloseCheckWorkItem?.cancel()
+                    let work = DispatchWorkItem {
+                        guard !isContextMenuOpen, !island.isLock, !hoverState.isDragger else { return }
+                        onHoverEvent(nil)
+                    }
+                    menuCloseCheckWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
                 }
                 .onChange(of: frontAppMonitor.isFrontAppGame) { _, _ in
                     evaluateBackgroundModes()
@@ -168,7 +187,7 @@ struct IslandView: View {
                 }
                 .onHover { hovering in
                     if(hoverState.isDragger){return}
-                    if(island.isLock && !hovering){return}
+                    if((island.isLock || isContextMenuOpen) && !hovering){return}
                     onHoverEvent(hovering)
                     hoverState.isHovering = hovering
                 }

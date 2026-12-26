@@ -42,6 +42,11 @@ public struct CPU_Frequency: Codable {
     }
 }
 
+public struct CPU_Telemetry {
+    var frequency: CPU_Frequency? = nil
+    var cpuPowerWatts: Double? = nil
+}
+
 public struct CPU_Limit: Codable {
     var scheduler: Int = 0
     var cpus: Int = 0
@@ -262,7 +267,7 @@ public class TemperatureReader {
 }
 
 // inspired by https://github.com/shank03/StatsBar/blob/e175aa71c914ce882ce2e90163f3eb18262a8e25/StatsBar/Service/IOReport.swift
-public class FrequencyReader{
+public final class FrequencyReader: @unchecked Sendable {
     static let shared = FrequencyReader()
     
     private var eCoreFreqs: [Int32] = []
@@ -274,15 +279,12 @@ public class FrequencyReader{
     private var subscription: IOReportSubscriptionRef? = nil
     private var prev: (samples: CFDictionary, time: TimeInterval)? = nil
     
-    private let measurementCount: Int = 4
-    private let isReadingQueue = DispatchQueue(label: "com.example.isReadingQueue")
-    private var CPUFrequency:CPU_Frequency = CPU_Frequency()
-    
-    private var _isReading: Bool = false
-    private var isReading: Bool {
-        get { self.isReadingQueue.sync { self._isReading } }
-        set { self.isReadingQueue.sync { self._isReading = newValue } }
-    }
+    private let lock = NSLock()
+    private var lastFrequency: CPU_Frequency? = nil
+    private var lastPowerWatts: Double? = nil
+    private var ioReportZeroEnergyStreak: Int = 0
+    private var ioReportLiveEnergyStreak: Int = 0
+    private var isIOReportEnergyGated: Bool = false
     
     private struct IOSample {
         let group: String
@@ -292,7 +294,7 @@ public class FrequencyReader{
         let delta: CFDictionary
     }
     
-    init(){
+    init() {
         setup()
     }
     
@@ -302,64 +304,219 @@ public class FrequencyReader{
         self.eCoreCount = Double(SystemKit.shared.device.info.cpu?.eCores ?? 0)
         self.pCoreCount = Double(SystemKit.shared.device.info.cpu?.pCores ?? 0)
         self.channels = self.getChannels()
-        var dict: Unmanaged<CFMutableDictionary>?
-        self.subscription = IOReportCreateSubscription(nil, self.channels, &dict, 0, nil)
-        dict?.release()
+        if let ch = self.channels {
+            var dict: Unmanaged<CFMutableDictionary>?
+            self.subscription = IOReportCreateSubscription(nil, ch, &dict, 0, nil)
+            dict?.release()
+        }
     }
     
-    public func read() async -> CPU_Frequency? {
-        guard !self.isReading, !self.eCoreFreqs.isEmpty && !self.pCoreFreqs.isEmpty, self.channels != nil, self.subscription != nil else { return nil }
-        self.isReading = true
-        let minECoreFreq = Double(self.eCoreFreqs.min() ?? 0)
-        let minPCoreFreq = Double(self.pCoreFreqs.min() ?? 0)
+    /// Synchronously reads real-time CPU frequency (MHz) and CPU package power (Watts).
+    /// Call from a background queue (e.g. CPUDetailQueue). On the first sample or after a long pause,
+    /// performs a brief 150ms delta measurement so the UI displays valid metrics immediately.
+    public func readTelemetry(cpuLoad: CPU_Load? = nil) -> CPU_Telemetry {
+        lock.lock()
+        defer { lock.unlock() }
         
-        Task {
-            var eCores: [Double] = []
-            var pCores: [Double] = []
-            let samplesList = await self.getSamples()
+        var freqResult: CPU_Frequency? = nil
+        var powerResult: Double? = nil
+        
+        if self.channels != nil, self.subscription != nil, let firstSample = self.getSample() {
+            let baseline: (samples: CFDictionary, time: TimeInterval)
+            let current: (samples: CFDictionary, time: TimeInterval)
             
-            for (samples, _) in samplesList {
-                var eCore: [Double] = []
-                var pCore: [Double] = []
-                for sample in samples {
-                    guard sample.group == "CPU Stats" else { continue }
-                    if sample.channel.starts(with: "ECPU") {
-                        eCore.append(self.calculateFrequencies(dict: sample.delta, freqs: self.eCoreFreqs))
+            if let existing = self.prev,
+               firstSample.time - existing.time >= 0.12,
+               firstSample.time - existing.time <= 4.0 {
+                baseline = existing
+                current = firstSample
+            } else {
+                baseline = firstSample
+                Thread.sleep(forTimeInterval: 0.15)
+                current = self.getSample() ?? firstSample
+            }
+            
+            self.prev = current
+            let elapsed = current.time - baseline.time
+            
+            if elapsed > 0.02,
+               let diffCF = IOReportCreateSamplesDelta(baseline.samples, current.samples, nil) {
+                let diff = diffCF.takeRetainedValue()
+                let samples = self.collectIOSamples(data: diff)
+                
+                // 1. CPU Frequency (Apple Silicon DVFS residency)
+                if !self.eCoreFreqs.isEmpty || !self.pCoreFreqs.isEmpty {
+                    let minECoreFreq = Double(self.eCoreFreqs.min() ?? 0)
+                    let minPCoreFreq = Double(self.pCoreFreqs.min() ?? 0)
+                    
+                    var coreE: [Double] = []
+                    var coreP: [Double] = []
+                    var complexE: [Double] = []
+                    var complexP: [Double] = []
+                    
+                    for sample in samples where sample.group == "CPU Stats" {
+                        if sample.subGroup == "CPU Core Performance States" {
+                            if sample.channel.hasPrefix("ECPU") {
+                                coreE.append(self.calculateFrequencies(dict: sample.delta, freqs: self.eCoreFreqs))
+                            } else if sample.channel.hasPrefix("PCPU") {
+                                coreP.append(self.calculateFrequencies(dict: sample.delta, freqs: self.pCoreFreqs))
+                            }
+                        } else if sample.subGroup == "CPU Complex Performance States" {
+                            if sample.channel.hasPrefix("ECPU") {
+                                complexE.append(self.calculateFrequencies(dict: sample.delta, freqs: self.eCoreFreqs))
+                            } else if sample.channel.hasPrefix("PCPU") {
+                                complexP.append(self.calculateFrequencies(dict: sample.delta, freqs: self.pCoreFreqs))
+                            }
+                        }
                     }
-                    if sample.channel.starts(with: "PCPU") {
-                        pCore.append(self.calculateFrequencies(dict: sample.delta, freqs: self.pCoreFreqs))
+                    
+                    let chosenE = coreE.isEmpty ? complexE : coreE
+                    let chosenP = coreP.isEmpty ? complexP : coreP
+                    
+                    let activeE = chosenE.filter { $0 > 0 }
+                    let activeP = chosenP.filter { $0 > 0 }
+                    
+                    let eFreq: Double = activeE.isEmpty
+                        ? minECoreFreq
+                        : max(activeE.reduce(0, +) / Double(activeE.count), minECoreFreq)
+                    let pFreq: Double = activeP.isEmpty
+                        ? minPCoreFreq
+                        : max(activeP.reduce(0, +) / Double(activeP.count), minPCoreFreq)
+                    
+                    let eCount = max(self.eCoreCount, Double(chosenE.count))
+                    let pCount = max(self.pCoreCount, Double(chosenP.count))
+                    
+                    let overallFreq: Double
+                    if eFreq > 0 && pFreq > 0 {
+                        if let load = cpuLoad,
+                           let eUsage = load.usageECores,
+                           let pUsage = load.usagePCores,
+                           eUsage.isFinite, pUsage.isFinite {
+                            let eW = max(0, eUsage) * max(1, eCount)
+                            let pW = max(0, pUsage) * max(1, pCount)
+                            if eW + pW > 0.05 {
+                                overallFreq = (eFreq * eW + pFreq * pW) / (eW + pW)
+                            } else {
+                                overallFreq = (eFreq * eCount + pFreq * pCount) / max(1, eCount + pCount)
+                            }
+                        } else {
+                            overallFreq = (eFreq * eCount + pFreq * pCount) / max(1, eCount + pCount)
+                        }
+                    } else {
+                        overallFreq = max(eFreq, pFreq)
+                    }
+                    
+                    if overallFreq > 0 {
+                        freqResult = CPU_Frequency(value: overallFreq, eCore: eFreq, pCore: pFreq)
+                        self.lastFrequency = freqResult
                     }
                 }
                 
-                let eCoresAvgFreq: Double = eCore.isEmpty ? 0 : (eCore.reduce(0.0, { $0 + $1 }) / Double(eCore.count))
-                let pCoresAvgFreq: Double = pCore.isEmpty ? 0 : (pCore.reduce(0.0, { $0 + $1 }) / Double(pCore.count))
-                eCores.append(max(eCoresAvgFreq, minECoreFreq))
-                pCores.append(max(pCoresAvgFreq, minPCoreFreq))
+                // 2. CPU Power (Apple Silicon IOReport Energy Model -> Watts)
+                var cpuEnergyJoules: Double = 0
+                var foundCPUEnergy = false
+                for sample in samples where sample.group == "Energy Model" {
+                    if sample.channel.hasSuffix("CPU Energy") {
+                        let raw = Double(IOReportSimpleGetIntegerValue(sample.delta, 0))
+                        let joules = self.energyToJoules(raw, unit: sample.unit)
+                        if joules >= 0 {
+                            cpuEnergyJoules += joules
+                            foundCPUEnergy = true
+                        }
+                    }
+                }
+                if foundCPUEnergy {
+                    let watts = cpuEnergyJoules / elapsed
+                    if watts.isFinite && watts > 0.01 && watts < 300 {
+                        self.ioReportZeroEnergyStreak = 0
+                        self.ioReportLiveEnergyStreak += 1
+                        // 若曾偵測到系統閘控（如新版 macOS PMGR Energy Model 凍結），需連續 2 次有效更新才採用，
+                        // 避免背景偶發 catch-up flush 造成單次異常高瓦數尖峰。
+                        if !self.isIOReportEnergyGated || self.ioReportLiveEnergyStreak >= 2 {
+                            self.isIOReportEnergyGated = false
+                            powerResult = watts
+                            self.lastPowerWatts = watts
+                        }
+                    } else if cpuEnergyJoules == 0 {
+                        self.ioReportLiveEnergyStreak = 0
+                        self.ioReportZeroEnergyStreak += 1
+                        if self.ioReportZeroEnergyStreak >= 2 {
+                            self.isIOReportEnergyGated = true
+                        }
+                    }
+                }
             }
-            
-            let eFreq: Double = eCores.reduce(0, { $0 + $1 }) / Double(self.measurementCount)
-            let pFreq: Double = pCores.reduce(0, { $0 + $1 }) / Double(self.measurementCount)
-            let value: Double = ((eFreq * self.eCoreCount) + (pFreq * self.pCoreCount)) / (self.eCoreCount + self.pCoreCount)
-            
-            self.CPUFrequency = CPU_Frequency(value: value, eCore: eFreq, pCore: pFreq)
-            self.isReading = false
-            print(self.CPUFrequency)
-            return self.CPUFrequency
+        }
+        
+        // Fallback: Apple Silicon SMC (PHPC/PZC0/PHPS) or Intel SMC when IOReport Energy Model is gated/unavailable
+        if freqResult == nil {
+            freqResult = self.readSysctlNominalFrequency() ?? self.lastFrequency
+        }
+        if powerResult == nil {
+            if let smcPower = self.readSMCCPUPower() {
+                powerResult = smcPower
+                self.lastPowerWatts = smcPower
+            } else {
+                powerResult = self.lastPowerWatts
+            }
+        }
+        
+        return CPU_Telemetry(frequency: freqResult, cpuPowerWatts: powerResult)
+    }
+    
+    public func read() async -> CPU_Frequency? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let telemetry = self.readTelemetry()
+                continuation.resume(returning: telemetry.frequency)
+            }
+        }
+    }
+    
+    private func energyToJoules(_ value: Double, unit: String) -> Double {
+        switch unit.trimmingCharacters(in: .whitespaces) {
+        case "J": return value
+        case "mJ": return value / 1e3
+        case "uJ": return value / 1e6
+        case "nJ": return value / 1e9
+        default: return value.power(unit)
+        }
+    }
+    
+    private func readSysctlNominalFrequency() -> CPU_Frequency? {
+        var freqHz: UInt64 = 0
+        var size = MemoryLayout<UInt64>.size
+        if sysctlbyname("hw.cpufrequency", &freqHz, &size, nil, 0) == 0, freqHz > 0 {
+            let mhz = Double(freqHz) / 1_000_000.0
+            return CPU_Frequency(value: mhz, eCore: 0, pCore: 0)
+        }
+        return nil
+    }
+    
+    private func readSMCCPUPower() -> Double? {
+        // Apple Silicon 優先讀取即時晶片封裝功耗（PHPC 反應最即時，其次為 PZC0/PHPS/PMVC），
+        // Intel 機型則回退至 PCPC/PCPT/PCPR/PCTR/PC0C/PC0R。
+        let keys = ["PHPC", "PZC0", "PHPS", "PMVC", "PCPC", "PCPT", "PCPR", "PCTR", "PC0C", "PC0R"]
+        for key in keys {
+            if let v = SMC.shared.getValue(key), v.isFinite, v > 0.01, v < 300 {
+                return v
+            }
         }
         return nil
     }
     
     private func calculateFrequencies(dict: CFDictionary, freqs: [Int32]) -> Double {
+        guard !freqs.isEmpty else { return 0 }
         let items = self.getResidencies(dict: dict)
         guard let offset = items.firstIndex(where: { $0.0 != "IDLE" && $0.0 != "DOWN" && $0.0 != "OFF" }) else { return 0 }
         let usage = items.dropFirst(offset).reduce(0.0) { $0 + Double($1.f) }
-        let count = freqs.count
-        var avgFreq: Double = 0
+        guard usage > 0 else { return 0 }
         
-        for i in 0..<count {
+        var avgFreq: Double = 0
+        for i in 0..<freqs.count {
             let key = i + offset
             if !items.indices.contains(key) { continue }
-            let percent = usage == 0 ? 0 : Double(items[key].f) / usage
+            let percent = Double(items[key].f) / usage
             avgFreq += percent * Double(freqs[i])
         }
         
@@ -369,6 +526,7 @@ public class FrequencyReader{
     func getResidencies(dict: CFDictionary) -> [(ns: String, f: Int64)] {
         let count = IOReportStateGetCount(dict)
         var res: [(String, Int64)] = []
+        res.reserveCapacity(Int(count))
         
         for i in 0..<count {
             let name = IOReportStateGetNameForIndex(dict, i)?.takeUnretainedValue() ?? ("" as CFString)
@@ -380,9 +538,10 @@ public class FrequencyReader{
     }
     
     private func getChannels() -> CFMutableDictionary? {
-        let channelNames = [
+        let channelNames: [(String, String?)] = [
             ("CPU Stats", "CPU Complex Performance States"),
-            ("CPU Stats", "CPU Core Performance States")
+            ("CPU Stats", "CPU Core Performance States"),
+            ("Energy Model", nil)
         ]
         
         var channels: [CFDictionary] = []
@@ -399,48 +558,18 @@ public class FrequencyReader{
         
         let size = CFDictionaryGetCount(chan)
         guard let channel = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, size, chan),
-              let chan = channel as? [String: Any], chan["IOReportChannels"] != nil else {
+              let dict = channel as? [String: Any], dict["IOReportChannels"] != nil else {
             return nil
         }
         
         return channel
     }
     
-    private func getSamples() async -> [([IOSample], TimeInterval)] {
-        let duration = 500
-        let step = UInt64(duration / self.measurementCount)
-        var samples = [([IOSample], TimeInterval)]()
-        guard let initialSample = self.getSample() else { return samples }
-        var prev = self.prev ?? initialSample
-        
-        for _ in 0..<self.measurementCount {
-            let milliseconds = UInt64(step) * 1_000_000
-            do {
-                try await Task.sleep(nanoseconds: milliseconds)
-            } catch {
-                if Task.isCancelled { return [] }
-                continue
-            }
-            
-            guard let next = self.getSample() else { continue }
-            
-            if let diffCF = IOReportCreateSamplesDelta(prev.samples, next.samples, nil) {
-                let diff = diffCF.takeRetainedValue()
-                let elapsed = next.time - prev.time
-                samples.append((self.collectIOSamples(data: diff), max(elapsed, TimeInterval(1))))
-            }
-            prev = next
-        }
-        
-        self.prev = prev
-        return samples
-    }
-    
     private func getSample() -> (samples: CFDictionary, time: TimeInterval)? {
         guard let sample = IOReportCreateSamples(self.subscription, self.channels, nil)?.takeRetainedValue() else {
             return nil
         }
-        return (sample, Date().timeIntervalSince1970)
+        return (sample, ProcessInfo.processInfo.systemUptime)
     }
     
     private func collectIOSamples(data: CFDictionary) -> [IOSample] {
@@ -451,6 +580,7 @@ public class FrequencyReader{
         let itemSize = CFArrayGetCount(items)
         
         var samples = [IOSample]()
+        samples.reserveCapacity(itemSize)
         
         for index in 0..<itemSize {
             let dict = CFArrayGetValueAtIndex(items, index)
@@ -564,29 +694,31 @@ public class CPUProcessReader {
         
         var index = 0
         var processes: [TopProcess] = []
+        processes.reserveCapacity(self.numberOfProcesses)
         output.enumerateLines { (line, stop) in
             if index != 0 {
-                let str = line.trimmingCharacters(in: .whitespaces)
-                let pidFind = str.findAndCrop(pattern: "^\\d+")
-                let usageFind = pidFind.remain.findAndCrop(pattern: "^[0-9,.]+ ")
-                let command = usageFind.remain.trimmingCharacters(in: .whitespaces)
-                let pid = Int(pidFind.cropped) ?? 0
-                let usage = Double(usageFind.cropped.replacingOccurrences(of: ",", with: ".")) ?? 0
-                
-                var name: String = command
-                if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
-                    name = n
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let parts = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+                if parts.count >= 3,
+                   let pid = Int(parts[0]),
+                   let usage = Double(parts[1].replacingOccurrences(of: ",", with: ".")) {
+                    let rawCommand = String(parts[2]).trimmingCharacters(in: .whitespaces)
+                    var name: String
+                    if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let localized = app.localizedName, !localized.isEmpty {
+                        name = localized
+                    } else if rawCommand.contains("/") {
+                        name = URL(fileURLWithPath: rawCommand).lastPathComponent
+                    } else {
+                        name = rawCommand
+                    }
+                    processes.append(TopProcess(pid: pid, name: name, usage: usage))
                 }
-                
-                processes.append(TopProcess(pid: pid, name: name, usage: usage))
             }
             
-            if index == self.numberOfProcesses { stop = true }
+            if processes.count >= self.numberOfProcesses { stop = true }
             index += 1
         }
         
-//        self.callback(processes)
-//        print(processes)
         return processes
     }
 }

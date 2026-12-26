@@ -26,10 +26,11 @@ struct TextFormat {
         case byte = "B"
         case ibyte = "iB"
         case bps = "bps"
+        case fps = "FPS"
         
         var canPrefix: Bool{
             switch self{
-            case .percent,.Celsius,.Fahrenheit: return false
+            case .percent,.Celsius,.Fahrenheit,.fps: return false
             default: return true
             }
         }
@@ -57,10 +58,16 @@ struct TextFormat {
         let range: Double = isBinary ? 1024 : 1000
         
         let s = haveSpace ? " " : ""
-        if !v.isFinite || v == 0 { return "0\(s)\(Unit.rawValue)" }
+        if !v.isFinite || v == 0 {
+            if Unit == .fps { return "0" }
+            return "0\(s)\(Unit.rawValue)"
+        }
         
         if !Unit.canPrefix {
             if Unit == .percent { v *= 100 }
+            if Unit == .fps {
+                return "\(Int(v.rounded()))"
+            }
             let mag = abs(v)
             let l: Int = mag > 0 ? Int(log10(mag)) + 1 : 1
             let decimals = max(0, length - l)

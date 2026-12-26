@@ -14,7 +14,6 @@ struct MusicPlaying: View {
     @State private var isPlay: Bool = MusicPlaybackMonitor.shared.isPlaying
     @State private var lastTrackName: String = MusicPlaybackMonitor.shared.trackName
     @State private var hideWorkItem: DispatchWorkItem?
-    @State private var collapseTitleWorkItem: DispatchWorkItem?
     
     private let TextSize: CGFloat = 13
     
@@ -70,8 +69,6 @@ struct MusicPlaying: View {
         .onDisappear {
             hideWorkItem?.cancel()
             hideWorkItem = nil
-            collapseTitleWorkItem?.cancel()
-            collapseTitleWorkItem = nil
             monitor.endActiveMonitoring()
         }
         .onChange(of: monitor.isPlaying) { _, playing in
@@ -86,17 +83,7 @@ struct MusicPlaying: View {
         .onChange(of: monitor.trackName) { _, newTrack in
             guard !newTrack.isEmpty, newTrack != lastTrackName else { return }
             lastTrackName = newTrack
-            if IslandTypeManager.hasNotch {
-                island.OutsideChangeIslandType(to: .onMusicChanging)
-                collapseTitleWorkItem?.cancel()
-                let work = DispatchWorkItem {
-                    if IslandTypeManager.shared.getNowIslandType() == .onMusicChanging {
-                        IslandTypeManager.shared.OutsideChangeIslandType(to: .onMusicPlaying)
-                    }
-                }
-                collapseTitleWorkItem = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: work)
-            }
+            monitor.triggerTrackNameBanner(duration: 7.0)
         }
     }
     
@@ -106,6 +93,7 @@ struct MusicPlaying: View {
             if !MusicPlaybackMonitor.shared.isPlaying {
                 let nowType = IslandTypeManager.shared.getNowIslandType()
                 if nowType == .onMusicPlaying || nowType == .onMusicChanging {
+                    MusicPlaybackMonitor.shared.cancelTrackNameBannerTimer()
                     IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
                 }
             }

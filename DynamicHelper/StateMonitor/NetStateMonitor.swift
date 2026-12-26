@@ -182,7 +182,7 @@ extension CWSecurity: @retroactive CustomStringConvertible {
         case .wpa3Personal:       return "WPA3 Personal"
         case .wpa3Enterprise:     return "WPA3 Enterprise"
         case .wpa3Transition:     return "WPA3 Transition"
-        default:                  return "unknown"
+        @unknown default:         return "unknown"
         }
     }
 }
@@ -248,6 +248,10 @@ class NetStateMonitor: CWEventDelegate {
         get { "interface" }
     }
     
+    public var isVPNConnected: Bool {
+        vpnConnection
+    }
+    
     private var vpnConnection: Bool {
         if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any], let scopes = settings["__SCOPED__"] as? [String: Any] {
             return !scopes.filter({ $0.key.contains("tap") || $0.key.contains("tun") || $0.key.contains("ppp") || $0.key.contains("ipsec") || $0.key.contains("ipsec0")}).isEmpty
@@ -267,6 +271,47 @@ class NetStateMonitor: CWEventDelegate {
     private let wifiClient = CWWiFiClient.shared()
     private var lastDetailInterfaceID: String = ""
     private var lastWiFiDetailInterfaceID: String = ""
+    private var didSetup: Bool = false
+    
+    public func ensureSetup() {
+        var shouldRun = false
+        self.variablesQueue.sync {
+            if !self.didSetup {
+                self.didSetup = true
+                shouldRun = true
+            }
+        }
+        if shouldRun {
+            self.setup()
+        }
+    }
+    
+    /// Lightweight refresh of live Wi-Fi signal metrics (RSSI, noise, link rate, channel) without spawning subprocesses.
+    public func refreshLiveWiFiStats() {
+        let ifaceName = self.interfaceID
+        guard !ifaceName.isEmpty, let iface = CWWiFiClient.shared().interface(withName: ifaceName) else { return }
+        let rssi = iface.rssiValue()
+        let noise = iface.noiseMeasurement()
+        let rate = iface.transmitRate()
+        let phy = iface.activePHYMode().description
+        let ch = iface.wlanChannel()
+        let ssid = iface.ssid()
+        self.variablesQueue.sync {
+            if let ssid, !ssid.isEmpty { self._usage.wifiDetails.ssid = ssid }
+            self._usage.wifiDetails.RSSI = rssi
+            self._usage.wifiDetails.noise = noise
+            self._usage.wifiDetails.transmitRate = rate
+            if phy != "none" && phy != "unknown" {
+                self._usage.wifiDetails.standard = phy
+            }
+            if let ch {
+                self._usage.wifiDetails.channel = ch.description
+                self._usage.wifiDetails.channelBand = ch.channelBand.description
+                self._usage.wifiDetails.channelWidth = ch.channelWidth.description
+                self._usage.wifiDetails.channelNumber = ch.channelNumber.description
+            }
+        }
+    }
     
     public func setup() {
         self.reachability.reachable = {
@@ -574,35 +619,49 @@ class NetStateMonitor: CWEventDelegate {
     private func getPublicIP() {
         guard self.publicIPState else { return }
         
-        struct Addr_s: Decodable {
+        struct MacStatsAddr: Decodable {
             let ipv4: String?
             let ipv6: String?
             let country: String?
         }
-        
-        DispatchQueue.global(qos: .userInitiated).async {
-            let response = syncShell("curl -s -4 https://api.mac-stats.com/ip")
-            if !response.isEmpty, let data = response.data(using: .utf8),
-               let addr = try? JSONDecoder().decode(Addr_s.self, from: data) {
-                if let ip = addr.ipv4, self.isIPv4(ip) {
-                    self.usage.raddr.v4 = ip
-                }
-                if let countryCode = addr.country {
-                    self.usage.raddr.countryCode = countryCode
-                }
-            }
+        struct IpifyAddr: Decodable {
+            let ip: String?
         }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let response = syncShell("curl -s -6 https://api.mac-stats.com/ip")
-            if !response.isEmpty, let data = response.data(using: .utf8),
-               let addr = try? JSONDecoder().decode(Addr_s.self, from: data) {
-                if let ip = addr.ipv6, !self.isIPv4(ip) {
-                    self.usage.raddr.v6 = ip
+        
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 6
+        let session = URLSession(configuration: config)
+        
+        if let url = URL(string: "https://api.mac-stats.com/ip") {
+            session.dataTask(with: url) { [weak self] data, _, _ in
+                guard let self else { return }
+                if let data, let addr = try? JSONDecoder().decode(MacStatsAddr.self, from: data) {
+                    self.variablesQueue.sync {
+                        if let ip = addr.ipv4, self.isIPv4(ip) {
+                            self._usage.raddr.v4 = ip
+                        }
+                        if let ip6 = addr.ipv6, !self.isIPv4(ip6) {
+                            self._usage.raddr.v6 = ip6
+                        }
+                        if let cc = addr.country, !cc.isEmpty {
+                            self._usage.raddr.countryCode = cc
+                        }
+                    }
+                    if addr.ipv4 != nil { return }
                 }
-                if let countryCode = addr.country {
-                    self.usage.raddr.countryCode = countryCode
+                // Fallback to ipify IPv4 endpoint
+                if let fallbackURL = URL(string: "https://api.ipify.org?format=json") {
+                    session.dataTask(with: fallbackURL) { [weak self] fData, _, _ in
+                        guard let self, let fData,
+                              let res = try? JSONDecoder().decode(IpifyAddr.self, from: fData),
+                              let ip = res.ip, self.isIPv4(ip) else { return }
+                        self.variablesQueue.sync {
+                            self._usage.raddr.v4 = ip
+                        }
+                    }.resume()
                 }
-            }
+            }.resume()
         }
     }
     
@@ -662,7 +721,9 @@ public class NetWorkProcessReader {
     static let shared = NetWorkProcessReader()
     
     private let title: String = "Network"
+    private let lock = NSLock()
     private var previous: [Network_Process] = []
+    private var previousTimestamp: TimeInterval = 0
     
     private var numberOfProcesses: Int {
         get {
@@ -671,6 +732,8 @@ public class NetWorkProcessReader {
     }
     
     public func read() -> [Network_Process] {
+        lock.lock()
+        defer { lock.unlock() }
         if self.numberOfProcesses == 0 {
             return []
         }
@@ -752,9 +815,15 @@ public class NetWorkProcessReader {
         }
         
         var processes: [Network_Process] = []
-        if self.previous.isEmpty {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let elapsed = max(0.25, nowUptime - self.previousTimestamp)
+        let hasValidPrev = !self.previous.isEmpty && self.previousTimestamp > 0 && (nowUptime - self.previousTimestamp) < 15.0
+        
+        if !hasValidPrev {
             self.previous = list
-            processes = list
+            self.previousTimestamp = nowUptime
+            // First snapshot only has cumulative bytes since launch; report 0 B/s until next delta tick
+            processes = list.map { Network_Process(pid: $0.pid, name: $0.name, time: $0.time, download: 0, upload: 0) }
         } else {
             var indexByPID: [Int: Int] = Dictionary(minimumCapacity: list.count)
             for (idx, item) in list.enumerated() where indexByPID[item.pid] == nil {
@@ -765,15 +834,18 @@ public class NetWorkProcessReader {
                 if let i = indexByPID[pp.pid] {
                     let p = list[i]
                     
-                    let download = max(0, p.download - pp.download)
-                    let upload = max(0, p.upload - pp.upload)
-                    let time = download == 0 && upload == 0 ? pp.time : now
+                    let deltaDown = max(0, p.download - pp.download)
+                    let deltaUp = max(0, p.upload - pp.upload)
+                    let downPerSec = Int((Double(deltaDown) / elapsed).rounded())
+                    let upPerSec = Int((Double(deltaUp) / elapsed).rounded())
+                    let time = deltaDown == 0 && deltaUp == 0 ? pp.time : now
                     list[i].time = time
                     
-                    processes.append(Network_Process(pid: p.pid, name: p.name, time: time, download: download, upload: upload))
+                    processes.append(Network_Process(pid: p.pid, name: p.name, time: time, download: downPerSec, upload: upPerSec))
                 }
             }
             self.previous = list
+            self.previousTimestamp = nowUptime
         }
         
         processes.sort {

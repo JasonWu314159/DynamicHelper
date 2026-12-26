@@ -357,6 +357,7 @@ final class MusicPlaybackMonitor: ObservableObject {
     private var activeConsumers: Int = 0
     private var syncTimer: Timer?
     private var idleFallbackTimer: Timer?
+    private var collapseTitleWorkItem: DispatchWorkItem?
     private var isFetching: Bool = false
     private var lastTrackKey: String = ""
     
@@ -381,6 +382,7 @@ final class MusicPlaybackMonitor: ObservableObject {
         if let observer = terminateObserver { wsCenter.removeObserver(observer) }
         syncTimer?.invalidate()
         idleFallbackTimer?.invalidate()
+        collapseTitleWorkItem?.cancel()
     }
     
     private func setupObservers() {
@@ -467,6 +469,27 @@ final class MusicPlaybackMonitor: ObservableObject {
     func endActiveMonitoring() {
         activeConsumers = max(0, activeConsumers - 1)
         updateTimers()
+    }
+    
+    /// 音樂小窗切歌時切到 `.onMusicChanging` 顯示歌名，並在 7 秒後切回 `.onMusicPlaying` 進度條模式。
+    /// 計時器保留於單例中，避免 `IslandView` 因 `.id(island.NowType)` 重建 `MusicPlaying` 時被 `onDisappear` 提前取消。
+    func triggerTrackNameBanner(duration: TimeInterval = 7.0) {
+        guard IslandTypeManager.hasNotch else { return }
+        IslandTypeManager.shared.OutsideChangeIslandType(to: .onMusicChanging)
+        collapseTitleWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.collapseTitleWorkItem = nil
+            if IslandTypeManager.shared.getNowIslandType() == .onMusicChanging {
+                IslandTypeManager.shared.OutsideChangeIslandType(to: .onMusicPlaying)
+            }
+        }
+        collapseTitleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+    
+    func cancelTrackNameBannerTimer() {
+        collapseTitleWorkItem?.cancel()
+        collapseTitleWorkItem = nil
     }
     
     private func startIdleFallbackTimerIfNeeded() {

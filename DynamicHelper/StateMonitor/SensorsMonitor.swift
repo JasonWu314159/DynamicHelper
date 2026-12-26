@@ -30,7 +30,14 @@ class SensorsReader{
     
     private var channels: CFMutableDictionary? = nil
     private var subscription: IOReportSubscriptionRef? = nil
-    private var powers: (CPU: Double, GPU: Double, ANE: Double, RAM: Double, PCI: Double) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    private var prevEnergySample: (samples: CFDictionary, time: TimeInterval)? = nil
+    private var lastIOPowers: (CPU: Double, GPU: Double, ANE: Double, RAM: Double, PCI: Double) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    private var cpuZeroStreak: Int = 0
+    private var cpuLiveStreak: Int = 0
+    private var isCPUEnergyGated: Bool = false
+    private var ramZeroStreak: Int = 0
+    private var ramLiveStreak: Int = 0
+    private var isRAMEnergyGated: Bool = false
     
     private let lock = NSLock()
     private var sensorIndexByKey: [String: Int] = [:]
@@ -44,10 +51,12 @@ class SensorsReader{
 //        super.init(.sensors, callback: callback)
         
         self.channels = self.getChannels()
-        if self.channels != nil {
+        if let ch = self.channels {
             var dict: Unmanaged<CFMutableDictionary>?
-            self.subscription = IOReportCreateSubscription(nil, self.channels, &dict, 0, nil)
-            dict?.release()
+            self.subscription = IOReportCreateSubscription(nil, ch, &dict, 0, nil)
+            if let retained = dict?.takeRetainedValue() {
+                self.channels = retained
+            }
         }
         
         let initialSensors = self.sensors()
@@ -235,7 +244,7 @@ class SensorsReader{
             }
         }
         
-        if let (cpu, gpu, ane, ram, pci) = self.IOSensors() {
+        if let (cpu, gpu, ane, ram, pci) = self.IOSensors(allowShortSample: !Thread.isMainThread) {
             if let idx = self.sensorIndexByKey["CPU Power"], idx < sensors.count { sensors[idx].value = cpu }
             if let idx = self.sensorIndexByKey["GPU Power"], idx < sensors.count { sensors[idx].value = gpu }
             if let idx = self.sensorIndexByKey["ANE Power"], idx < sensors.count { sensors[idx].value = ane }
@@ -488,64 +497,173 @@ extension SensorsReader {
     }
     
     private func initIOSensors() -> [Sensor] {
-        guard let (cpu, gpu, ane, ram, pci) = self.IOSensors() else { return [] }
+        let initial = self.IOSensors(allowShortSample: false) ?? (0, 0, 0, 0, 0)
         return [
-            Sensor(key: "CPU Power", name: "CPU Power", value: cpu, group: .CPU, type: .power, platforms: Platform.apple, isComputed: true),
-            Sensor(key: "GPU Power", name: "GPU Power", value: gpu, group: .GPU, type: .power, platforms: Platform.apple, isComputed: true),
-            Sensor(key: "ANE Power", name: "ANE Power", value: ane, group: .system, type: .power, platforms: Platform.apple, isComputed: true),
-            Sensor(key: "RAM Power", name: "RAM Power", value: ram, group: .system, type: .power, platforms: Platform.apple, isComputed: true),
-            Sensor(key: "PCI Power", name: "PCI Power", value: pci, group: .system, type: .power, platforms: Platform.apple, isComputed: true)
+            Sensor(key: "CPU Power", name: "CPU Power", value: initial.0, group: .CPU, type: .power, platforms: Platform.apple, isComputed: true),
+            Sensor(key: "GPU Power", name: "GPU Power", value: initial.1, group: .GPU, type: .power, platforms: Platform.apple, isComputed: true),
+            Sensor(key: "ANE Power", name: "ANE Power", value: initial.2, group: .system, type: .power, platforms: Platform.apple, isComputed: true),
+            Sensor(key: "RAM Power", name: "RAM Power", value: initial.3, group: .system, type: .power, platforms: Platform.apple, isComputed: true),
+            Sensor(key: "PCI Power", name: "PCI Power", value: initial.4, group: .system, type: .power, platforms: Platform.apple, isComputed: true)
         ]
     }
     
-    private func IOSensors() -> (Double, Double, Double, Double, Double)? {
+    private func energyToJoules(_ value: Double, unit: String) -> Double {
+        switch unit.trimmingCharacters(in: .whitespaces) {
+        case "J": return value
+        case "mJ": return value / 1e3
+        case "uJ": return value / 1e6
+        case "nJ": return value / 1e9
+        default: return value.power(unit)
+        }
+    }
+    
+    private func readSMCPower(keys: [String]) -> Double? {
+        for key in keys {
+            if let v = SMC.shared.getValue(key), v.isFinite, v > 0.01, v < 300 {
+                return v
+            }
+        }
+        return nil
+    }
+    
+    private func takeEnergySample() -> (samples: CFDictionary, time: TimeInterval)? {
         guard let subscription = self.subscription,
               let channels = self.channels,
-              let sample = IOReportCreateSamples(subscription, channels, nil)?.takeRetainedValue(),
-              let dict = sample as? [String: Any],
-              let rawItems = dict["IOReportChannels"] else {
+              let sample = IOReportCreateSamples(subscription, channels, nil)?.takeRetainedValue() else {
             return nil
         }
-        let items = rawItems as! CFArray
+        return (sample, ProcessInfo.processInfo.systemUptime)
+    }
+    
+    private func IOSensors(allowShortSample: Bool = true) -> (Double, Double, Double, Double, Double)? {
+        var cpuWatts: Double? = nil
+        var gpuWatts: Double? = nil
+        var aneWatts: Double? = nil
+        var ramWatts: Double? = nil
+        var pciWatts: Double? = nil
         
-        let prevCPU = self.powers.CPU
-        let prevGPU = self.powers.GPU
-        let prevANE = self.powers.ANE
-        let prevRAM = self.powers.RAM
-        let prevPCI = self.powers.PCI
-        
-        for i in 0..<CFArrayGetCount(items) {
-            let dict = CFArrayGetValueAtIndex(items, i)
-            let item = unsafeBitCast(dict, to: CFDictionary.self)
+        if let first = self.takeEnergySample() {
+            var baseline: (samples: CFDictionary, time: TimeInterval)? = nil
+            var current: (samples: CFDictionary, time: TimeInterval) = first
             
-            guard let group = IOReportChannelGetGroup(item)?.takeUnretainedValue() as? String,
-                  group == "Energy Model",
-                  let channel = IOReportChannelGetChannelName(item)?.takeUnretainedValue() as? String,
-                  let unit = IOReportChannelGetUnitLabel(item)?.takeUnretainedValue() as? String else { continue }
+            if let existing = self.prevEnergySample,
+               first.time - existing.time >= 0.12,
+               first.time - existing.time <= 4.0 {
+                baseline = existing
+                current = first
+            } else if allowShortSample {
+                baseline = first
+                Thread.sleep(forTimeInterval: 0.15)
+                current = self.takeEnergySample() ?? first
+            }
             
-            let value = Double(IOReportSimpleGetIntegerValue(item, 0))
+            self.prevEnergySample = current
             
-            if channel.hasSuffix("CPU Energy") {
-                self.powers.CPU = value.power(unit)
-            } else if channel.hasSuffix("GPU Energy") {
-                self.powers.GPU = value.power(unit)
-            } else if channel.starts(with: "ANE") {
-                self.powers.ANE = value.power(unit)
-            } else if channel.starts(with: "DRAM") {
-                self.powers.RAM = value.power(unit)
-            } else if channel.starts(with: "PCI") && channel.hasSuffix("Energy") {
-                self.powers.PCI = value.power(unit)
+            if let baseline {
+                let elapsed = current.time - baseline.time
+                if elapsed > 0.02,
+                   let diffCF = IOReportCreateSamplesDelta(baseline.samples, current.samples, nil),
+                   let dict = diffCF.takeRetainedValue() as? [String: Any],
+                   let rawItems = dict["IOReportChannels"] {
+                    let items = rawItems as! CFArray
+                    var cpuJ: Double = 0, gpuJ: Double = 0, aneJ: Double = 0, ramJ: Double = 0, pciJ: Double = 0
+                    var hasCPU = false, hasGPU = false, hasANE = false, hasRAM = false, hasPCI = false
+                    
+                    for i in 0..<CFArrayGetCount(items) {
+                        let ptr = CFArrayGetValueAtIndex(items, i)
+                        let item = unsafeBitCast(ptr, to: CFDictionary.self)
+                        
+                        guard let group = IOReportChannelGetGroup(item)?.takeUnretainedValue() as? String,
+                              group == "Energy Model",
+                              let channel = IOReportChannelGetChannelName(item)?.takeUnretainedValue() as? String,
+                              let unit = IOReportChannelGetUnitLabel(item)?.takeUnretainedValue() as? String else { continue }
+                        
+                        let raw = Double(IOReportSimpleGetIntegerValue(item, 0))
+                        let j = self.energyToJoules(raw, unit: unit)
+                        guard j >= 0 else { continue }
+                        
+                        if channel.hasSuffix("CPU Energy") {
+                            cpuJ += j; hasCPU = true
+                        } else if channel.hasSuffix("GPU Energy") {
+                            gpuJ += j; hasGPU = true
+                        } else if channel.hasPrefix("ANE") {
+                            aneJ += j; hasANE = true
+                        } else if channel.hasPrefix("DRAM") {
+                            ramJ += j; hasRAM = true
+                        } else if (channel.hasPrefix("PCI") || channel.hasPrefix("apcie")) && channel.hasSuffix("Energy") {
+                            pciJ += j; hasPCI = true
+                        }
+                    }
+                    
+                    if hasCPU {
+                        let w = cpuJ / elapsed
+                        if w.isFinite && w > 0.01 && w < 300 {
+                            self.cpuZeroStreak = 0
+                            self.cpuLiveStreak += 1
+                            if !self.isCPUEnergyGated || self.cpuLiveStreak >= 2 {
+                                self.isCPUEnergyGated = false
+                                cpuWatts = w
+                            }
+                        } else if cpuJ == 0 {
+                            self.cpuLiveStreak = 0
+                            self.cpuZeroStreak += 1
+                            if self.cpuZeroStreak >= 2 { self.isCPUEnergyGated = true }
+                        }
+                    }
+                    
+                    if hasGPU {
+                        let w = gpuJ / elapsed
+                        if w.isFinite && w >= 0 && w < 300 { gpuWatts = w }
+                    }
+                    
+                    if hasANE {
+                        let w = aneJ / elapsed
+                        if w.isFinite && w >= 0 && w < 100 { aneWatts = w }
+                    }
+                    
+                    if hasRAM {
+                        let w = ramJ / elapsed
+                        if w.isFinite && w > 0.01 && w < 100 {
+                            self.ramZeroStreak = 0
+                            self.ramLiveStreak += 1
+                            if !self.isRAMEnergyGated || self.ramLiveStreak >= 2 {
+                                self.isRAMEnergyGated = false
+                                ramWatts = w
+                            }
+                        } else if ramJ == 0 {
+                            self.ramLiveStreak = 0
+                            self.ramZeroStreak += 1
+                            if self.ramZeroStreak >= 2 { self.isRAMEnergyGated = true }
+                        }
+                    }
+                    
+                    if hasPCI {
+                        let w = pciJ / elapsed
+                        if w.isFinite && w >= 0 && w < 100 { pciWatts = w }
+                    }
+                }
             }
         }
         
-        guard prevCPU != 0 else { return (0, 0, 0, 0, 0) } // omit first read
+        // SMC fallbacks when macOS gates IOReport Energy Model counters (e.g. CPU / RAM on macOS 27)
+        if cpuWatts == nil {
+            cpuWatts = self.readSMCPower(keys: ["PHPC", "PZC0", "PHPS", "PMVC", "PCPC", "PCPT", "PCPR", "PCTR", "PC0C", "PC0R"])
+        }
+        if ramWatts == nil {
+            ramWatts = self.readSMCPower(keys: ["PZD1", "PMTR", "PC3C"])
+        }
+        if gpuWatts == nil {
+            gpuWatts = self.readSMCPower(keys: ["PG0C", "PG0R", "PG1R", "PCPG", "PCGC", "PCGM"])
+        }
         
-        return (
-            self.powers.CPU - prevCPU,
-            self.powers.GPU - prevGPU,
-            self.powers.ANE - prevANE,
-            self.powers.RAM - prevRAM,
-            self.powers.PCI - prevPCI
+        let resolved = (
+            CPU: cpuWatts ?? self.lastIOPowers.CPU,
+            GPU: gpuWatts ?? self.lastIOPowers.GPU,
+            ANE: aneWatts ?? self.lastIOPowers.ANE,
+            RAM: ramWatts ?? self.lastIOPowers.RAM,
+            PCI: pciWatts ?? self.lastIOPowers.PCI
         )
+        self.lastIOPowers = resolved
+        return (resolved.CPU, resolved.GPU, resolved.ANE, resolved.RAM, resolved.PCI)
     }
 }

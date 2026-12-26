@@ -14,6 +14,8 @@ struct GameModeHardwareInfoView: View {
     @State private var ramLoad: RAM_Usage?
     @State private var gpuLoad: [GPU_Info] = []
     @State private var averageTemp: Double = 0
+    @State private var currentFPS: Double = 0
+    @State private var hasFPS: Bool = false
     @State private var isUpdating: Bool = false
     
     private static let gameModeQueue = DispatchQueue(label: "com.jason.DynamicHelper.GameModeQueue", qos: .utility)
@@ -26,6 +28,9 @@ struct GameModeHardwareInfoView: View {
                 UsageTextView(title: "GPU", value: (gpuLoad.first?.utilization ?? 0), size: size)
                 UsageTextView(title: "RAM", value: (ramLoad?.used ?? 0) / (ramLoad?.total ?? 1), size: size)      
                 Spacer()
+                if hasFPS {
+                    UsageTextView(title: "FPS", value: currentFPS, size: size, Unit: .fps)
+                }
                 UsageTextView(title: "TEMP", value: averageTemp, size: size, Unit: .Celsius)
             }
         }
@@ -62,6 +67,7 @@ struct GameModeHardwareInfoView: View {
             let newCpu = CPULoadReader.shared.read() ?? CPU_Load()
             let newGpu = GPUsInfoReader.shared.read() ?? []
             let newRam = RAMStateMonitor.shared.read()
+            let gpuTelemetry = GPUTelemetryReader.shared.readTelemetry()
             let sensors = SensorsReader.shared.read()
             
             var sum: Double = 0
@@ -78,6 +84,10 @@ struct GameModeHardwareInfoView: View {
                 self.gpuLoad = newGpu
                 self.ramLoad = newRam
                 self.averageTemp = avgTemp
+                if let fps = gpuTelemetry.swapFPS {
+                    self.currentFPS = fps
+                    self.hasFPS = true
+                }
             }
         }
     }
@@ -112,6 +122,12 @@ struct UsageTextView: View {
             }else{
                 self.color = .white
             }
+        }else if Unit == .fps{
+            if value >= 55 {
+                self.color = Color(red: 0.45, green: 0.92, blue: 0.65)
+            } else {
+                self.color = .white
+            }
         }
     }
 
@@ -123,6 +139,9 @@ struct UsageTextView: View {
             .fontWeight(.bold)
             .frame(width: maxWidth, height: size, alignment: .center)
             .multilineTextAlignment(.center)
+            .onAppear {
+                getWidthSize(formatted)
+            }
             .onChange(of: title){
                 getWidthSize(formatted)
             }
@@ -134,7 +153,7 @@ struct UsageTextView: View {
     
     func getWidthSize(_ formattedValue: String){
         let len = max(title.count, formattedValue.count)
-        let candidate = (size / 3.5) * CGFloat(len - 1)
+        let candidate = (size / 3.5) * CGFloat(max(2, len - 1)) + 2
         if candidate > maxWidth {
             maxWidth = candidate
         }

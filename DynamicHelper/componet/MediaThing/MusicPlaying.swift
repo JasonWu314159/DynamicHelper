@@ -7,23 +7,22 @@
 
 import SwiftUI
 
-struct MusicPlaying:View{
-    @State var artwork: NSImage? = MusicInfo.artwork
-    @State private var isPlay:Bool = MusicInfo.isPlay
-    @State private var isVisible = false
-    @State private var firstTime:Bool = true
-    @State private var NoPlayingTime:Int = 0
-    @State private var TrackName: String = MusicInfo.TrackName
-    @State private var progress:CGFloat = MusicInfo.progress
+struct MusicPlaying: View {
+    @ObservedObject private var monitor: MusicPlaybackMonitor = MusicPlaybackMonitor.shared
+    @ObservedObject private var island: IslandTypeManager = IslandTypeManager.shared
     
-    @State private var isMarquee:Bool = false
-    private let TextSize:CGFloat = 13
+    @State private var isPlay: Bool = MusicPlaybackMonitor.shared.isPlaying
+    @State private var lastTrackName: String = MusicPlaybackMonitor.shared.trackName
+    @State private var hideWorkItem: DispatchWorkItem?
+    @State private var collapseTitleWorkItem: DispatchWorkItem?
+    
+    private let TextSize: CGFloat = 13
     
     var body: some View {
         VStack(spacing: 0){
             HStack{
                 Group {
-                    if let image = artwork {
+                    if let image = monitor.artwork {
                         Image(nsImage: image).resizable()
                     } else {
                         AppIcon(for: "com.apple.Music").resizable()
@@ -32,20 +31,11 @@ struct MusicPlaying:View{
                 .frame(width: 25, height: 25)
                 .scaledToFit()
                 .cornerRadius(5)
-                .onAppear{
-                    isVisible = true
-                    updateMusicInfo()
-                }
-                .onDisappear{
-                    isVisible = false
-                }
                 .padding(5)
                 if !IslandTypeManager.hasNotch{
-                    MarqueeText(text: TrackName,speed: 20,font: .system(size:TextSize),shouldMask: true)
+                    MarqueeText(text: monitor.trackName, speed: 20, font: .system(size: TextSize), shouldMask: true)
                     .padding(.vertical,1)
                     .padding(.horizontal,1)
-                    
-                    
                 }else{
                     Spacer()
                 }
@@ -54,78 +44,74 @@ struct MusicPlaying:View{
                     .padding(.bottom,10)
             }
             .frame(height: IslandTypeManager.NotchHeight+1)
-            if IslandTypeManager.shared.getNowIslandType() == .onMusicChanging{
-                MarqueeText(text: TrackName,speed: 20,font: .system(size:TextSize))
+            if island.getNowIslandType() == .onMusicChanging{
+                MarqueeText(text: monitor.trackName, speed: 20, font: .system(size: TextSize))
                     .padding(.horizontal,5)
                     .padding(.vertical,1)
             }
             else{
-                GeometryReader{geo in
+                GeometryReader{ geo in
                     Capsule()
                         .fill(.white)
-                        .frame(width: geo.size.width * progress, height: 1)
+                        .frame(width: geo.size.width * monitor.progress, height: 1)
                 }
                 .padding(.horizontal,5)
             }
-        }.frame(maxWidth: .infinity,maxHeight: .infinity)
-    }
-    
-    
-    
-    
-    
-    
-    func updateMusicInfo() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            if !isVisible {return}
-            
-            DispatchQueue.global().async {
-                let playing = isMusicPlaying()  // AppleScript
-                DispatchQueue.main.async {
-                    self.isPlay = playing ?? false
-                }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            isPlay = monitor.isPlaying
+            lastTrackName = monitor.trackName
+            monitor.beginActiveMonitoring()
+            if !monitor.isPlaying {
+                scheduleAutoHide()
             }
-            if !isPlay{
-                NoPlayingTime += 1;
-                if NoPlayingTime > 4 { IslandTypeManager.shared.OutsideChangeIslandType(to: .hide) ; isVisible = false ;return }
-            }else{
-                NoPlayingTime = 0
+        }
+        .onDisappear {
+            hideWorkItem?.cancel()
+            hideWorkItem = nil
+            collapseTitleWorkItem?.cancel()
+            collapseTitleWorkItem = nil
+            monitor.endActiveMonitoring()
+        }
+        .onChange(of: monitor.isPlaying) { _, playing in
+            isPlay = playing
+            if playing {
+                hideWorkItem?.cancel()
+                hideWorkItem = nil
+            } else {
+                scheduleAutoHide()
             }
-            
-            guard let (a,b,c) = getMusicInfoViaShell(),
-                  let totalTime = getCurrentTrackDuration(),
-                  let currentTime = getMusicPlaybackPosition()
-            else{
-                updateMusicInfo()
-                return
-            }
-            if isMusicPlaying() ?? false { progress = totalTime == 0 ? 0 : currentTime / totalTime }
-            
-            if a != TrackName{
-                TrackName = a
-                MusicInfo.TrackName = a
-                var center = " - "
-                if(b == "" || c == ""){
-                    center = ""
-                }
-                MusicInfo.ArtistAndAlbumName = "\(b)\(center)\(c)"
-                if IslandTypeManager.hasNotch{
-                    IslandTypeManager.shared.OutsideChangeIslandType(to: .onMusicChanging)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 7.0){
-                        if IslandTypeManager.shared.getNowIslandType() == .onMusicChanging{
-                            IslandTypeManager.shared.OutsideChangeIslandType(to: .onMusicPlaying)
-                        }
+        }
+        .onChange(of: monitor.trackName) { _, newTrack in
+            guard !newTrack.isEmpty, newTrack != lastTrackName else { return }
+            lastTrackName = newTrack
+            if IslandTypeManager.hasNotch {
+                island.OutsideChangeIslandType(to: .onMusicChanging)
+                collapseTitleWorkItem?.cancel()
+                let work = DispatchWorkItem {
+                    if IslandTypeManager.shared.getNowIslandType() == .onMusicChanging {
+                        IslandTypeManager.shared.OutsideChangeIslandType(to: .onMusicPlaying)
                     }
                 }
+                collapseTitleWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: work)
             }
-            
-            
-            if let img = loadMusicArtworkImage() {
-                artwork = img
-                MusicInfo.artwork = img
-            }
-            updateMusicInfo()
         }
+    }
+    
+    private func scheduleAutoHide() {
+        hideWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            if !MusicPlaybackMonitor.shared.isPlaying {
+                let nowType = IslandTypeManager.shared.getNowIslandType()
+                if nowType == .onMusicPlaying || nowType == .onMusicChanging {
+                    IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
+                }
+            }
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
 }
 

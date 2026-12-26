@@ -265,6 +265,8 @@ class NetStateMonitor: CWEventDelegate {
     }
     
     private let wifiClient = CWWiFiClient.shared()
+    private var lastDetailInterfaceID: String = ""
+    private var lastWiFiDetailInterfaceID: String = ""
     
     public func setup() {
         self.reachability.reachable = {
@@ -307,62 +309,83 @@ class NetStateMonitor: CWEventDelegate {
     }
     
     public func read() {
-        self.getDetails()
+        let targetInterface = self.interfaceID
+        if targetInterface != self.lastDetailInterfaceID {
+            self.getDetails(for: targetInterface)
+        }
         
-        let current: Bandwidth = self.reader == "interface" ? self.readInterfaceBandwidth() : self.readProcessBandwidth()
+        let current: Bandwidth = self.reader == "interface"
+            ? self.readInterfaceBandwidth(for: targetInterface)
+            : self.readProcessBandwidth()
+        
+        var updatedUsage = self.usage
         
         // allows to reset the value to 0 when first read
-        if self.usage.bandwidth.upload != 0 {
-            self.usage.bandwidth.upload = current.upload - self.usage.bandwidth.upload
+        var deltaUpload: Int64 = 0
+        var deltaDownload: Int64 = 0
+        if updatedUsage.bandwidth.upload != 0 {
+            deltaUpload = max(current.upload - updatedUsage.bandwidth.upload, 0)
         }
-        if self.usage.bandwidth.download != 0 {
-            self.usage.bandwidth.download = current.download - self.usage.bandwidth.download
-        }
-        
-        self.usage.bandwidth.upload = max(self.usage.bandwidth.upload, 0) // prevent negative upload value
-        self.usage.bandwidth.download = max(self.usage.bandwidth.download, 0) // prevent negative download value
-        
-        self.usage.total.upload += self.usage.bandwidth.upload
-        self.usage.total.download += self.usage.bandwidth.download
-        
-        self.usage.status = self.reachability.isReachable
-        
-        if self.vpnConnection && self.VPNMode {
-            self.usage.bandwidth.upload /= 2
-            self.usage.bandwidth.download /= 2
+        if updatedUsage.bandwidth.download != 0 {
+            deltaDownload = max(current.download - updatedUsage.bandwidth.download, 0)
         }
         
+        updatedUsage.total.upload += deltaUpload
+        updatedUsage.total.download += deltaDownload
+        updatedUsage.status = self.reachability.isReachable
         
-        self.usage.bandwidth.upload = current.upload
-        self.usage.bandwidth.download = current.download
-//        print(self.usage)
+        updatedUsage.bandwidth.upload = current.upload
+        updatedUsage.bandwidth.download = current.download
         
+        self.usage = updatedUsage
     }
     
-    private func readInterfaceBandwidth() -> Bandwidth {//這兩個數值是自 macOS 開機以來的累積位元組數（bytes）
+    /// Fast path for bandwidth-only consumers (e.g. HardwareInfoView) without spawning system_profiler
+    public func readBandwidth() -> Bandwidth {
+        let targetInterface = self.interfaceID
+        let current = self.readInterfaceBandwidth(for: targetInterface)
+        self.variablesQueue.sync {
+            self._usage.bandwidth = current
+        }
+        return current
+    }
+    
+    private func readInterfaceBandwidth(for targetInterface: String) -> Bandwidth {//這兩個數值是自 macOS 開機以來的累積位元組數（bytes）
+        guard !targetInterface.isEmpty else { return Bandwidth() }
         var interfaceAddresses: UnsafeMutablePointer<ifaddrs>? = nil
         var totalUpload: Int64 = 0
         var totalDownload: Int64 = 0
         guard getifaddrs(&interfaceAddresses) == 0 else {
             return Bandwidth()
         }
+        defer { freeifaddrs(interfaceAddresses) }
         
+        var localV4: String?
+        var localV6: String?
         var pointer = interfaceAddresses
-        while pointer != nil {
-            defer { pointer = pointer?.pointee.ifa_next }
-            guard let pointer = pointer else { break }
+        while let current = pointer {
+            pointer = current.pointee.ifa_next
             
-            if String(cString: pointer.pointee.ifa_name) != self.interfaceID {
+            guard String(cString: current.pointee.ifa_name) == targetInterface else {
                 continue
             }
-            self.getLocalIP(pointer)
+            if let (family, ipStr) = self.extractLocalIP(current) {
+                if family == UInt8(AF_INET) { localV4 = ipStr }
+                else if family == UInt8(AF_INET6) { localV6 = ipStr }
+            }
             
-            if let info = self.getBytesInfo(pointer) {
+            if let info = self.getBytesInfo(current) {
                 totalUpload += info.upload
                 totalDownload += info.download
             }
         }
-        freeifaddrs(interfaceAddresses)
+        
+        if localV4 != nil || localV6 != nil {
+            self.variablesQueue.sync {
+                if let v4 = localV4 { self._usage.laddr.v4 = v4 }
+                if let v6 = localV6 { self._usage.laddr.v6 = v6 }
+            }
+        }
         
         return Bandwidth(upload: totalUpload, download: totalDownload)
     }
@@ -399,6 +422,7 @@ class NetStateMonitor: CWEventDelegate {
         
         let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         let output = String(data: outputData, encoding: .utf8)
         _ = String(data: errorData, encoding: .utf8)
         guard let output, !output.isEmpty else { return Bandwidth() }
@@ -428,32 +452,43 @@ class NetStateMonitor: CWEventDelegate {
         return Bandwidth(upload: totalUpload, download: totalDownload)
     }
     
-    public func getDetails() {
-        guard self.interfaceID != "" else { return }
+    public func getDetails(for overrideInterfaceID: String? = nil) {
+        let targetInterface = overrideInterfaceID ?? self.interfaceID
+        guard !targetInterface.isEmpty else { return }
+        self.lastDetailInterfaceID = targetInterface
         
+        var matchedInterface: Network_interface?
+        var matchedType: Network_t?
         for interface in SCNetworkInterfaceCopyAll() as NSArray {
-            if let bsdName = SCNetworkInterfaceGetBSDName(interface as! SCNetworkInterface), bsdName as String == self.interfaceID,
-               let type = SCNetworkInterfaceGetInterfaceType(interface as! SCNetworkInterface),
-               let displayName = SCNetworkInterfaceGetLocalizedDisplayName(interface as! SCNetworkInterface),
-               let address = SCNetworkInterfaceGetHardwareAddressString(interface as! SCNetworkInterface) {
-                self.usage.interface = Network_interface(displayName: displayName as String, BSDName: bsdName as String, address: address as String)
+            let scInterface = interface as! SCNetworkInterface
+            if let bsdName = SCNetworkInterfaceGetBSDName(scInterface), bsdName as String == targetInterface,
+               let type = SCNetworkInterfaceGetInterfaceType(scInterface),
+               let displayName = SCNetworkInterfaceGetLocalizedDisplayName(scInterface),
+               let address = SCNetworkInterfaceGetHardwareAddressString(scInterface) {
+                matchedInterface = Network_interface(displayName: displayName as String, BSDName: bsdName as String, address: address as String)
                 
                 switch type {
                 case kSCNetworkInterfaceTypeEthernet:
-                    self.usage.connectionType = .ethernet
+                    matchedType = .ethernet
                 case kSCNetworkInterfaceTypeIEEE80211, kSCNetworkInterfaceTypeWWAN:
-                    self.usage.connectionType = .wifi
+                    matchedType = .wifi
                 case kSCNetworkInterfaceTypeBluetooth:
-                    self.usage.connectionType = .bluetooth
+                    matchedType = .bluetooth
                 default:
-                    self.usage.connectionType = .other
+                    matchedType = .other
                 }
+                break
             }
         }
         
-        guard self.usage.interface != nil else { return }
+        guard let matchedInterface else { return }
+        self.variablesQueue.sync {
+            self._usage.interface = matchedInterface
+            self._usage.connectionType = matchedType
+        }
         
-        if self.usage.connectionType == .wifi && self.usage.wifiDetails.ssid == nil || self.usage.wifiDetails.ssid == "" {
+        if matchedType == .wifi && self.lastWiFiDetailInterfaceID != targetInterface {
+            self.lastWiFiDetailInterfaceID = targetInterface
             self.getWiFiDetails()
         }
     }
@@ -521,19 +556,19 @@ class NetStateMonitor: CWEventDelegate {
         }
     }
     
-    private func getLocalIP(_ pointer: UnsafeMutablePointer<ifaddrs>) {
-        var addr = pointer.pointee.ifa_addr.pointee
-        guard addr.sa_family == UInt8(AF_INET) || addr.sa_family == UInt8(AF_INET6) else { return}
+    private func extractLocalIP(_ pointer: UnsafeMutablePointer<ifaddrs>) -> (UInt8, String)? {
+        guard let ifaAddr = pointer.pointee.ifa_addr else { return nil }
+        var addr = ifaAddr.pointee
+        guard addr.sa_family == UInt8(AF_INET) || addr.sa_family == UInt8(AF_INET6) else { return nil }
         
         var ip = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        getnameinfo(&addr, socklen_t(addr.sa_len), &ip, socklen_t(ip.count), nil, socklen_t(0), NI_NUMERICHOST)
+        guard getnameinfo(&addr, socklen_t(addr.sa_len), &ip, socklen_t(ip.count), nil, socklen_t(0), NI_NUMERICHOST) == 0 else {
+            return nil
+        }
         
         let ipStr = String(cString: ip)
-        if addr.sa_family == UInt8(AF_INET) && !ipStr.isEmpty {
-            self.usage.laddr.v4 = ipStr
-        } else if addr.sa_family == UInt8(AF_INET6) && !ipStr.isEmpty {
-            self.usage.laddr.v6 = ipStr
-        }
+        guard !ipStr.isEmpty else { return nil }
+        return (addr.sa_family, ipStr)
     }
     
     private func getPublicIP() {
@@ -572,7 +607,8 @@ class NetStateMonitor: CWEventDelegate {
     }
     
     private func getBytesInfo(_ pointer: UnsafeMutablePointer<ifaddrs>) -> (upload: Int64, download: Int64)? {
-        let addr = pointer.pointee.ifa_addr.pointee
+        guard let ifaAddr = pointer.pointee.ifa_addr else { return nil }
+        let addr = ifaAddr.pointee
         
         guard addr.sa_family == UInt8(AF_LINK) else {
             return nil
@@ -670,6 +706,7 @@ public class NetWorkProcessReader {
         
         let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         let output = String(data: outputData, encoding: .utf8)
         _ = String(data: errorData, encoding: .utf8)
         guard let output, !output.isEmpty else { return [] }
@@ -719,21 +756,19 @@ public class NetWorkProcessReader {
             self.previous = list
             processes = list
         } else {
-            self.previous.forEach { (pp: Network_Process) in
-                if let i = list.firstIndex(where: { $0.pid == pp.pid }) {
+            var indexByPID: [Int: Int] = Dictionary(minimumCapacity: list.count)
+            for (idx, item) in list.enumerated() where indexByPID[item.pid] == nil {
+                indexByPID[item.pid] = idx
+            }
+            let now = Date()
+            for pp in self.previous {
+                if let i = indexByPID[pp.pid] {
                     let p = list[i]
                     
-                    var download = p.download - pp.download
-                    var upload = p.upload - pp.upload
-                    let time = download == 0 && upload == 0 ? pp.time : Date()
+                    let download = max(0, p.download - pp.download)
+                    let upload = max(0, p.upload - pp.upload)
+                    let time = download == 0 && upload == 0 ? pp.time : now
                     list[i].time = time
-                    
-                    if download < 0 {
-                        download = 0
-                    }
-                    if upload < 0 {
-                        upload = 0
-                    }
                     
                     processes.append(Network_Process(pid: p.pid, name: p.name, time: time, download: download, upload: upload))
                 }

@@ -65,10 +65,19 @@ class CPULoadReader {
     private var response: CPU_Load = CPU_Load()
     private var numCPUsU: natural_t = 0
     private var usagePerCore: [Double] = []
-    private var cores: [core_s]? = nil
+    private var eCoreIndices: [Int] = []
+    private var pCoreIndices: [Int] = []
     
     init(){
         setup()
+    }
+    
+    deinit {
+        if let prevCpuInfo = self.prevCpuInfo {
+            let prevCpuInfoSize: size_t = MemoryLayout<integer_t>.stride * Int(self.numPrevCpuInfo)
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: prevCpuInfo), vm_size_t(prevCpuInfoSize))
+            self.prevCpuInfo = nil
+        }
     }
     
     public func setup() {
@@ -80,14 +89,22 @@ class CPULoadReader {
                 self.numCPUs = 1
             }
         }
-        self.cores = SystemKit.shared.device.info.cpu?.cores
+        if let cores = SystemKit.shared.device.info.cpu?.cores {
+            self.eCoreIndices = cores.filter { $0.type == .efficiency }.map { Int($0.id) }
+            self.pCoreIndices = cores.filter { $0.type == .performance }.map { Int($0.id) }
+        }
     }
     
     public func read() -> CPU_Load? {
-        let result: kern_return_t = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &self.numCPUsU, &self.cpuInfo, &self.numCpuInfo)
+        self.CPUUsageLock.lock()
+        defer { self.CPUUsageLock.unlock() }
+        
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
+        
+        let result: kern_return_t = host_processor_info(hostPort, PROCESSOR_CPU_LOAD_INFO, &self.numCPUsU, &self.cpuInfo, &self.numCpuInfo)
         if result == KERN_SUCCESS {
-            self.CPUUsageLock.lock()
-            self.usagePerCore = []
+            self.usagePerCore.removeAll(keepingCapacity: true)
             
             for i in 0 ..< Int32(numCPUs) {
                 var inUse: Int32
@@ -112,7 +129,6 @@ class CPULoadReader {
                     self.usagePerCore.append(Double(inUse) / Double(total))
                 }
             }
-            self.CPUUsageLock.unlock()
             
             self.response.usagePerCore = self.usagePerCore
             
@@ -130,64 +146,53 @@ class CPULoadReader {
             error("host_processor_info(): \(String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error")")
         }
         
-        let cpuInfo = hostCPULoadInfo()
-        if cpuInfo == nil {
-            
+        guard let cpuInfo = hostCPULoadInfo(hostPort: hostPort) else {
             return nil
         }
         
-        let userDiff = Double(cpuInfo!.cpu_ticks.0 - self.previousInfo.cpu_ticks.0)
-        let sysDiff  = Double(cpuInfo!.cpu_ticks.1 - self.previousInfo.cpu_ticks.1)
-        let idleDiff = Double(cpuInfo!.cpu_ticks.2 - self.previousInfo.cpu_ticks.2)
-        let niceDiff = Double(cpuInfo!.cpu_ticks.3 - self.previousInfo.cpu_ticks.3)
+        let userDiff = Double(cpuInfo.cpu_ticks.0 - self.previousInfo.cpu_ticks.0)
+        let sysDiff  = Double(cpuInfo.cpu_ticks.1 - self.previousInfo.cpu_ticks.1)
+        let idleDiff = Double(cpuInfo.cpu_ticks.2 - self.previousInfo.cpu_ticks.2)
+        let niceDiff = Double(cpuInfo.cpu_ticks.3 - self.previousInfo.cpu_ticks.3)
         let totalTicks = sysDiff + userDiff + niceDiff + idleDiff
         
-        let system = sysDiff  / totalTicks
-        let user = userDiff  / totalTicks
-        let idle = idleDiff  / totalTicks
-        
-        if !system.isNaN {
-            self.response.systemLoad  = system
+        if totalTicks > 0 {
+            let system = sysDiff / totalTicks
+            let user = userDiff / totalTicks
+            let idle = idleDiff / totalTicks
+            
+            if !system.isNaN { self.response.systemLoad = system }
+            if !user.isNaN { self.response.userLoad = user }
+            if !idle.isNaN { self.response.idleLoad = idle }
         }
-        if !user.isNaN {
-            self.response.userLoad = user
-        }
-        if !idle.isNaN {
-            self.response.idleLoad = idle
-        }
-        self.previousInfo = cpuInfo!
+        self.previousInfo = cpuInfo
         self.response.totalUsage = self.response.systemLoad + self.response.userLoad
         
-        if let cores = self.cores {
-            let eCoresList: [Double] = cores.filter({ $0.type == .efficiency }).compactMap { (c: core_s) in
-                if self.response.usagePerCore.indices.contains(Int(c.id)) {
-                    return self.response.usagePerCore[Int(c.id)]
-                }
-                return 0
+        if !self.eCoreIndices.isEmpty {
+            var sum: Double = 0
+            for idx in self.eCoreIndices where self.response.usagePerCore.indices.contains(idx) {
+                sum += self.response.usagePerCore[idx]
             }
-            let pCoresList: [Double] = cores.filter({ $0.type == .performance }).compactMap { (c: core_s) in
-                if self.response.usagePerCore.indices.contains(Int(c.id)) {
-                    return self.response.usagePerCore[Int(c.id)]
-                }
-                return 0
-            }
-            
-            self.response.usageECores = eCoresList.reduce(0, +)/Double(eCoresList.count)
-            self.response.usagePCores = pCoresList.reduce(0, +)/Double(pCoresList.count)
+            self.response.usageECores = sum / Double(self.eCoreIndices.count)
         }
-//        print(self.response)
-//        self.callback(self.response)
+        if !self.pCoreIndices.isEmpty {
+            var sum: Double = 0
+            for idx in self.pCoreIndices where self.response.usagePerCore.indices.contains(idx) {
+                sum += self.response.usagePerCore[idx]
+            }
+            self.response.usagePCores = sum / Double(self.pCoreIndices.count)
+        }
         return self.response
     }
     
-    private func hostCPULoadInfo() -> host_cpu_load_info? {
+    private func hostCPULoadInfo(hostPort: mach_port_t) -> host_cpu_load_info? {
         let count = MemoryLayout<host_cpu_load_info>.stride/MemoryLayout<integer_t>.stride
         var size = mach_msg_type_number_t(count)
         var cpuLoadInfo = host_cpu_load_info()
         
         let result: kern_return_t = withUnsafeMutablePointer(to: &cpuLoadInfo) {
             $0.withMemoryRebound(to: integer_t.self, capacity: count) {
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &size)
+                host_statistics(hostPort, HOST_CPU_LOAD_INFO, $0, &size)
             }
         }
         if result != KERN_SUCCESS {
@@ -387,7 +392,7 @@ public class FrequencyReader{
             channels.append(channel)
         }
         
-        let chan = channels[0]
+        guard let chan = channels.first else { return nil }
         for i in 1..<channels.count {
             IOReportMergeChannels(chan, channels[i], nil)
         }
@@ -439,8 +444,10 @@ public class FrequencyReader{
     }
     
     private func collectIOSamples(data: CFDictionary) -> [IOSample] {
-        let dict = data as! [String: Any]
-        let items = dict["IOReportChannels"] as! CFArray
+        guard let dict = data as? [String: Any], let rawItems = dict["IOReportChannels"] else {
+            return []
+        }
+        let items = rawItems as! CFArray
         let itemSize = CFArrayGetCount(items)
         
         var samples = [IOSample]()
@@ -488,6 +495,7 @@ public class AverageReader {
         }
         
         let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         guard let raw = String(data: outputData, encoding: .utf8), let line = raw.split(separator: "\n").first else {
             return []
         }
@@ -549,6 +557,7 @@ public class CPUProcessReader {
         
         let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         let output = String(data: outputData, encoding: .utf8)
         _ = String(data: errorData, encoding: .utf8)
         guard let output, !output.isEmpty else { return [] }

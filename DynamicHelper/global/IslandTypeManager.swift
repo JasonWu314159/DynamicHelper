@@ -139,19 +139,34 @@ class IslandTypeManager: ObservableObject {
         OutsideChangeIslandType(outsideChange: outsideChangeInfo(type: to, animate: Animate, Enforce: EnforceChange))
     }
     
-    func OutsideChangeIslandType(outsideChange OusideChangeInfo:outsideChangeInfo, tofirst:Bool = false){
-        islandViewChangeQueue.append(OusideChangeInfo)
-        if !isPendingOutsideChange{
-            isPendingOutsideChange = true
-            // 安排在下一幀執行
-            DispatchQueue.main.async {
-                let ChangeInfo = self.islandViewChangeQueue.sorted(by: {$0.type.level > $1.type.level})[0]
-                self.ousideEnforceChange = ChangeInfo.Enforce
-                self.outsideChange = ChangeInfo.type
-                self.ousideChangeWithAnimate = ChangeInfo.animate
-                self.islandViewChangeQueue = []
-                self.isPendingOutsideChange = false
+    func OutsideChangeIslandType(outsideChange OusideChangeInfo: outsideChangeInfo, tofirst: Bool = false) {
+        let enqueue = {
+            self.islandViewChangeQueue.append(OusideChangeInfo)
+            if !self.isPendingOutsideChange {
+                self.isPendingOutsideChange = true
+                // 安排在下一幀執行
+                DispatchQueue.main.async {
+                    guard var best = self.islandViewChangeQueue.first else {
+                        self.isPendingOutsideChange = false
+                        return
+                    }
+                    for item in self.islandViewChangeQueue.dropFirst() {
+                        if item.type.level > best.type.level {
+                            best = item
+                        }
+                    }
+                    self.ousideEnforceChange = best.Enforce
+                    self.outsideChange = best.type
+                    self.ousideChangeWithAnimate = best.animate
+                    self.islandViewChangeQueue.removeAll(keepingCapacity: true)
+                    self.isPendingOutsideChange = false
+                }
             }
+        }
+        if Thread.isMainThread {
+            enqueue()
+        } else {
+            DispatchQueue.main.async(execute: enqueue)
         }
     }
     

@@ -212,30 +212,27 @@ class VolumeFunc {
         
         
         for deviceID in deviceIDs {
-            var deviceName = "" as CFString
-            var nameSize = UInt32(MemoryLayout<CFString>.size)
+            var deviceName: Unmanaged<CFString>?
+            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
             var nameAddress = AudioObjectPropertyAddress(
                 mSelector: kAudioObjectPropertyName,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
             
-            let nameStatus = withUnsafeMutablePointer(to: &deviceName) { ptr in
-                AudioObjectGetPropertyData(
-                    deviceID,
-                    &nameAddress,
-                    0,
-                    nil,
-                    &nameSize,
-                    ptr
-                )
-            }
+            let nameStatus = AudioObjectGetPropertyData(
+                deviceID,
+                &nameAddress,
+                0,
+                nil,
+                &nameSize,
+                &deviceName
+            )
             
-            if nameStatus == noErr {
-                let name = deviceName as String
-                Devices[deviceID] = (name,getDeviceType(deviceID))
+            if nameStatus == noErr, let name = deviceName?.takeRetainedValue() as String? {
+                Devices[deviceID] = (name, getDeviceType(deviceID))
             } else {
-                Devices[deviceID] = ("unknown",.unkown)
+                Devices[deviceID] = ("unknown", .unkown)
             }
         }
         return Devices
@@ -302,8 +299,7 @@ class VolumeFunc {
         )
         
         if status == noErr {
-            VolumeListenerManager.VolumeManager.removeVolumeListener()
-            VolumeListenerManager.VolumeManager.setupVolumeListener()
+            VolumeListenerManager.VolumeManager.setupVolumeListener(force: true)
         } else {
             print("❌ 切換預設輸出裝置失敗: \(status)")
         }
@@ -345,22 +341,85 @@ class VolumeFunc {
 final class VolumeListenerManager: ObservableObject {
     static let VolumeManager = VolumeListenerManager()
     
-    private var queue = DispatchQueue(label: "VolumeListenerQueue")
+    private let queue = DispatchQueue(label: "VolumeListenerQueue")
     private var outputDeviceID = AudioDeviceID(0)
     private var volumeBlock: AudioObjectPropertyListenerBlock?
+    private var systemDeviceBlock: AudioObjectPropertyListenerBlock?
     private var installedAddrs: [AudioObjectPropertyAddress] = []
 
     @Published var volume: Float32 = 0
     @Published var isMuted: Bool = false
     @Published var canGetVolume: Bool = true
 
-    init() { setupVolumeListener() }
-    deinit { removeVolumeListener() }
+    init() {
+        registerDefaultDeviceListener()
+        setupVolumeListener()
+    }
 
-    func setupVolumeListener() {
+    deinit {
+        removeSystemDeviceListener()
         removeVolumeListener()
+    }
 
-        guard let dev = defaultOutputDevice() else { return }
+    private func registerDefaultDeviceListener() {
+        queue.sync {
+            guard systemDeviceBlock == nil else { return }
+            var devAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let sysBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.setupVolumeListenerOnQueue(force: true)
+            }
+            let st = AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &devAddr,
+                queue,
+                sysBlock
+            )
+            if st == noErr {
+                systemDeviceBlock = sysBlock
+            }
+        }
+    }
+
+    private func removeSystemDeviceListener() {
+        queue.sync {
+            guard let block = systemDeviceBlock else { return }
+            var devAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &devAddr,
+                queue,
+                block
+            )
+            systemDeviceBlock = nil
+        }
+    }
+
+    func setupVolumeListener(force: Bool = false) {
+        queue.async { [weak self] in
+            self?.setupVolumeListenerOnQueue(force: force)
+        }
+    }
+
+    private func setupVolumeListenerOnQueue(force: Bool) {
+        guard let dev = defaultOutputDevice() else {
+            removeVolumeListenerOnQueue()
+            refreshOnQueue()
+            return
+        }
+        if !force && outputDeviceID == dev && volumeBlock != nil {
+            refreshOnQueue()
+            return
+        }
+        
+        removeVolumeListenerOnQueue()
         outputDeviceID = dev
 
         // 根據可用路徑決定要聽哪些屬性
@@ -389,32 +448,26 @@ final class VolumeListenerManager: ObservableObject {
                                mElement: kAudioObjectPropertyElementMain))
         }
 
-        volumeBlock = { [weak self] _, _ in self?.refresh() }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.refreshOnQueue()
+        }
+        volumeBlock = block
 
-        if let block = volumeBlock {
-            for var a in addrs {
-                let st = AudioObjectAddPropertyListenerBlock(dev, &a, queue, block)
-                if st == noErr { installedAddrs.append(a) }
-            }
+        for var a in addrs {
+            let st = AudioObjectAddPropertyListenerBlock(dev, &a, queue, block)
+            if st == noErr { installedAddrs.append(a) }
         }
 
-        // 再加：預設輸出裝置變更時，重建監聽
-        var devAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let sysBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.setupVolumeListener()
-            return// noErr
-        }
-        _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
-                                                &devAddr, queue, sysBlock)
-
-        refresh()
+        refreshOnQueue()
     }
 
     func removeVolumeListener() {
+        queue.sync {
+            removeVolumeListenerOnQueue()
+        }
+    }
+
+    private func removeVolumeListenerOnQueue() {
         guard outputDeviceID != 0 else { return }
         if let block = volumeBlock {
             for var a in installedAddrs {
@@ -423,14 +476,19 @@ final class VolumeListenerManager: ObservableObject {
         }
         installedAddrs.removeAll()
         volumeBlock = nil
+        outputDeviceID = 0
     }
 
-    private func refresh() {
+    private func refreshOnQueue() {
+        let v = VolumeFunc.getSystemVolume()
+        let newCanGet = (v != nil)
+        let newVolume = v ?? 0
+        let newMuted = VolumeFunc.isSystemMuted()
+        
         DispatchQueue.main.async {
-            let v = VolumeFunc.getSystemVolume()
-            self.canGetVolume = (v != nil)
-            self.volume = v ?? 0
-            self.isMuted = VolumeFunc.isSystemMuted()
+            if self.canGetVolume != newCanGet { self.canGetVolume = newCanGet }
+            if self.volume != newVolume { self.volume = newVolume }
+            if self.isMuted != newMuted { self.isMuted = newMuted }
         }
     }
 }

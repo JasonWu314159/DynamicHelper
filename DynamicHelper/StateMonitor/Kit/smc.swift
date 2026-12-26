@@ -155,6 +155,8 @@ extension Float {
 public class SMC {
     public static let shared = SMC()
     private var conn: io_connect_t = 0
+    private let lock = NSLock()
+    private var keyInfoCache: [UInt32: (dataSize: IOByteCount32, dataType: String)] = [:]
     
     public init() {
         var result: kern_return_t
@@ -191,78 +193,90 @@ public class SMC {
     }
     
     public func close() -> kern_return_t {
-        return IOServiceClose(conn)
+        lock.lock()
+        defer { lock.unlock() }
+        guard conn != 0 else { return kIOReturnSuccess }
+        let res = IOServiceClose(conn)
+        conn = 0
+        return res
     }
     
     public func getValue(_ key: String) -> Double? {
-        var result: kern_return_t = 0
-        var val: SMCVal_t = SMCVal_t(key)
+        guard key.utf8.count == 4 else { return nil }
+        let keyCode = FourCharCode(fromString: key)
         
-        result = read(&val)
-        if result != kIOReturnSuccess {
-            print("Error read(\(key)): " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
+        lock.lock()
+        defer { lock.unlock() }
+        
+        guard conn != 0 else { return nil }
+        guard let (dataSize, dataType, outputBytes) = readBytesLocked(keyCode: keyCode) else {
             return nil
         }
         
-        if val.dataSize > 0 {
-            if val.bytes.first(where: { $0 != 0 }) == nil && val.key != "FS! " && val.key != "F0Md" && val.key != "F1Md" {
-                return nil
+        let size = min(Int(dataSize), 32)
+        guard size > 0 else { return nil }
+        
+        return withUnsafeBytes(of: outputBytes) { raw -> Double? in
+            if key != "FS! " && key != "F0Md" && key != "F1Md" {
+                var hasNonZero = false
+                for i in 0..<size {
+                    if raw[i] != 0 {
+                        hasNonZero = true
+                        break
+                    }
+                }
+                if !hasNonZero { return nil }
             }
             
-            switch val.dataType {
+            switch dataType {
             case SMCDataType.UI8.rawValue:
-                return Double(val.bytes[0])
+                return Double(raw[0])
             case SMCDataType.UI16.rawValue:
-                return Double(UInt16(bytes: (val.bytes[0], val.bytes[1])))
+                return Double(UInt16(bytes: (raw[0], raw[1])))
             case SMCDataType.UI32.rawValue:
-                return Double(UInt32(bytes: (val.bytes[0], val.bytes[1], val.bytes[2], val.bytes[3])))
+                return Double(UInt32(bytes: (raw[0], raw[1], raw[2], raw[3])))
             case SMCDataType.SP1E.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
+                let result: Double = Double(UInt16(raw[0]) * 256 + UInt16(raw[1]))
                 return Double(result / 16384)
             case SMCDataType.SP3C.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
+                let result: Double = Double(UInt16(raw[0]) * 256 + UInt16(raw[1]))
                 return Double(result / 4096)
             case SMCDataType.SP4B.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
+                let result: Double = Double(UInt16(raw[0]) * 256 + UInt16(raw[1]))
                 return Double(result / 2048)
             case SMCDataType.SP5A.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
+                let result: Double = Double(UInt16(raw[0]) * 256 + UInt16(raw[1]))
                 return Double(result / 1024)
             case SMCDataType.SP69.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
+                let result: Double = Double(UInt16(raw[0]) * 256 + UInt16(raw[1]))
                 return Double(result / 512)
             case SMCDataType.SP78.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
+                let intValue: Double = Double(Int(raw[0]) * 256 + Int(raw[1]))
                 return Double(intValue / 256)
             case SMCDataType.SP87.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
+                let intValue: Double = Double(Int(raw[0]) * 256 + Int(raw[1]))
                 return Double(intValue / 128)
             case SMCDataType.SP96.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
+                let intValue: Double = Double(Int(raw[0]) * 256 + Int(raw[1]))
                 return Double(intValue / 64)
             case SMCDataType.SPA5.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
+                let result: Double = Double(UInt16(raw[0]) * 256 + UInt16(raw[1]))
                 return Double(result / 32)
             case SMCDataType.SPB4.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
+                let intValue: Double = Double(Int(raw[0]) * 256 + Int(raw[1]))
                 return Double(intValue / 16)
             case SMCDataType.SPF0.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
+                let intValue: Double = Double(Int(raw[0]) * 256 + Int(raw[1]))
                 return intValue
             case SMCDataType.FLT.rawValue:
-                let value: Float? = Float(val.bytes)
-                if value != nil {
-                    return Double(value!)
-                }
-                return nil
+                guard size >= MemoryLayout<Float>.size else { return nil }
+                return Double(raw.loadUnaligned(fromByteOffset: 0, as: Float.self))
             case SMCDataType.FPE2.rawValue:
-                return Double(Int(fromFPE2: (val.bytes[0], val.bytes[1])))
+                return Double(Int(fromFPE2: (raw[0], raw[1])))
             default:
                 return nil
             }
         }
-        
-        return nil
     }
     
     public func getStringValue(_ key: String) -> String? {
@@ -308,17 +322,22 @@ public class SMC {
     public func getAllKeys() -> [String] {
         var list: [String] = []
         
-        let keysNum: Double? = self.getValue("#KEY")
-        if keysNum == nil {
-            print("ERROR no keys count found")
+        guard let keysNum = self.getValue("#KEY"), keysNum > 0 else {
             return list
         }
+        
+        let count = Int(keysNum)
+        list.reserveCapacity(count)
+        
+        lock.lock()
+        defer { lock.unlock() }
+        guard conn != 0 else { return list }
         
         var result: kern_return_t = 0
         var input: SMCKeyData_t = SMCKeyData_t()
         var output: SMCKeyData_t = SMCKeyData_t()
         
-        for i in 0...Int(keysNum!) {
+        for i in 0..<count {
             input = SMCKeyData_t()
             output = SMCKeyData_t()
             
@@ -473,22 +492,64 @@ public class SMC {
     
     // MARK: - internal functions
     
+    private func readBytesLocked(keyCode: UInt32) -> (dataSize: IOByteCount32, dataType: String, bytes: SMCKeyData_t.SMCBytes_t)? {
+        var input = SMCKeyData_t()
+        var output = SMCKeyData_t()
+        input.key = keyCode
+        
+        let info: (dataSize: IOByteCount32, dataType: String)
+        if let cached = keyInfoCache[keyCode] {
+            info = cached
+        } else {
+            input.data8 = SMCKeys.readKeyInfo.rawValue
+            let result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
+            if result != kIOReturnSuccess {
+                return nil
+            }
+            info = (output.keyInfo.dataSize, output.keyInfo.dataType.toString())
+            keyInfoCache[keyCode] = info
+        }
+        
+        input.keyInfo.dataSize = info.dataSize
+        input.data8 = SMCKeys.readBytes.rawValue
+        
+        let result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
+        if result != kIOReturnSuccess {
+            return nil
+        }
+        
+        return (info.dataSize, info.dataType, output.bytes)
+    }
+    
     private func read(_ value: UnsafeMutablePointer<SMCVal_t>) -> kern_return_t {
+        guard value.pointee.key.utf8.count == 4 else { return kIOReturnBadArgument }
+        let keyCode = FourCharCode(fromString: value.pointee.key)
+        
+        lock.lock()
+        defer { lock.unlock() }
+        guard conn != 0 else { return kIOReturnNotOpen }
+        
         var result: kern_return_t = 0
         var input = SMCKeyData_t()
         var output = SMCKeyData_t()
+        input.key = keyCode
         
-        input.key = FourCharCode(fromString: value.pointee.key)
-        input.data8 = SMCKeys.readKeyInfo.rawValue
-        
-        result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
-        if result != kIOReturnSuccess {
-            return result
+        let info: (dataSize: IOByteCount32, dataType: String)
+        if let cached = keyInfoCache[keyCode] {
+            info = cached
+        } else {
+            input.data8 = SMCKeys.readKeyInfo.rawValue
+            result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
+            if result != kIOReturnSuccess {
+                return result
+            }
+            info = (output.keyInfo.dataSize, output.keyInfo.dataType.toString())
+            keyInfoCache[keyCode] = info
         }
         
-        value.pointee.dataSize = UInt32(output.keyInfo.dataSize)
-        value.pointee.dataType = output.keyInfo.dataType.toString()
-        input.keyInfo.dataSize = output.keyInfo.dataSize
+        value.pointee.dataSize = UInt32(info.dataSize)
+        value.pointee.dataType = info.dataType
+        input.keyInfo.dataSize = info.dataSize
         input.data8 = SMCKeys.readBytes.rawValue
         
         result = call(SMCKeys.kernelIndex.rawValue, input: &input, output: &output)
@@ -496,12 +557,17 @@ public class SMC {
             return result
         }
         
-        memcpy(&value.pointee.bytes, &output.bytes, Int(value.pointee.dataSize))
+        memcpy(&value.pointee.bytes, &output.bytes, min(Int(value.pointee.dataSize), 32))
         
         return kIOReturnSuccess
     }
     
     private func write(_ value: SMCVal_t) -> kern_return_t {
+        guard value.key.utf8.count == 4 else { return kIOReturnBadArgument }
+        lock.lock()
+        defer { lock.unlock() }
+        guard conn != 0 else { return kIOReturnNotOpen }
+        
         var input = SMCKeyData_t()
         var output = SMCKeyData_t()
         

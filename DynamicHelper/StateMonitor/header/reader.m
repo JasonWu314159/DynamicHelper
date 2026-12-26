@@ -16,9 +16,13 @@ NSDictionary*AppleSiliconSensors(int32_t page, int32_t usage, int32_t type) {
     NSDictionary* dictionary = @{@"PrimaryUsagePage":@(page),@"PrimaryUsage":@(usage)};
     
     IOHIDEventSystemClientRef system = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    if (system == NULL) {
+        return nil;
+    }
     IOHIDEventSystemClientSetMatching(system, (__bridge CFDictionaryRef)dictionary);
     CFArrayRef services = IOHIDEventSystemClientCopyServices(system);
     if (services == nil) {
+        CFRelease(system);
         return nil;
     }
     

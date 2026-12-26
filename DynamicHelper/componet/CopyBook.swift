@@ -72,46 +72,19 @@ class StringStorage: ObservableObject {
 
 
 struct CopyBookScroller: View {
-    @State private var offsetX:CGFloat = 0
-    @State private var maxWidth:CGFloat = 0
-    @State private var lastItemCount: Int = 0
     var body: some View {
         ZStack() {
-            
             CopyBook()
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear {
-                            maxWidth = geo.size.width
-                        }
-                }
-            )
             RoundedRectangle(cornerRadius: 5)
                 .stroke(
                     Color(red: 0.5, green: 0.5, blue: 0.5),
                     lineWidth: 0
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .scaleEffect(x:1.05, y:1.1)
+                .scaleEffect(x: 1.05, y: 1.1)
         }
-        .frame(height: 50,alignment: .leading)
+        .frame(height: 50, alignment: .leading)
         .frame(maxWidth: .infinity)
-    }
-    
-    func offsetAnimation(_ to:CGFloat,duration:Double = 0.2){
-        
-        let stepTime = 0.01
-        let d = (duration * 100).rounded() / 100
-        let totalSteps = Int(d/stepTime)
-        let deltha:CGFloat = to - offsetX
-        let delthaEveryStep:CGFloat = deltha / CGFloat(totalSteps)
-        for i in 0..<totalSteps{
-            DispatchQueue.main.asyncAfter(deadline: .now() + stepTime*CGFloat(i)){
-                offsetX += delthaEveryStep
-                if offsetX < 0{offsetX=0;return}
-            }
-        }
     }
 }
 
@@ -178,7 +151,7 @@ struct CopyBook_Previews:View {
     
     init(previews: (String,Bool), id: Int) {
         _previews = State(initialValue: previews.0)
-        isAppear = previews.1
+        _isAppear = State(initialValue: previews.1)
         self.id = id
     }
     var body: some View {
@@ -208,10 +181,12 @@ struct CopyBook_Previews:View {
                                         withAnimation(.easeInOut(duration: 0.2)){
                                             offsetX = -objectWidth
                                         }
-                                        widthAnimate(0,duration:0.2)
+                                        widthAnimate(0, duration: 0.2)
                                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.21) {
-                                            StringStorage.shared.Item.remove(at: id)
-                                            StringStorage.shared.containID = UUID()
+                                            if id >= 0 && id < StringStorage.shared.Item.count {
+                                                StringStorage.shared.Item.remove(at: id)
+                                                StringStorage.shared.containID = UUID()
+                                            }
                                         }
                                     }
                                 }
@@ -237,8 +212,10 @@ struct CopyBook_Previews:View {
             else{CopyAndPaste(1)}
         }
         .onAppear {
-            if(isAppear){return}
-            StringStorage.shared.Item[id].1 = true
+            if isAppear { return }
+            if id >= 0 && id < StringStorage.shared.Item.count {
+                StringStorage.shared.Item[id].1 = true
+            }
             offsetX = -objectWidth
             withAnimation(.easeInOut(duration: 0.2)){
                 offsetX = 0
@@ -248,13 +225,15 @@ struct CopyBook_Previews:View {
         }
     }
     func CopyAndPaste(_ i:Int){
-        if(i == 0){//貼上
+        if i == 0 {//貼上
             let pasteboard = NSPasteboard.general
             if let copied = pasteboard.string(forType: .string) {
                 previews = copied
-                StringStorage.shared.Item[id].0 = previews
+                if id >= 0 && id < StringStorage.shared.Item.count {
+                    StringStorage.shared.Item[id].0 = previews
+                }
             }
-        }else if(i == 1){
+        } else if i == 1 {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(previews, forType: .string)

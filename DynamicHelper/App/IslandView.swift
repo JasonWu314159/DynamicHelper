@@ -10,6 +10,8 @@ import AppKit
 
 struct IslandView: View {
     @ObservedObject var island = IslandTypeManager.shared
+    @ObservedObject private var musicMonitor = MusicPlaybackMonitor.shared
+    @ObservedObject private var frontAppMonitor = FrontAppMonitor.shared
     @State private var dummyState = false
     @State private var isPlayingGame: Bool = false
     @State private var isPlayingMusic: Bool = false
@@ -25,17 +27,21 @@ struct IslandView: View {
 
     @State private var mousePosition: CGPoint = CGPoint()
     
-    @State private var MonitorTimer: Timer? = nil
+    @State private var idleKeepAliveTimer: Timer? = nil
+    @State private var resizeCompletionWorkItem: DispatchWorkItem? = nil
+    @State private var dragPollWorkItem: DispatchWorkItem? = nil
+    @State private var pendingTargetType: IslandTypeManager.IslandType? = nil
     
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
+                let effectiveShadowHidden = (pendingTargetType ?? island.getNowIslandType()) == .hide
                 RoundedRectangle(cornerRadius: windowDownRadius)
-                    .fill(Color.black.opacity(island.checkNowIslandTypeIs(.hide) ? 0.3 : 0.7))
+                    .fill(Color.black.opacity(effectiveShadowHidden ? 0.3 : 0.7))
                     .blur(radius: windowUpRadius/2) // 模糊模擬陰影散射
-                    .frame(width: windowWidth-windowUpRadius*2, height: windowHeight+windowUpRadius)
-                    .offset(y:-windowUpRadius/2)
+                    .frame(width: max(0, windowWidth - windowUpRadius * 2), height: windowHeight + windowUpRadius)
+                    .offset(y: -windowUpRadius / 2)
                 
                 HStack {
                     HStack{
@@ -125,7 +131,27 @@ struct IslandView: View {
                 .onAppear(){
                     island.refreshIsland()
                     startIdleKeepAlive()
-                    StartMonitorTimer()
+                    evaluateBackgroundModes()
+                }
+                .onDisappear {
+                    idleKeepAliveTimer?.invalidate()
+                    idleKeepAliveTimer = nil
+                    resizeCompletionWorkItem?.cancel()
+                    resizeCompletionWorkItem = nil
+                    dragPollWorkItem?.cancel()
+                    dragPollWorkItem = nil
+                    pendingTargetType = nil
+                }
+                .onChange(of: frontAppMonitor.isFrontAppGame) { _, _ in
+                    evaluateBackgroundModes()
+                }
+                .onChange(of: musicMonitor.isPlaying) { _, _ in
+                    evaluateBackgroundModes()
+                }
+                .onChange(of: island.isTypeChanging) { _, changing in
+                    if !changing {
+                        evaluateBackgroundModes()
+                    }
                 }
                 .onChange(of: hoverState.isDragger) {
                     getMousePosition()
@@ -162,79 +188,147 @@ struct IslandView: View {
         }
     }
     
-    func getMousePosition(){
+    func getMousePosition() {
+        dragPollWorkItem?.cancel()
+        dragPollWorkItem = nil
         mousePosition = getMousePoint()
         ViewSpace.AirDrop.checkHovering(mousePosition)
         ViewSpace.FileDrop.checkHovering(mousePosition)
-        if(hoverState.isDragger){
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05)
-            {
+        if hoverState.isDragger {
+            let work = DispatchWorkItem {
                 getMousePosition()
             }
+            dragPollWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
         }
     }
     
-    func refreshWindowSize(isAnimated:Bool = true){
-        if(!island.ShouldRefreshIsland()){island.resetOutsideChange();return}
+    private func resolveEffectiveType(_ rawType: IslandTypeManager.IslandType) -> IslandTypeManager.IslandType {
+        var resolved = rawType
+        isPlayingGame = frontAppMonitor.isFrontAppGame
+        isPlayingMusic = musicMonitor.isPlaying
+        if resolved == .hide && isPlayingGame { resolved = .gameMode }
+        if resolved == .hide && isPlayingMusic { resolved = .onMusicPlaying }
+        return resolved
+    }
+    
+    func refreshWindowSize(isAnimated: Bool = true) {
+        if !island.ShouldRefreshIsland() { island.resetOutsideChange(); return }
+        
+        let rawType = island.outsideChange ?? .hide
+        let type = resolveEffectiveType(rawType)
+        let effectiveCurrentType = pendingTargetType ?? island.getNowIslandType()
+        
+        // 避免目標狀態與目前（或正在切換中的目標）完全相同時重複縮放視窗造成畫面裁切
+        if !island.ousideEnforceChange && type == effectiveCurrentType {
+            island.resetOutsideChange()
+            return
+        }
+        
+        resizeCompletionWorkItem?.cancel()
+        resizeCompletionWorkItem = nil
         island.setIslandViewChangeState(isChanging: true)
-        var type = island.outsideChange ?? .hide
-        if type == .hide && isPlayingGame{type = .gameMode}
-        if type == .hide && isPlayingMusic{type = .onMusicPlaying}
+        
         let hasnotch = IslandTypeManager.hasNotch
-        let LastTypeSize = IslandTypeManager.shared.getNowWindowSize()
+        let LastTypeSize = IslandTypeManager.getWindowSize(effectiveCurrentType)
         let NewTypeSize = IslandTypeManager.getWindowSize(type)
         let NewTypeRadius = IslandTypeManager.getWindowRadius(type)
-        if(!hasnotch && island.checkNowIslandTypeIs(.hide)){windowWidth=190;windowHeight=1}
-        let isToSmall = IslandTypeManager.isIslandTypeToSmall(from: island.getNowIslandType(), to: type)
-        let isToBig = IslandTypeManager.isIslandTypeToBig(from: island.getNowIslandType(), to: type)
-        let animateTime:CGFloat = isAnimated ? 0.5 : 0 
+        if !hasnotch && effectiveCurrentType == .hide { windowWidth = 190; windowHeight = 1 }
         
-        withAnimation(.spring(response: animateTime, dampingFraction: isToBig ? 0.5 : 0.75)){
-            if(!hasnotch && type == .hide){windowWidth=10}
-            else{windowWidth = NewTypeSize.width}
+        let isToSmall = IslandTypeManager.isIslandTypeToSmall(from: effectiveCurrentType, to: type)
+        let isToBig = IslandTypeManager.isIslandTypeToBig(from: effectiveCurrentType, to: type)
+        let animateTime: CGFloat = isAnimated ? 0.5 : 0
+        
+        // 確保外層 NSWindow 畫布在整個動畫期間始終大於目前與目標尺寸，避免收合時被裁切成方形
+        let maxW = max(max(LastTypeSize.width, windowWidth), NewTypeSize.width)
+        let maxH = max(max(LastTypeSize.height, windowHeight), NewTypeSize.height)
+        let canvasSize = CGSize(width: maxW * 1.5, height: maxH * 1.5)
+        appDelegate.update(size: canvasSize)
+        var noAnimTx = Transaction()
+        noAnimTx.disablesAnimations = true
+        withTransaction(noAnimTx) {
+            windowPosX = canvasSize.width / 2
+        }
+        
+        withAnimation(.spring(response: animateTime, dampingFraction: isToBig ? 0.5 : 0.75)) {
+            if !hasnotch && type == .hide { windowWidth = 10 }
+            else { windowWidth = NewTypeSize.width }
             windowHeight = NewTypeSize.height
             windowUpRadius = NewTypeRadius.up
             windowDownRadius = NewTypeRadius.down
-            windowPosY = windowHeight/2+windowUpRadius/2
+            windowPosY = windowHeight / 2 + windowUpRadius / 2
         }
-        var size = CGSize(width: max(LastTypeSize.width,NewTypeSize.width), height: max(LastTypeSize.height,NewTypeSize.height))
-        size.height *= 1.5
-        size.width *= 1.5
-        appDelegate.update(size: size)
-        windowPosX = size.width/2
-        if(isToSmall || isToBig){
-            island.changeIslandType(.hide)
+        
+        pendingTargetType = type
+        
+        if isToSmall && isAnimated {
+            // 收合過程先快速淡出展開內容並維持純黑圓角平滑縮小，等收合完成再淡入音樂/遊戲等精簡畫面
+            withAnimation(.easeOut(duration: 0.12)) {
+                island.changeIslandType(.hide)
+            }
+        } else {
+            if isToSmall || isToBig {
+                island.changeIslandType(.hide)
+            }
+            withAnimation(.easeInOut(duration: animateTime)) {
+                island.changeIslandType(type)
+            }
         }
-        withAnimation(.easeInOut(duration: animateTime)){
-            island.changeIslandType(type)
-        }
+        
         island.changelastIslandType(type)
         island.resetOutsideChange()
-        DispatchQueue.main.asyncAfter(deadline: .now() + animateTime*(isToBig ? 1.5 : 1)) {
-            let type = island.getNowIslandType()
-            let NewTypeSize = IslandTypeManager.getWindowSize(type)
-            appDelegate.update(type: type)
-            windowPosX = NewTypeSize.width/2
-            windowWidth = NewTypeSize.width
-            
+        
+        let settleDelay = isAnimated ? animateTime * (isToBig ? 1.5 : 1.05) : 0
+        let completionWork = DispatchWorkItem {
+            let finalType = pendingTargetType ?? island.getNowIslandType()
+            let finalSize = IslandTypeManager.getWindowSize(finalType)
+            appDelegate.update(type: finalType)
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                windowPosX = finalSize.width / 2
+                windowWidth = finalSize.width
+            }
+            if isToSmall && isAnimated && finalType != .hide {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    island.changeIslandType(finalType)
+                }
+            }
+            pendingTargetType = nil
             island.setIslandViewChangeState(isChanging: false)
-            
+        }
+        resizeCompletionWorkItem = completionWork
+        if settleDelay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: completionWork)
+        } else {
+            completionWork.perform()
         }
     }
     
-    func onHoverEvent(_ hovering:Bool? = nil){
+    func onHoverEvent(_ hovering: Bool? = nil) {
+        let mouseLocation = NSEvent.mouseLocation
+        let screen = ScreenMonitor.getNowScreen()
+        let localPoint = CGPoint(
+            x: mouseLocation.x - screen.frame.origin.x - screen.frame.width / 2 + windowWidth / 2,
+            y: screen.frame.height - mouseLocation.y + screen.frame.origin.y
+        )
         let WindowRect = NSRect(
-            origin: NSPoint(x: -1,y: -1),
-            size: CGSize(width: windowWidth, height: windowHeight+1)
-        )        
-        let h = WindowRect.contains(getMousePoint())
-        var type = island.getNowIslandType()
-        if(type != .Drop){
-            type = h ? island.lastWindowType : .hide
-        }else if(!h){
-            type = .hide
+            origin: NSPoint(x: -1, y: -1),
+            size: CGSize(width: windowWidth, height: windowHeight + 1)
+        )
+        let h = WindowRect.contains(localPoint)
+        let effectiveCurrentType = pendingTargetType ?? island.getNowIslandType()
+        var targetType = effectiveCurrentType
+        if effectiveCurrentType.level < IslandTypeManager.StandardSizeLevel {
+            if h {
+                targetType = island.lastWindowType
+            }
+        } else if !h {
+            targetType = .hide
         }
-        island.OutsideChangeIslandType(to: type)
+        if targetType != effectiveCurrentType {
+            island.OutsideChangeIslandType(to: targetType)
+        }
     }
     
     func onDraggerEvent(_ hovering:Bool? = nil){
@@ -247,38 +341,34 @@ struct IslandView: View {
     }
     
     func startIdleKeepAlive() {
-        Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in
+        idleKeepAliveTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in
             dummyState.toggle() // 這樣 SwiftUI 會 refresh 並避免 App Nap
         }
+        timer.tolerance = 60
+        idleKeepAliveTimer = timer
     }
     
+    private func evaluateBackgroundModes() {
+        if island.isTypeChanging { return }
+        MonitorIsPlayingGame()
+        MonitorIsMusicPlaying()
+    }
     
-    func StartMonitorTimer(){
-        MonitorTimer?.invalidate()
-        MonitorTimer = nil
-        MonitorTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-            if island.isTypeChanging {return}
-            MonitorIsPlayingGame()
-            MonitorIsMusicPlaying()
+    func MonitorIsPlayingGame() {
+        isPlayingGame = frontAppMonitor.isFrontAppGame
+        if !isPlayingGame && island.checkNowIslandTypeIs(.gameMode) {
+            island.OutsideChangeIslandType(to: .hide, EnforceChange: true)
+        }
+        if island.getNowIslandType().level < IslandTypeManager.IslandType.gameMode.level && isPlayingGame {
+            island.OutsideChangeIslandType(to: .gameMode, EnforceChange: true)
         }
     }
     
-    
-    
-    func MonitorIsPlayingGame(){
-        isPlayingGame = isLikelyGameApp()
-        if(!isPlayingGame && island.checkNowIslandTypeIs(.gameMode)){
-            island.OutsideChangeIslandType(to: .hide,EnforceChange: true)
-        }
-        if(island.getNowIslandType().level < IslandTypeManager.IslandType.gameMode.level && isPlayingGame){
-            island.OutsideChangeIslandType(to: .gameMode,EnforceChange: true)
-        }
-    }
-    
-    func MonitorIsMusicPlaying(){
-        isPlayingMusic = (isMusicPlaying() ?? false)
-        if isPlayingMusic && island.getNowIslandType().level < IslandTypeManager.IslandType.onMusicPlaying.level{
-            island.OutsideChangeIslandType(to: .onMusicPlaying,EnforceChange: true)
+    func MonitorIsMusicPlaying() {
+        isPlayingMusic = musicMonitor.isPlaying
+        if isPlayingMusic && island.getNowIslandType().level < IslandTypeManager.IslandType.onMusicPlaying.level {
+            island.OutsideChangeIslandType(to: .onMusicPlaying, EnforceChange: true)
         }
     }
     

@@ -9,11 +9,14 @@ import AppKit
 import Cocoa
 
 class ScreenMonitor {
-    var appDelegate: AppDelegate
-    static var nowScreen:NSScreen = NSScreen()
+    weak var appDelegate: AppDelegate?
+    static var nowScreen: NSScreen = NSScreen.main ?? NSScreen()
+    private static var cachedScreen: NSScreen?
+    private static var cachedPos: Int = Int.min
     
     init(_ app: AppDelegate) {
         appDelegate = app
+        ScreenMonitor.invalidateCache()
         ScreenMonitor.nowScreen = ScreenMonitor.getNowScreen()
         NotificationCenter.default.addObserver(
             self,
@@ -21,66 +24,73 @@ class ScreenMonitor {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
-        print("🔧 螢幕監聽已啟用")
     }
     
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
     
+    static func invalidateCache() {
+        cachedScreen = nil
+        cachedPos = Int.min
+    }
+    
     @objc private func handleScreenChange(notification: Notification) {
-        print("🖥️ 螢幕設定變更")
-        print(NSScreen.screens)
+        ScreenMonitor.invalidateCache()
         ScreenMonitor.nowScreen = ScreenMonitor.getNowScreen()
-        for (index, screen) in NSScreen.screens.enumerated() {
-            print("螢幕 \(index): frame = \(screen.frame)")
-        }
         DispatchQueue.main.async {
             IslandTypeManager.shared.refreshIsland()
         }
-        // 你也可以在這裡加上自動調整視窗或通知 AppDelegate 的邏輯
     }
     
     func refreshWindowSize(
         window: NSWindow,
-        winType:IslandTypeManager.IslandType = IslandTypeManager.shared.getNowIslandType()
+        winType: IslandTypeManager.IslandType = IslandTypeManager.shared.getNowIslandType()
     ) {
         var size = IslandTypeManager.getWindowSize(winType)
-        let sizeDelta: CGFloat = IslandTypeManager.getWindowRadius(winType).up*2
+        let sizeDelta: CGFloat = IslandTypeManager.getWindowRadius(winType).up * 2
         size.height += sizeDelta
-        refreshWindowSize(window: window, size:size)
+        refreshWindowSize(window: window, size: size)
     }
     
-    func refreshWindowSize(window: NSWindow,size: CGSize = IslandTypeManager.shared.getNowWindowSize()){
+    func refreshWindowSize(window: NSWindow, size: CGSize = IslandTypeManager.shared.getNowWindowSize()) {
         let screen = ScreenMonitor.getNowScreen()
         let frame = NSRect(
             origin: NSPoint(
                 x: screen.frame.origin.x + screen.frame.size.width / 2 - size.width / 2,
-                y: screen.frame.origin.y + screen.frame.size.height-size.height+IslandTypeManager.EdgeToTop
+                y: screen.frame.origin.y + screen.frame.size.height - size.height + IslandTypeManager.EdgeToTop
             ),
             size: size
         )
         window.setFrame(frame, display: true, animate: false)
     }
     
-    
-    
     static func getNowScreen() -> NSScreen {
-        let Screens = getAllScreenInfo()
-        var screen:NSScreen
-        if(defaultWindowPos == -1){
-            for i in Screens{
-                if i.isBuiltin{
-                    return i.screen
-                }
-            }
-            screen = Screens[0].screen
-        }else if(defaultWindowPos < Screens.count){
-            screen = Screens[defaultWindowPos].screen
-        }else{
-            screen = Screens[Screens.count-1].screen
+        if let cached = cachedScreen, cachedPos == defaultWindowPos {
+            return cached
         }
+        
+        let screens = getAllScreenInfo()
+        guard !screens.isEmpty else {
+            return NSScreen.main ?? nowScreen
+        }
+        
+        let screen: NSScreen
+        if defaultWindowPos == -1 {
+            if let builtin = screens.first(where: { $0.isBuiltin }) {
+                screen = builtin.screen
+            } else {
+                screen = screens[0].screen
+            }
+        } else if defaultWindowPos >= 0 && defaultWindowPos < screens.count {
+            screen = screens[defaultWindowPos].screen
+        } else {
+            screen = screens[screens.count - 1].screen
+        }
+        
+        cachedScreen = screen
+        cachedPos = defaultWindowPos
+        nowScreen = screen
         return screen
     }
-    
 }

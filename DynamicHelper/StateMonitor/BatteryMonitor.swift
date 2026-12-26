@@ -47,6 +47,12 @@ class BatteryMonitor {
     
     private var usage: Battery_Usage = Battery_Usage()
     
+    deinit {
+        if service != 0 {
+            IOObjectRelease(service)
+        }
+    }
+    
     public func read() -> Battery_Usage?{
         let psInfo = IOPSCopyPowerSourcesInfo().takeRetainedValue()
         let psList = IOPSCopyPowerSourcesList(psInfo).takeRetainedValue() as [CFTypeRef]
@@ -83,20 +89,19 @@ class BatteryMonitor {
                 if !isARM {
                     self.usage.state = list[kIOPSBatteryHealthKey] as? String
                 }
-                self.usage.health = Int((Double(100 * self.usage.maxCapacity) / Double(self.usage.designedCapacity)).rounded(.toNearestOrEven))
+                if self.usage.designedCapacity > 0 {
+                    self.usage.health = Int((Double(100 * self.usage.maxCapacity) / Double(self.usage.designedCapacity)).rounded(.toNearestOrEven))
+                }
                 
                 self.usage.amperage = self.getIntValue("Amperage" as CFString) ?? 0
                 self.usage.voltage = self.getVoltage() ?? 0
                 self.usage.temperature = self.getTemperature() ?? 0
                 
                 var ACwatts: Int = 0
-                if let ACDetails = IOPSCopyExternalPowerAdapterDetails() {
-                    if let ACList = ACDetails.takeRetainedValue() as? [String: Any] {
-                        guard let watts = ACList[kIOPSPowerAdapterWattsKey] else {
-                            return nil
-                        }
-                        ACwatts = Int(watts as! Int)
-                    }
+                if let ACDetails = IOPSCopyExternalPowerAdapterDetails(),
+                   let ACList = ACDetails.takeRetainedValue() as? [String: Any],
+                   let watts = ACList[kIOPSPowerAdapterWattsKey] as? Int {
+                    ACwatts = watts
                 }
                 self.usage.ACwatts = ACwatts
                 
@@ -113,6 +118,7 @@ class BatteryMonitor {
     }
     
     private func getBoolValue(_ forIdentifier: CFString) -> Bool? {
+        guard self.service != 0 else { return nil }
         if let value = IORegistryEntryCreateCFProperty(self.service, forIdentifier, kCFAllocatorDefault, 0) {
             return value.takeRetainedValue() as? Bool
         }
@@ -120,6 +126,7 @@ class BatteryMonitor {
     }
     
     private func getIntValue(_ identifier: CFString) -> Int? {
+        guard self.service != 0 else { return nil }
         if let value = IORegistryEntryCreateCFProperty(self.service, identifier, kCFAllocatorDefault, 0) {
             return value.takeRetainedValue() as? Int
         }
@@ -127,6 +134,7 @@ class BatteryMonitor {
     }
     
     private func getDoubleValue(_ identifier: CFString) -> Double? {
+        guard self.service != 0 else { return nil }
         if let value = IORegistryEntryCreateCFProperty(self.service, identifier, kCFAllocatorDefault, 0) {
             return value.takeRetainedValue() as? Double
         }
@@ -141,13 +149,14 @@ class BatteryMonitor {
     }
     
     private func getTemperature() -> Double? {
-        if let value = IORegistryEntryCreateCFProperty(self.service, "Temperature" as CFString, kCFAllocatorDefault, 0) {
-            return value.takeRetainedValue() as! Double / 100.0
+        if let value = self.getDoubleValue("Temperature" as CFString) {
+            return value / 100.0
         }
         return nil
     }
     
     private func getChargerData() -> [String: Any]? {
+        guard self.service != 0 else { return nil }
         if let chargerData = IORegistryEntryCreateCFProperty(service, "ChargerData" as CFString, kCFAllocatorDefault, 0) {
             return chargerData.takeRetainedValue() as? [String: Any]
         }
@@ -188,6 +197,7 @@ public class BatteryProcessReader{
         }
         
         let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         if outputData.isEmpty {
             return []
         }

@@ -15,16 +15,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var space = CGSSpace(level: Int(INT_MAX))
     var settingsWindowDelegate: SettingsWindowDelegate!
     var powerMonitor: PowerMonitor?
+    var loginObserverToken: NSObjectProtocol?
     
     var islandView: IslandView!
-    var remoteControlChooseWindowDelegate:RemoteControlChooseWindowDelegate!
+    var remoteControlChooseWindowDelegate: RemoteControlChooseWindowDelegate!
     var isProgrammaticallyClosingRemoteControlWindow = false
     var keepAliveTimer: Timer?
     var keepAliveActivity: NSObjectProtocol?
     
     var screenMonitor: ScreenMonitor!
-    
-    
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         getSettings()
@@ -32,22 +31,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             hoverState: HoverState.IslandHoverState,
             appDelegate: self
         )
-        powerMonitor = PowerMonitor()
+        powerMonitor = PowerMonitor.shared
         screenMonitor = ScreenMonitor(self)
         SetShortCutKey()
         LoginObserver(notification)
-        let _ = CPULoadReader.shared.read()
         
+        // Pre-warm CPU reader & SystemKit in background so app window renders immediately
+        DispatchQueue.global(qos: .utility).async {
+            _ = CPULoadReader.shared.read()
+        }
         
         let hostView = NSHostingView(rootView: islandView)
         let contentSize = hostView.fittingSize // 取得實際尺寸
         
-        let screenWidth = NSScreen.main?.frame.width ?? 800
+        let targetScreen = ScreenMonitor.getNowScreen()
+        let screenWidth = targetScreen.frame.width
         let windowWidth: CGFloat = contentSize.width
         let windowHeight: CGFloat = contentSize.height
         
-        let rect = NSRect(x: (screenWidth - windowWidth) / 2,
-                          y: NSScreen.main!.frame.height-windowHeight+IslandTypeManager.EdgeToTop,
+        let rect = NSRect(x: targetScreen.frame.origin.x + (screenWidth - windowWidth) / 2,
+                          y: targetScreen.frame.origin.y + targetScreen.frame.height - windowHeight + IslandTypeManager.EdgeToTop,
                           width: windowWidth,
                           height: windowHeight)
         
@@ -59,7 +62,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.level = NSWindow.Level(rawValue: 200)//min:102 max:500
         window.ignoresMouseEvents = false
         window.hasShadow = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary,.stationary]
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         
         window.contentView = hostView
         window.makeKeyAndOrderFront(nil)
@@ -70,36 +73,51 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     func update(type: IslandTypeManager.IslandType) {
         guard let win = self.window else { return }
-        screenMonitor.refreshWindowSize(window:win, winType: type)
+        screenMonitor.refreshWindowSize(window: win, winType: type)
     }
     
     func update(size: CGSize) {
         guard let win = self.window else { return }
-        screenMonitor.refreshWindowSize(window:win, size:size)
+        screenMonitor.refreshWindowSize(window: win, size: size)
     }
-    
     
     func preventAppNap() {
         keepAliveActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.idleSystemSleepDisabled, .userInitiated],
+            options: [.userInitiatedAllowingIdleSystemSleep],
             reason: "Prevent App Nap for Dynamic Island"
         )
     }
     
     func startKeepAliveTimer() {
-        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+        keepAliveTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.window?.orderFrontRegardless()
-            NSLog("KeepAliveTimer triggered - Window still alive")
         }
+        timer.tolerance = 60
+        keepAliveTimer = timer
     }
     
     func applicationWillTerminate(_ notification: Notification) {
-        screenMonitor = nil // 自動 deinit 時會 removeObserver
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
+        if let activity = keepAliveActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            keepAliveActivity = nil
+        }
+        if let token = loginObserverToken {
+            DistributedNotificationCenter.default().removeObserver(token)
+            loginObserverToken = nil
+        }
+        HotKeyManager.shared.unregisterHotKey()
+        SystemAudioSpectrumEngine.shared.shutdownImmediately()
+        if RemoteInputInterceptor.shared.isControling {
+            RemoteInputInterceptor.shared.stopControl()
+        }
+        RemoteInputInterceptor.shared.ConnectSocket?.stop()
+        screenMonitor = nil
         DeleteAllCopyFile()
     }
-    
-    
 }
 
 

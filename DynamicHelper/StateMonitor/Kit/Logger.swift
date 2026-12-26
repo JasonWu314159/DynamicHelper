@@ -92,7 +92,7 @@ public class NextLog {
         var prefix = ""
         
         if options.contains(.timestamp) {
-            self.space(&prefix, NextLog.timestampFormatter.string(from: Date()))
+            self.space(&prefix, NextLog.formattedTimestamp())
         }
         
         if options.contains(.file) {
@@ -126,11 +126,18 @@ public class NextLog {
 }
 
 extension NextLog {
-    private static var timestampFormatter: DateFormatter {
+    private static let timestampLock = NSLock()
+    private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return formatter
+    }()
+    
+    private static func formattedTimestamp() -> String {
+        timestampLock.lock()
+        defer { timestampLock.unlock() }
+        return timestampFormatter.string(from: Date())
     }
     
     private struct StdoutOutputStream: Writer {

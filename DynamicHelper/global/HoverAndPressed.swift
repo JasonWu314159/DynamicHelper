@@ -42,6 +42,7 @@ struct HoverPressEffect: ViewModifier {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in
+                        guard !isPressed else { return }
                         withAnimation(.spring(response: 0.15, dampingFraction: 0.8)) {
                             isPressed = true
                         }

@@ -48,43 +48,48 @@ struct TextFormat {
         if [unit.ibyte_s,unit.ibyte].contains(Unit){isBinary = true}
     }
     
-    private func Format(haveSpace:Bool = false) -> String{
-        let bigPrefixes = ["", "K", "M", "G", "T", "P", "E"]
-        let smallPrefixes = ["", "m", "µ", "n", "p", "f", "a"]
-        
+    private static let bigPrefixes = ["", "K", "M", "G", "T", "P", "E"]
+    private static let smallPrefixes = ["", "m", "µ", "n", "p", "f", "a"]
+    
+    private func Format(haveSpace: Bool = false) -> String {
         var v = Value
         var index = 0
-        let range:Double = isBinary ? 1024 : 1000
+        let range: Double = isBinary ? 1024 : 1000
         
         let s = haveSpace ? " " : ""
-        if v == 0 { return "0\(s)\(Unit.rawValue)" }
-        
+        if !v.isFinite || v == 0 { return "0\(s)\(Unit.rawValue)" }
         
         if !Unit.canPrefix {
-            if Unit == .percent{ v*=100 }
-            let l:Int = Int(log10(v))+1
-            let formatted = String(format: "%.\(length-l)f", v)
+            if Unit == .percent { v *= 100 }
+            let mag = abs(v)
+            let l: Int = mag > 0 ? Int(log10(mag)) + 1 : 1
+            let decimals = max(0, length - l)
+            let formatted = String(format: "%.\(decimals)f", v)
             return "\(formatted)\(s)\(Unit.rawValue)"
         }
         
         if abs(v) >= 1 {
             // 大於等於 1 → K, M, G...
-            while abs(v) >= range && index < bigPrefixes.count - 1 {
+            while abs(v) >= range && index < Self.bigPrefixes.count - 1 {
                 v /= range
                 index += 1
             }
-            let l:Int = Int(log10(v))+1
-            let formatted = String(format: "%.\(length-l)f", v)
-            return "\(formatted)\(s)\(bigPrefixes[index])\(Unit.rawValue)"
+            let mag = abs(v)
+            let l: Int = mag > 0 ? Int(log10(mag)) + 1 : 1
+            let decimals = max(0, length - l)
+            let formatted = String(format: "%.\(decimals)f", v)
+            return "\(formatted)\(s)\(Self.bigPrefixes[index])\(Unit.rawValue)"
         } else {
             // 小於 1 → m, µ, n...
-            while abs(v) < 1 && index < smallPrefixes.count - 1 {
+            while abs(v) < 1 && index < Self.smallPrefixes.count - 1 {
                 v *= range
                 index += 1
             }
-            let l:Int = Int(log10(v))+1
-            let formatted = String(format: "%.\(length-l)f", v)
-            return "\(formatted)\(s)\(smallPrefixes[index])\(Unit.rawValue)"
+            let mag = abs(v)
+            let l: Int = mag > 0 ? Int(log10(mag)) + 1 : 1
+            let decimals = max(0, length - l)
+            let formatted = String(format: "%.\(decimals)f", v)
+            return "\(formatted)\(s)\(Self.smallPrefixes[index])\(Unit.rawValue)"
         }
     }
     

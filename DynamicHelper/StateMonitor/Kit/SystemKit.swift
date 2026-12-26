@@ -88,7 +88,20 @@ public struct model_s {
     public let name: String
     public let year: Int
     public let type: deviceType
-    public var icon: NSImage = NSImage(named: NSImage.Name("imacPro"))!
+    private var _icon: NSImage?
+    
+    public var icon: NSImage {
+        get { _icon ?? NSImage(named: NSImage.Name("imacPro")) ?? NSImage() }
+        set { _icon = newValue }
+    }
+    
+    public init(id: String = "", name: String, year: Int, type: deviceType, icon: NSImage? = nil) {
+        self.id = id
+        self.name = name
+        self.year = year
+        self.type = type
+        self._icon = icon
+    }
 }
 
 public struct os_s {
@@ -140,11 +153,81 @@ public struct disk_s: Codable {
     public var size: Int64? = nil
 }
 
+internal final class HardwareInfoStorage {
+    private let lock = NSLock()
+    let ramGroup = DispatchGroup()
+    let gpuGroup = DispatchGroup()
+    let diskGroup = DispatchGroup()
+    
+    private var _ram: ram_s?
+    private var _gpu: [gpu_s]?
+    private var _disk: [disk_s]?
+    
+    func setRam(_ value: ram_s?) {
+        lock.lock()
+        _ram = value
+        lock.unlock()
+    }
+    
+    func getRam() -> ram_s? {
+        ramGroup.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return _ram
+    }
+    
+    func setGpu(_ value: [gpu_s]?) {
+        lock.lock()
+        _gpu = value
+        lock.unlock()
+    }
+    
+    func getGpu() -> [gpu_s]? {
+        gpuGroup.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return _gpu
+    }
+    
+    func setDisk(_ value: [disk_s]?) {
+        lock.lock()
+        _disk = value
+        lock.unlock()
+    }
+    
+    func getDisk() -> [disk_s]? {
+        diskGroup.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return _disk
+    }
+}
+
 public struct info_s {
     public var cpu: cpu_s? = nil
-    public var ram: ram_s? = nil
-    public var gpu: [gpu_s]? = nil
-    public var disk: [disk_s]? = nil
+    internal var storage: HardwareInfoStorage? = nil
+    private var _ram: ram_s? = nil
+    private var _gpu: [gpu_s]? = nil
+    private var _disk: [disk_s]? = nil
+    
+    public var ram: ram_s? {
+        get { storage != nil ? storage?.getRam() : _ram }
+        set {
+            if let storage { storage.setRam(newValue) } else { _ram = newValue }
+        }
+    }
+    public var gpu: [gpu_s]? {
+        get { storage != nil ? storage?.getGpu() : _gpu }
+        set {
+            if let storage { storage.setGpu(newValue) } else { _gpu = newValue }
+        }
+    }
+    public var disk: [disk_s]? {
+        get { storage != nil ? storage?.getDisk() : _disk }
+        set {
+            if let storage { storage.setDisk(newValue) } else { _disk = newValue }
+        }
+    }
 }
 
 public struct device_s {
@@ -201,10 +284,31 @@ public class SystemKit {
         self.device.os = os_s(name: osDict[version] ?? "Unknown", version: systemVersion, build: build)
         
         self.device.info.cpu = self.getCPUInfo()
-        self.device.info.ram = self.getRamInfo()
-        self.device.info.gpu = self.getGPUInfo()
-        self.device.info.disk = self.getDiskInfo()
         self.device.platform = self.getPlatform()
+        
+        // Load slow subprocess-based hardware info (system_profiler / diskutil) concurrently in background
+        // so app launch never stalls the main thread.
+        let storage = HardwareInfoStorage()
+        self.device.info.storage = storage
+        let bgQueue = DispatchQueue.global(qos: .utility)
+        
+        storage.ramGroup.enter()
+        bgQueue.async {
+            storage.setRam(self.getRamInfo())
+            storage.ramGroup.leave()
+        }
+        
+        storage.gpuGroup.enter()
+        bgQueue.async {
+            storage.setGpu(self.getGPUInfo())
+            storage.gpuGroup.leave()
+        }
+        
+        storage.diskGroup.enter()
+        bgQueue.async {
+            storage.setDisk(self.getDiskInfo())
+            storage.diskGroup.leave()
+        }
     }
     
     public func getModelID() -> String? {
@@ -230,17 +334,20 @@ public class SystemKit {
             kIOMainPortDefault,
             IOServiceMatching("IOPlatformExpertDevice")
         )
+        guard service != 0 else { return (nil, nil) }
+        defer { IOObjectRelease(service) }
         
         var modelIdentifier: String?
-        if let property = IORegistryEntryCreateCFProperty(service, "model" as CFString, kCFAllocatorDefault, 0), let value = property.takeUnretainedValue() as? Data {
+        if let property = IORegistryEntryCreateCFProperty(service, "model" as CFString, kCFAllocatorDefault, 0),
+           let value = property.takeRetainedValue() as? Data {
             modelIdentifier = String(data: value, encoding: .utf8)?.trimmingCharacters(in: .controlCharacters)
         }
         
         var serialNumber: String?
-        if let property = IORegistryEntryCreateCFProperty(service, kIOPlatformSerialNumberKey as CFString, kCFAllocatorDefault, 0), let value = property.takeUnretainedValue() as? String {
+        if let property = IORegistryEntryCreateCFProperty(service, kIOPlatformSerialNumberKey as CFString, kCFAllocatorDefault, 0),
+           let value = property.takeRetainedValue() as? String {
             serialNumber = value.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
         }
-        IOObjectRelease(service)
         
         return (modelIdentifier, serialNumber)
     }
@@ -282,8 +389,11 @@ public class SystemKit {
             hostInfo.deallocate()
         }
         
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
+        
         let result = hostInfo.withMemoryRebound(to: integer_t.self, capacity: Int(size)) {
-            host_info(mach_host_self(), HOST_BASIC_INFO, $0, &size)
+            host_info(hostPort, HOST_BASIC_INFO, $0, &size)
         }
         
         if result != KERN_SUCCESS {
@@ -320,24 +430,23 @@ public class SystemKit {
             return nil
         }
         
-        var service: io_registry_entry_t = 1
+        defer { IOObjectRelease(iterator) }
+        
         var list: [core_s] = []
         var pCores: Int32? = nil
         var eCores: Int32? = nil
         
-        while service != 0 {
-            service = IOIteratorNext(iterator)
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
             
             var entry: io_iterator_t = io_iterator_t()
             if IORegistryEntryGetChildIterator(service, kIOServicePlane, &entry) != kIOReturnSuccess {
                 continue
             }
-            var child: io_registry_entry_t = 1
-            while child != 0 {
-                child = IOIteratorNext(entry)
-                guard child != 0 else {
-                    continue
-                }
+            defer { IOObjectRelease(entry) }
+            
+            while case let child = IOIteratorNext(entry), child != 0 {
+                defer { IOObjectRelease(child) }
                 
                 guard let name = getIOName(child),
                       let props = getIOProperties(child) else { continue }
@@ -371,13 +480,8 @@ public class SystemKit {
                         return pointer.load(as: Int32.self)
                     }
                 }
-                
-                IOObjectRelease(child)
             }
-            IOObjectRelease(entry)
-            IOObjectRelease(service)
         }
-        IOObjectRelease(iterator)
         
         return (eCores, pCores, list)
     }
@@ -528,6 +632,7 @@ public class SystemKit {
             print("Error find AppleARMIODevice: " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
             return nil
         }
+        defer { IOObjectRelease(iterator) }
         let isM4: Bool = cpuName.lowercased().contains("m4")
         
         var eFreq: [Int32] = []
@@ -537,11 +642,11 @@ public class SystemKit {
             defer { IOObjectRelease(child) }
             guard let name = getIOName(child), name == "pmgr", let props = getIOProperties(child) else { continue }
             
-            if let data = props.value(forKey: "voltage-states1-sram") {
-                eFreq = convertCFDataToArr(data as! CFData, isM4)
+            if let data = props.value(forKey: "voltage-states1-sram") as? Data {
+                eFreq = convertCFDataToArr(data as CFData, isM4)
             }
-            if let data = props.value(forKey: "voltage-states5-sram") {
-                pFreq = convertCFDataToArr(data as! CFData, isM4)
+            if let data = props.value(forKey: "voltage-states5-sram") as? Data {
+                pFreq = convertCFDataToArr(data as CFData, isM4)
             }
         }
         
@@ -599,42 +704,43 @@ public class SystemKit {
     }
     
     private func getIcon(type: deviceType, year: Int) -> NSImage {
+        let fallback = NSImage(named: NSImage.Name("imacPro")) ?? NSImage()
         switch type {
         case .macMini:
             if year >= 2024 {
-                return NSImage(named: NSImage.Name("macMini2024"))!
+                return NSImage(named: NSImage.Name("macMini2024")) ?? fallback
             }
             if year >= 2020 && year <= 2023 {
-                return NSImage(named: NSImage.Name("macMini2020"))!
+                return NSImage(named: NSImage.Name("macMini2020")) ?? fallback
             }
-            return NSImage(named: NSImage.Name("macMini"))!
+            return NSImage(named: NSImage.Name("macMini")) ?? fallback
         case .macStudio:
-            return NSImage(named: NSImage.Name("macStudio"))!
+            return NSImage(named: NSImage.Name("macStudio")) ?? fallback
         case .iMacPro:
-            return NSImage(named: NSImage.Name("imacPro"))!
+            return fallback
         case .macPro:
             switch year {
             case 2019:
-                return NSImage(named: NSImage.Name("macPro2019"))!
+                return NSImage(named: NSImage.Name("macPro2019")) ?? fallback
             default:
-                return NSImage(named: NSImage.Name("macPro"))!
+                return NSImage(named: NSImage.Name("macPro")) ?? fallback
             }
         case .iMac:
-            return NSImage(named: NSImage.Name("imac"))!
+            return NSImage(named: NSImage.Name("imac")) ?? fallback
         case .macbook:
-            return NSImage(named: NSImage.Name("macbookAir"))!
+            return NSImage(named: NSImage.Name("macbookAir")) ?? fallback
         case .macbookAir:
             if year >= 2022 {
-                return NSImage(named: NSImage.Name("macbookAir"))!
+                return NSImage(named: NSImage.Name("macbookAir")) ?? fallback
             }
-            return NSImage(named: NSImage.Name("macbookAir4thGen"))!
+            return NSImage(named: NSImage.Name("macbookAir4thGen")) ?? fallback
         case .macbookPro:
             if year >= 2021 {
-                return NSImage(named: NSImage.Name("macbookPro5thGen"))!
+                return NSImage(named: NSImage.Name("macbookPro5thGen")) ?? fallback
             }
-            return NSImage(named: NSImage.Name("macbookPro"))!
+            return NSImage(named: NSImage.Name("macbookPro")) ?? fallback
         default:
-            return NSImage(named: NSImage.Name("imacPro"))!
+            return fallback
         }
     }
     

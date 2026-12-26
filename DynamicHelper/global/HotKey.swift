@@ -10,13 +10,31 @@ import Carbon.HIToolbox
 
 class HotKeyManager {
     static let shared = HotKeyManager()
+    private static let hotKeySignature: OSType = OSType(bitPattern: Int32(truncatingIfNeeded: "HK01".fourCharCodeValue))
     
     private var hotKeyRef: EventHotKeyRef?
+    private var eventHandlerRef: EventHandlerRef?
+    private var hotKeyHandler: (() -> Void)?
+    
+    deinit {
+        unregisterHotKey()
+        if let handlerRef = eventHandlerRef {
+            RemoveEventHandler(handlerRef)
+            eventHandlerRef = nil
+        }
+    }
+    
+    func unregisterHotKey() {
+        if let existingRef = hotKeyRef {
+            UnregisterEventHotKey(existingRef)
+            hotKeyRef = nil
+        }
+    }
     
     func registerHotKey(keyCode: UInt32, modifiers: UInt32, handler: @escaping () -> Void) {
-        let eventHotKeyID = EventHotKeyID(signature: OSType(bitPattern: Int32(truncatingIfNeeded: "HK01".fourCharCodeValue)),id: 1)
+        unregisterHotKey()
         
-        // 將 handler 存起來，配合回調使用
+        let eventHotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: 1)
         self.hotKeyHandler = handler
         
         // 註冊快捷鍵
@@ -32,27 +50,37 @@ class HotKeyManager {
             return
         }
         
-        // 安裝熱鍵事件處理
-        InstallEventHandler(GetApplicationEventTarget(), { (nextHandler, theEvent, userData) in
-            var hotKeyID = EventHotKeyID()
-            GetEventParameter(theEvent,
-                              EventParamName(kEventParamDirectObject),
-                              EventParamType(typeEventHotKeyID),
-                              nil,
-                              MemoryLayout<EventHotKeyID>.size,
-                              nil,
-                              &hotKeyID)
-            
-            if hotKeyID.signature == OSType(bitPattern: Int32(truncatingIfNeeded: "HK01".fourCharCodeValue)) {
-                HotKeyManager.shared.hotKeyHandler?()
-            }
-            
-            return noErr
-        }, 1, [EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                            eventKind: UInt32(kEventHotKeyPressed))], nil, nil)
+        // 僅安裝一次熱鍵事件處理器，避免重複安裝造成洩漏或重複觸發
+        if eventHandlerRef == nil {
+            var eventType = EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            )
+            InstallEventHandler(
+                GetApplicationEventTarget(),
+                { (_, theEvent, _) in
+                    var hotKeyID = EventHotKeyID()
+                    GetEventParameter(theEvent,
+                                      EventParamName(kEventParamDirectObject),
+                                      EventParamType(typeEventHotKeyID),
+                                      nil,
+                                      MemoryLayout<EventHotKeyID>.size,
+                                      nil,
+                                      &hotKeyID)
+                    
+                    if hotKeyID.signature == HotKeyManager.hotKeySignature {
+                        HotKeyManager.shared.hotKeyHandler?()
+                    }
+                    
+                    return noErr
+                },
+                1,
+                &eventType,
+                nil,
+                &eventHandlerRef
+            )
+        }
     }
-    
-    private var hotKeyHandler: (() -> Void)?
 }
 
 extension String {

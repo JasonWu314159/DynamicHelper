@@ -39,6 +39,10 @@ public class Reachability {
         }
     }
     
+    deinit {
+        self.stop()
+    }
+    
     public func start() {
         guard let reachability = self.reachability, !self.isRunning else {
             error("reachability is nil or already started")

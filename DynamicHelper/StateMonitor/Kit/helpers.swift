@@ -473,15 +473,20 @@ public func syncShell(_ args: String) -> String {
     task.launchPath = "/bin/sh"
     task.arguments = ["-c", args]
     let pipe = Pipe()
+    defer {
+        pipe.fileHandleForReading.closeFile()
+    }
     
     task.standardOutput = pipe
-    task.launch()
-    task.waitUntilExit()
+    do {
+        try task.run()
+    } catch {
+        return ""
+    }
     
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    let output = String(data: data, encoding: .utf8)!
-    
-    return output
+    task.waitUntilExit()
+    return String(data: data, encoding: .utf8) ?? ""
 }
 
 //public func isNewestVersion(currentVersion: String, latestVersion: String) -> Bool {
@@ -645,11 +650,7 @@ public func getIOProperties(_ entry: io_registry_entry_t) -> NSDictionary? {
         return nil
     }
     
-    defer {
-        properties?.release()
-    }
-    
-    return properties?.takeUnretainedValue()
+    return properties?.takeRetainedValue()
 }
 
 internal func getIOName(_ entry: io_registry_entry_t) -> String? {
@@ -733,35 +734,41 @@ internal func convertCFDataToArr(_ data: CFData, _ isM4: Bool = false) -> [Int32
 //}
 //
 public extension UnitTemperature {
-    static var system: UnitTemperature {
+    static let system: UnitTemperature = {
         let measureFormatter = MeasurementFormatter()
         let measurement = Measurement(value: 0, unit: UnitTemperature.celsius)
         return measureFormatter.string(from: measurement).hasSuffix("C") ? .celsius : .fahrenheit
-    }
+    }()
     
     static var current: UnitTemperature {
-        let stringUnit: String = "system"
-        var unit = UnitTemperature.system
-        if stringUnit != "system" {
-            if let value = TemperatureUnits.first(where: { $0.key == stringUnit }), let temperatureUnit = value.additional as? UnitTemperature {
-                unit = temperatureUnit
-            }
-        }
-        return unit
+        return UnitTemperature.system
     }
 }
 
+private let temperatureFormatterLock = NSLock()
+private var temperatureFormatters: [Int: MeasurementFormatter] = [:]
+
 public func temperature(_ value: Double, defaultUnit: UnitTemperature = UnitTemperature.celsius, fractionDigits: Int = 0) -> String {
-    let formatter = MeasurementFormatter()
-    formatter.locale = Locale.init(identifier: "en_US")
-    formatter.numberFormatter.maximumFractionDigits = fractionDigits
-    if fractionDigits != 0 {
-        formatter.numberFormatter.minimumFractionDigits = fractionDigits
-    }
-    formatter.unitOptions = .providedUnit
-    
     var measurement = Measurement(value: value, unit: defaultUnit)
     measurement.convert(to: UnitTemperature.current)
+    
+    temperatureFormatterLock.lock()
+    defer { temperatureFormatterLock.unlock() }
+    
+    let formatter: MeasurementFormatter
+    if let cached = temperatureFormatters[fractionDigits] {
+        formatter = cached
+    } else {
+        let newFormatter = MeasurementFormatter()
+        newFormatter.locale = Locale(identifier: "en_US")
+        newFormatter.numberFormatter.maximumFractionDigits = fractionDigits
+        if fractionDigits != 0 {
+            newFormatter.numberFormatter.minimumFractionDigits = fractionDigits
+        }
+        newFormatter.unitOptions = .providedUnit
+        temperatureFormatters[fractionDigits] = newFormatter
+        formatter = newFormatter
+    }
     
     return formatter.string(from: measurement)
 }
@@ -839,6 +846,7 @@ public func process(path: String, arguments: [String]) -> String? {
     }
     
     let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
     let output = String(data: outputData, encoding: .utf8)
     guard let output, !output.isEmpty else { return nil }
     

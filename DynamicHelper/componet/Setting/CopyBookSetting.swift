@@ -20,7 +20,6 @@ struct CopyBookSetting: View {
                     Text("是").tag(true)
                     Text("否").tag(false)
                 }.onAppear {
-                    saveSettings()
                     shouldSaveCopyBook_ = shouldSaveCopyBook
                 }
                 .onChange(of: shouldSaveCopyBook_) { _ ,newValue in

@@ -24,6 +24,8 @@ class RemoteInputInterceptor {
     private var lastTimeIslandType: IslandTypeManager.IslandType = .hide
     private var ReconnectTimer: Timer?
     private var CurrentInputSource: TISInputSource?
+    private var cachedABCInputSource: TISInputSource?
+    private var lastAliveCheckTime: TimeInterval = 0
     
     public private(set) var isControling: Bool = false
     
@@ -39,22 +41,22 @@ class RemoteInputInterceptor {
     }
 
     func startContorl() -> Bool{
-        guard let ConnectSocket = self.ConnectSocket else {print("Socket daed"); return false }
-        var hasThisClient:Bool = false
-        ConnectSocket.connectedClients.forEach{ (_, info) in 
-            if info.ip == self.clientInfo.ip{
+        guard let ConnectSocket = self.ConnectSocket else { return false }
+        var hasThisClient: Bool = false
+        for (_, info) in ConnectSocket.getConnectedClients() {
+            if info.ip == self.clientInfo.ip {
                 self.clientInfo = info
                 hasThisClient = true
+                break
             }
         }
-        if !hasThisClient{print("no client"); return false }
+        if !hasThisClient { return false }
         
-        if !ConnectSocket.isAlive(info: self.clientInfo){print("client daed"); return false }
+        if !ConnectSocket.isAlive(info: self.clientInfo) { return false }
         
-        if isControling{print("already controling"); return false }
+        if isControling { return false }
         
-        
-        guard eventTap == nil else {print("???"); return false}
+        guard eventTap == nil else { return false }
         
         let eventTypes: [CGEventType] = [
             .keyDown, .keyUp, .flagsChanged,
@@ -102,19 +104,22 @@ class RemoteInputInterceptor {
         return true
     }
 
-    func HandleInputEvent(_ event: CGEvent)  {
+    func HandleInputEvent(_ event: CGEvent) {
         if isSelfGenerated(event) { return }
-        if !SwitchToABC(){print("switch to abc failed"); return}
-        if let nsEvent = NSEvent(cgEvent: event),
+        
+        let isKeyboardEvent = (event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged)
+        if isKeyboardEvent && !SwitchToABC() { return }
+        
+        if isKeyboardEvent,
+           let nsEvent = NSEvent(cgEvent: event),
            event.type == .keyDown || event.type == .flagsChanged {
             let keyCode = nsEvent.keyCode
             let flags = nsEvent.modifierFlags
 
             // ✅ 偵測中斷熱鍵：Command + Option + Escape（keyCode 53 是 Esc）
-            if (flags.contains(.command) && flags.contains(.option) && flags.contains(.control) && keyCode == kVK_ANSI_U) 
+            if (flags.contains(.command) && flags.contains(.option) && flags.contains(.control) && keyCode == kVK_ANSI_U)
                 || (flags.contains(.command) && flags.contains(.option) && keyCode == 53)
             {
-                print("🛑 偵測到強制停止熱鍵，取消攔截")
                 stopControl()
                 ConnectSocket?.stop()
                 return
@@ -126,23 +131,23 @@ class RemoteInputInterceptor {
         switch event.type {
         case .keyDown, .keyUp:
             if let nsEvent = NSEvent(cgEvent: event) {
+                let hid = KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode)
                 info["eventType"] = "\(event.type.rawValue)"
                 info["keyCode"] = nsEvent.keyCode
-                info["hidpage"] = KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode).page
-                info["hidusage"] = KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode).usage
+                info["hidpage"] = hid.page
+                info["hidusage"] = hid.usage
                 info["key"] = nsEvent.charactersIgnoringModifiers ?? "?"
                 let flags = nsEvent.modifierFlags
                 var ModifiersUsage: [UInt16] = []
                 var ModifiersPage: [UInt16] = []
                 
-                if flags.contains(.command) || flags.contains(.shift) || flags.contains(.control) || flags.contains(.option){
-                    ModifiersUsage.append(KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode).usage)
-                    ModifiersPage.append(KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode).page)
+                if flags.contains(.command) || flags.contains(.shift) || flags.contains(.control) || flags.contains(.option) {
+                    ModifiersUsage.append(hid.usage)
+                    ModifiersPage.append(hid.page)
                 }
                 
                 info["ModifiersUsage"] = ModifiersUsage
                 info["ModifiersPage"] = ModifiersPage
-                print(info)
             }
             
         case .flagsChanged:
@@ -154,33 +159,29 @@ class RemoteInputInterceptor {
                 var ModifiersUsage: [UInt16] = []
                 var ModifiersPage: [UInt16] = []
                 
-                if flags.contains(.command) || flags.contains(.shift) || flags.contains(.control) || flags.contains(.option){
-                    ModifiersUsage.append(KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode).usage)
-                    ModifiersPage.append(KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode).page)
+                if flags.contains(.command) || flags.contains(.shift) || flags.contains(.control) || flags.contains(.option) {
+                    let hid = KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode)
+                    ModifiersUsage.append(hid.usage)
+                    ModifiersPage.append(hid.page)
                 }
                 
                 info["ModifiersUsage"] = ModifiersUsage
                 info["ModifiersPage"] = ModifiersPage
-                print("info:\(info)")
             }
         case .mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
                 .leftMouseDragged, .rightMouseDragged, .scrollWheel, .otherMouseDown, .otherMouseDragged, .otherMouseUp:
             info["eventType"] = "\(event.type.rawValue)"
-//            let loc = event.location
-            let x:CGFloat = CGFloat(event.getIntegerValueField(.mouseEventDeltaX))
-            let y:CGFloat = CGFloat(event.getIntegerValueField(.mouseEventDeltaY))
+            let x: CGFloat = CGFloat(event.getIntegerValueField(.mouseEventDeltaX))
+            let y: CGFloat = CGFloat(event.getIntegerValueField(.mouseEventDeltaY))
 
-            print("x\(x) y\(y)")
             info["position"] = ["x": x, "y": y]
             if event.type == .scrollWheel {
                 info["scrollDeltaY"] = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
             }
-//            lastMousePosition = loc
             postMouseMove(to: lastMousePosition)
         default:
             return
         }
-//        return;
 
         if let json = try? JSONSerialization.data(withJSONObject: info),
            let jsonString = String(data: json, encoding: .utf8) {
@@ -193,25 +194,36 @@ class RemoteInputInterceptor {
                     alert.addButton(withTitle: "確定")
                     alert.runModal()
                 }
-                stopControl();
-                return 
-            }
-            if !ConnectSocket.isAlive(info: self.clientInfo){
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "連線失敗"
-                    alert.informativeText = "被控端已斷線"
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: "確定")
-                    alert.runModal()
-                }
-                stopControl();
-                return 
+                stopControl()
+                return
             }
             
-             print("📤to:\(clientInfo) 發送字串：\(jsonString)")
-            ConnectSocket.sendResponse(jsonString, to: clientInfo)
+            let now = CACurrentMediaTime()
+            let shouldProbeAlive = isKeyboardEvent || (now - lastAliveCheckTime > 0.5)
+            if shouldProbeAlive {
+                lastAliveCheckTime = now
+                if !ConnectSocket.isAlive(info: self.clientInfo) {
+                    showDisconnectedAlertAndStop()
+                    return
+                }
+            }
+            
+            if !ConnectSocket.sendResponse(jsonString, to: clientInfo) {
+                showDisconnectedAlertAndStop()
+            }
         }
+    }
+    
+    private func showDisconnectedAlertAndStop() {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "連線失敗"
+            alert.informativeText = "被控端已斷線"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "確定")
+            alert.runModal()
+        }
+        stopControl()
     }
 
     func stopControl() {
@@ -242,61 +254,60 @@ class RemoteInputInterceptor {
     }
     
     func ReconnectToLastComputer(DetectionTime: Double = 1, DetectionInterval: Double = 0.1) {
-        startFoundOtherComputer(DetectionTime:DetectionTime, DetectionInterval: DetectionInterval)
+        startFoundOtherComputer(DetectionTime: DetectionTime, DetectionInterval: DetectionInterval)
         ReconnectTimer?.invalidate()
         ReconnectTimer = nil
-        ReconnectTimer = Timer.scheduledTimer(withTimeInterval: DetectionInterval, repeats: true) { _ in
-            if self.startContorl(){
+        ReconnectTimer = Timer.scheduledTimer(withTimeInterval: DetectionInterval, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.startContorl() {
                 self.ReconnectTimer?.invalidate()
                 self.ReconnectTimer = nil
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime) {
-            self.ReconnectTimer?.invalidate()
-            self.ReconnectTimer = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime) { [weak self] in
+            self?.ReconnectTimer?.invalidate()
+            self?.ReconnectTimer = nil
         }
     }
     
-    func rememberCurrentInputSource(){
+    func rememberCurrentInputSource() {
         guard let currentInputSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
-            print("⚠️ 無法取得目前輸入法")
             return
         }
         CurrentInputSource = currentInputSource
     }
     
-    func SwitchToABC() -> Bool{
+    func SwitchToABC() -> Bool {
         guard let currentInputSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
-            print("⚠️ 無法取得目前輸入法")
             return false
         }
-        // 2. 找到英文（ABC）輸入法
-        let properties = [
-            kTISPropertyInputSourceID: "com.apple.keylayout.ABC"
-        ] as CFDictionary
-
-        guard let abcInputSources = TISCreateInputSourceList(properties, false)?.takeRetainedValue() as? [TISInputSource],
-              let abcInputSource = abcInputSources.first else {
-            print("⚠️ 無法找到 ABC 輸入法")
-            return false
+        let abcInputSource: TISInputSource
+        if let cached = cachedABCInputSource {
+            abcInputSource = cached
+        } else {
+            let properties = [
+                kTISPropertyInputSourceID: "com.apple.keylayout.ABC"
+            ] as CFDictionary
+            guard let abcInputSources = TISCreateInputSourceList(properties, false)?.takeRetainedValue() as? [TISInputSource],
+                  let first = abcInputSources.first else {
+                return false
+            }
+            cachedABCInputSource = first
+            abcInputSource = first
         }
         
         if currentInputSource != abcInputSource {
-            // 3. 切換成 ABC
             let statusSet = TISSelectInputSource(abcInputSource)
             if statusSet != noErr {
-                print("⚠️ 無法切換到 ABC 輸入法")
-                return false 
+                return false
             }
         }
         return true
     }
     
-    func SwitchToCurrent(){
-        let statusRestore = TISSelectInputSource(CurrentInputSource)
-        if statusRestore != noErr {
-            print("⚠️ 無法還原原本輸入法")
-        }
+    func SwitchToCurrent() {
+        guard let source = CurrentInputSource else { return }
+        _ = TISSelectInputSource(source)
     }
     
     private func tagAsSelfEvent(_ event: CGEvent) {
@@ -385,14 +396,13 @@ extension AppDelegate{
         HotKeyManager.shared.registerHotKey(
             keyCode: UInt32(kVK_ANSI_U),
             modifiers: UInt32(cmdKey | optionKey | controlKey)
-        ) {
-            print("✅ 快捷鍵 Cmd+Option+Control+U 被觸發")
-            let t:Double = 1
-            let i:Double = 0.1
-            RemoteInputInterceptor.shared.ReconnectToLastComputer(DetectionTime: t,DetectionInterval: i)
-            DispatchQueue.main.asyncAfter(deadline: .now() + t) {
-                if !RemoteInputInterceptor.shared.isControling{
-                    self.showRemoteControlChooseWindow()
+        ) { [weak self] in
+            let t: Double = 1
+            let i: Double = 0.1
+            RemoteInputInterceptor.shared.ReconnectToLastComputer(DetectionTime: t, DetectionInterval: i)
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+                if !RemoteInputInterceptor.shared.isControling {
+                    self?.showRemoteControlChooseWindow()
                 }
             }
         }

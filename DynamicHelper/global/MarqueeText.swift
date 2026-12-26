@@ -19,18 +19,18 @@ struct MarqueeText: View {
     var shouldMask: Bool = false
     var MaskColor: Color = .black
     
-    @State private var isMarquee: Bool = true
-    @State private var offsetX: CGFloat = 0
+    @State private var isMarquee: Bool = false
     @State private var textWidth: CGFloat = 0
     @State private var textHeight: CGFloat = 0
-    @State private var containerWidth: CGFloat = 0
     
     @State private var startTime: Date?
     
     var body: some View {
         GeometryReader { geometry in
             let containerW = geometry.size.width
-            TimelineView(.animation) { timeline in
+            let shouldScroll = textWidth > containerW && textWidth > 0
+            
+            TimelineView(.animation(paused: !shouldScroll)) { timeline in
                 let now = timeline.date
                 let start = startTime ?? now
                 let elapsed = now.timeIntervalSince(start)
@@ -44,7 +44,7 @@ struct MarqueeText: View {
                         .fixedSize()
                         .background(WidthReader(width: $textWidth, height: $textHeight, text: text, Space: Space))
                         .foregroundColor(TextColor)
-                    if(textWidth > containerW){
+                    if shouldScroll {
                         Text(text)
                             .font(font).lineLimit(1).fixedSize().foregroundColor(TextColor)
                         Text(text)
@@ -52,16 +52,23 @@ struct MarqueeText: View {
                     }
                 }
                 .frame(width: containerW, height: geometry.size.height)
-                .offset(x: textWidth > containerW ? dx.truncatingRemainder(dividingBy: textWidth) : 0)
+                .offset(x: shouldScroll ? dx.truncatingRemainder(dividingBy: textWidth) : 0)
                 .onAppear {
-                    containerWidth = containerW
+                    startTime = Date()
+                    isMarquee = (textWidth > containerW)
+                }
+                .onChange(of: textWidth) { _, newWidth in
+                    let scrolling = newWidth > containerW
+                    if isMarquee != scrolling {
+                        isMarquee = scrolling
+                        if scrolling { startTime = Date() }
+                    }
+                }
+                .onChange(of: text) { _, _ in
                     startTime = Date()
                 }
-                .onChange(of: textWidth) { _,newWidth in
-                    isMarquee = (newWidth > containerW) // 告知變化
-                }
-                .overlay{
-                    if isMarquee && shouldMask{
+                .overlay {
+                    if isMarquee && shouldMask {
                         Rectangle()
                             .fill(
                                 LinearGradient(
@@ -97,14 +104,21 @@ struct WidthReader: View {
         GeometryReader { geometry in
             Color.clear
                 .onAppear {
-                    width = geometry.size.width+Space
-                    height = geometry.size.height+1
+                    updateMetrics(geometry.size)
                 }
-                .onChange(of: text) {
-                    width = geometry.size.width + Space
-                    height = geometry.size.height + 1
+                .onChange(of: text) { _, _ in
+                    updateMetrics(geometry.size)
+                }
+                .onChange(of: geometry.size) { _, newSize in
+                    updateMetrics(newSize)
                 }
         }
     }
     
+    private func updateMetrics(_ size: CGSize) {
+        let newW = size.width + Space
+        let newH = size.height + 1
+        if width != newW { width = newW }
+        if height != newH { height = newH }
+    }
 }

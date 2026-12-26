@@ -17,11 +17,11 @@ struct MusicIconButton: View {
     var body: some View {
         GeometryReader { geometry in
             let size = min(geometry.size.width, geometry.size.height)
-            let imagesize = artwork?.size ?? CGSize(width: 1,height: 1)
-            let widthScale:CGFloat = imagesize.width / imagesize.height
+            let imagesize = artwork?.size ?? CGSize(width: 1, height: 1)
+            let widthScale: CGFloat = imagesize.height > 0 ? imagesize.width / imagesize.height : 1.0
             let RoundedRectangleDelta: CGFloat = size*0.15/2
-            let width = size * widthScale
-            let height = size
+            let width = max(size * widthScale, 1)
+            let height = max(size, 1)
             let RoundedRectangleScaleX = (width + 2 * RoundedRectangleDelta) / width + 0.015
             let RoundedRectangleScaleY = (height + 2 * RoundedRectangleDelta) / height + 0.015
             

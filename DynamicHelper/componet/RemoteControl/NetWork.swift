@@ -13,15 +13,25 @@ class UDPBroadcaster: NSObject {
     private var timer: Timer?
     private let port: UInt16 = 53863
     private var message: String = ""
+    private let sendQueue = DispatchQueue(label: "com.jason.DynamicHelper.UDPBroadcaster", qos: .utility)
     
     init(message m: String){
         message = m
     }
+    
+    deinit {
+        stopBroadcasting()
+    }
 
     func startBroadcasting(interval: TimeInterval = RemoteInputInterceptor.DetectionInterval) {
         stopBroadcasting()
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
-            self.sendBroadcast(message: self.message,port: self.port)
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let msg = self.message
+            let port = self.port
+            self.sendQueue.async {
+                self.sendBroadcast(message: msg, port: port)
+            }
         }
     }
 
@@ -30,13 +40,13 @@ class UDPBroadcaster: NSObject {
         timer = nil
     }
 
-    
     func sendBroadcast(message: String, port: UInt16) {
+        guard let data = message.data(using: .utf8) else { return }
         let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard sock >= 0 else {
-            print("❌ socket() failed")
             return
         }
+        defer { close(sock) }
 
         var opt: Int32 = 1
         setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &opt, socklen_t(MemoryLayout.size(ofValue: opt)))
@@ -46,24 +56,14 @@ class UDPBroadcaster: NSObject {
         addr.sin_port = port.bigEndian
         addr.sin_addr.s_addr = inet_addr("255.255.255.255")
 
-        guard let data = message.data(using: .utf8) else { return }
-
         data.withUnsafeBytes { rawBufferPointer in
             guard let baseAddress = rawBufferPointer.baseAddress else { return }
-
             withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
-                    let result = sendto(sock, baseAddress, data.count, 0, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    if result < 0 {
-                        perror("sendto")
-                    } else {
-                        print("✅ 廣播成功")
-                    }
+                    _ = sendto(sock, baseAddress, data.count, 0, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
         }
-
-        close(sock)
     }
 }
 
@@ -77,7 +77,7 @@ class SocketServer {
         var os: String = ""
         let fd: Int32
         
-        init(ip:String,port:Int, fd:Int32){
+        init(ip: String, port: Int, fd: Int32) {
             self.ip = ip
             self.port = port
             self.name = ""
@@ -85,11 +85,11 @@ class SocketServer {
             self.fd = fd
         }
         
-        mutating func setName(_ name: String){
+        mutating func setName(_ name: String) {
             self.name = name
         }
         
-        mutating func setOS(_ os: String){
+        mutating func setOS(_ os: String) {
             self.os = os
         }
     }
@@ -104,6 +104,10 @@ class SocketServer {
     init(port: UInt16 = 59620) {
         self.port = port
     }
+    
+    deinit {
+        stop()
+    }
 
     func start() {
         DispatchQueue.global(qos: .background).async {
@@ -112,76 +116,89 @@ class SocketServer {
     }
     
     func getConnectedClientsAmout() -> Int {
-        connectedClients.count
+        lock.lock()
+        defer { lock.unlock() }
+        return connectedClients.count
     }
     
     func isAlive(info: ClientInfo) -> Bool {
+        guard info.fd >= 0 else { return false }
         var buf = [UInt8](repeating: 0, count: 1)
         let result = recv(info.fd, &buf, 1, MSG_PEEK | MSG_DONTWAIT)
 
         if result == 0 {
-            // 對方關閉連線
             return false
         } else if result < 0 {
-            if errno == EWOULDBLOCK || errno == EAGAIN {
-                // 沒資料但仍連線中
-                return true
-            } else {
-                // 發生錯誤
-                return false
-            }
+            return errno == EWOULDBLOCK || errno == EAGAIN
         }
 
         return true
     }
-    
 
     private func run() {
-        if isRunning{print("isRunning");return}
-        socketFD = socket(AF_INET, SOCK_STREAM, 0)
-        guard socketFD >= 0 else {
+        lock.lock()
+        if isRunning {
+            lock.unlock()
+            return
+        }
+        let serverFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard serverFD >= 0 else {
+            lock.unlock()
             perror("socket")
             return
         }
 
         var opt: Int32 = 1
-        setsockopt(socketFD, SOL_SOCKET, SO_REUSEADDR, &opt, socklen_t(MemoryLayout.size(ofValue: opt)))
+        setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &opt, socklen_t(MemoryLayout.size(ofValue: opt)))
 
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = self.port.bigEndian
         addr.sin_addr.s_addr = inet_addr("0.0.0.0")
 
-        withUnsafePointer(to: &addr) {
+        let bindResult: Int32 = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
-                if bind(socketFD, ptr, socklen_t(MemoryLayout<sockaddr_in>.size)) < 0 {
-                    perror("bind")
-                    close(socketFD)
-                    return
-                }
+                bind(serverFD, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-
-        if listen(socketFD, 5) < 0 {
-            perror("listen")
-            close(socketFD)
+        if bindResult < 0 {
+            close(serverFD)
+            lock.unlock()
+            perror("bind")
             return
         }
 
-        print("✅ TCP Server listening on port \(port)")
-        isRunning = true
+        if listen(serverFD, 5) < 0 {
+            close(serverFD)
+            lock.unlock()
+            perror("listen")
+            return
+        }
 
-        while isRunning {
+        self.socketFD = serverFD
+        self.isRunning = true
+        lock.unlock()
+
+        while true {
+            lock.lock()
+            let running = self.isRunning
+            let listenFD = self.socketFD
+            lock.unlock()
+            guard running, listenFD >= 0 else { break }
+            
             var clientAddr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
 
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    accept(socketFD, $0, &len)
+                    accept(listenFD, $0, &len)
                 }
             }
 
             if clientFD >= 0 {
+                var noSigPipe: Int32 = 1
+                setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                
                 let ip = String(cString: inet_ntoa(clientAddr.sin_addr))
                 let port = Int(UInt16(bigEndian: clientAddr.sin_port))
                 let client = ClientInfo(ip: ip, port: port, fd: clientFD)
@@ -190,10 +207,7 @@ class SocketServer {
                 connectedClients[clientFD] = client
                 lock.unlock()
 
-                print("🔌 新連線 \(client)，目前共 \(connectedClients.count) 位 client")
-//                print("現有連線：\(connectedClients)")
-
-                DispatchQueue.global().async {
+                DispatchQueue.global(qos: .utility).async {
                     self.handleClient(fd: clientFD, info: client)
                 }
             }
@@ -203,64 +217,63 @@ class SocketServer {
     private func handleClient(fd: Int32, info: ClientInfo) {
         var buffer = [UInt8](repeating: 0, count: 1024)
         while true {
-            let count = read(fd, &buffer, 1024)
+            let count = read(fd, &buffer, buffer.count)
             if count > 0 {
-                var msg = String(bytes: buffer[0..<count], encoding: .utf8) ?? "(invalid utf8)"
-                if msg.starts(with: "computerInfo:"){
+                guard var msg = String(bytes: buffer[0..<count], encoding: .utf8) else { continue }
+                if msg.starts(with: "computerInfo:") {
                     msg.replace("computerInfo:", with: "")
-                    if let jsonData = msg.data(using: .utf8) {
-                        do {
-                            if let dict = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
-                                let name:String = dict["name"] as! String
-                                let os:String = dict["os"] as! String
-                                connectedClients[fd]?.setName(name)
-                                connectedClients[fd]?.setOS(os)
-//                                print("名稱：\(dict["name"] ?? "")")
-//                                print("系統：\(dict["os"] ?? "")")
-                                print(connectedClients)
-                            }
-                        } catch {
-                            print("❌ JSON 解析失敗：\(error)")
-                        }
+                    if let jsonData = msg.data(using: .utf8),
+                       let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
+                       let name = dict["name"] as? String,
+                       let os = dict["os"] as? String {
+                        lock.lock()
+                        connectedClients[fd]?.setName(name)
+                        connectedClients[fd]?.setOS(os)
+                        lock.unlock()
                     }
-                }else if msg.starts(with: "clipboard:"){
+                } else if msg.starts(with: "clipboard:") {
                     msg.replace("clipboard:", with: "")
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(msg, forType: .string)
-                    print("剪貼簿：\(msg)")
+                    let clipboardText = msg
+                    DispatchQueue.main.async {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(clipboardText, forType: .string)
+                    }
                 }
-//                print("📩 [\(info)] 收到資料: \(msg)")
             } else {
                 break
             }
         }
 
         lock.lock()
-        connectedClients.removeValue(forKey: fd)
+        let removed = connectedClients.removeValue(forKey: fd)
         lock.unlock()
 
-//        print("❌ 離線 \(info)，剩下 \(connectedClients.count) 位 client")
-        close(fd)
+        if removed != nil {
+            close(fd)
+        }
     }
 
-    func sendResponse(_ message: String, to info: ClientInfo) {
-//        print("to:\(info) msg:\(message)")
-        
+    @discardableResult
+    func sendResponse(_ message: String, to info: ClientInfo) -> Bool {
+        guard info.fd >= 0 else { return false }
         let msg = message + "\n"
-        msg.withCString {
-            _ = write(info.fd, $0, strlen($0))
+        return msg.withCString { cstr in
+            let len = strlen(cstr)
+            return write(info.fd, cstr, len) >= 0
         }
     }
     
     func broadcast(_ message: String) {
         lock.lock()
-        for (fd, _) in connectedClients {
-            message.withCString {
-                _ = write(fd, $0, strlen($0))
+        let fds = Array(connectedClients.keys)
+        lock.unlock()
+        message.withCString { cstr in
+            let len = strlen(cstr)
+            for fd in fds {
+                _ = write(fd, cstr, len)
             }
         }
-        lock.unlock()
     }
     
     func getConnectedClients() -> [Int32 : ClientInfo] {
@@ -271,17 +284,22 @@ class SocketServer {
     }
 
     func stop() {
-        isRunning = false
-        if socketFD >= 0 {
-            close(socketFD)
-        }
-
         lock.lock()
-        for (fd, _) in connectedClients {
-            close(fd)
-        }
+        isRunning = false
+        let serverFD = socketFD
+        socketFD = -1
+        let clients = connectedClients
         connectedClients.removeAll()
         lock.unlock()
+        
+        if serverFD >= 0 {
+            shutdown(serverFD, SHUT_RDWR)
+            close(serverFD)
+        }
+        for (fd, _) in clients {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
     }
 }
 

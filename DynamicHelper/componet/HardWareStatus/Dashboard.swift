@@ -32,9 +32,6 @@ struct UsageTypeBoard: View {
     var backgroundColor: Color
     var onTap: (() -> Void)?
     
-    @State private var isHover: Bool = false
-    @State private var isPressed: Bool = false
-    
     private var EmptyStartValue: Double{
         var sum:Double = 0
         for i in usageType{
@@ -68,7 +65,7 @@ struct UsageTypeBoard: View {
             ZStack {
                 ZStack{
                     ZStack {
-                        ForEach(usageType, id: \.id) { type in
+                        ForEach(Array(usageType.enumerated()), id: \.offset) { _, type in
                             SectorShape(startAngle: .degrees(360)*type.accumulation, endAngle: .degrees(360)*(type.accumulation+type.value),width:lineWidth)
                                 .foregroundStyle(type.foregroundColor)
                         }
@@ -92,7 +89,7 @@ struct UsageTypeBoard: View {
                 let space:CGFloat = 1;
                 let spacer:CGFloat = 2;
                 Spacer(minLength: spacer)
-                ForEach(usageType, id: \.id) { type in
+                ForEach(Array(usageType.enumerated()), id: \.offset) { _, type in
                     HStack(spacing:space){
                         RoundedRectangle(cornerRadius: size/4)
                             .foregroundStyle(type.foregroundColor)

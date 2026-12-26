@@ -9,19 +9,28 @@ import IOKit.ps
 import SwiftUI
 import AppKit
 
-final class PowerMonitor {
-    struct BatteryInfo {
+final class PowerMonitor: ObservableObject {
+    static let shared = PowerMonitor()
+    
+    struct BatteryInfo: Equatable {
         let isPluggedIn: Bool       // 是否插著電
         let isCharging: Bool        // 是否正在充電（即實際充電行為）
         let percentage: Int         // 電量百分比
     }
     
+    @Published private(set) var batteryInfo: BatteryInfo
+    
     private var runLoopSource: CFRunLoopSource?
-    private var lastPluggedInState: Bool = false
-    private var ChargingStateChangeTime = Date()
+    private var attachedRunLoop: CFRunLoop?
+    private var lastPluggedInState: Bool
+    private var hideChargeWorkItem: DispatchWorkItem?
     
     init() {
-        let loop = CFRunLoopGetCurrent()
+        let initial = PowerMonitor.getBatteryInfo() ?? BatteryInfo(isPluggedIn: false, isCharging: false, percentage: 0)
+        self.batteryInfo = initial
+        self.lastPluggedInState = initial.isPluggedIn
+        
+        let loop = CFRunLoopGetMain()
         let context = Unmanaged.passUnretained(self).toOpaque()
         
         if let source = IOPSNotificationCreateRunLoopSource({ context in
@@ -29,26 +38,36 @@ final class PowerMonitor {
             let monitor = Unmanaged<PowerMonitor>.fromOpaque(context).takeUnretainedValue()
             
             DispatchQueue.main.async {
-                // 偵測到插上電
                 monitor.handlePluggedInEvent()
             }
             
         }, context)?.takeRetainedValue() {
             CFRunLoopAddSource(loop, source, .defaultMode)
             self.runLoopSource = source
+            self.attachedRunLoop = loop
         }
     }
     
     deinit {
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .defaultMode)
+        hideChargeWorkItem?.cancel()
+        if let source = runLoopSource, let loop = attachedRunLoop {
+            CFRunLoopRemoveSource(loop, source, .defaultMode)
+        }
+    }
+    
+    func refreshNow() {
+        guard let info = PowerMonitor.getBatteryInfo() else { return }
+        if batteryInfo != info {
+            batteryInfo = info
         }
     }
     
     func handlePluggedInEvent() {
         guard let info = PowerMonitor.getBatteryInfo() else { return }
-        if info.isPluggedIn != lastPluggedInState{
-            // 偵測到插上電
+        if batteryInfo != info {
+            batteryInfo = info
+        }
+        if info.isPluggedIn != lastPluggedInState {
             monitorChargeEvent()
         }
         lastPluggedInState = info.isPluggedIn
@@ -56,17 +75,17 @@ final class PowerMonitor {
     
     func monitorChargeEvent() {
         let showTime = 3.0
-        ChargingStateChangeTime = Date()
+        hideChargeWorkItem?.cancel()
         if IslandTypeManager.shared.checkNowIslandTypeIs(.hide) {
             IslandTypeManager.shared.OutsideChangeIslandType(to: .onCharge)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + showTime) {
-            if(Date().timeIntervalSince(self.ChargingStateChangeTime) >= showTime){
-                if IslandTypeManager.shared.checkNowIslandTypeIs(.onCharge) {
-                    IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
-                }
+        let work = DispatchWorkItem {
+            if IslandTypeManager.shared.checkNowIslandTypeIs(.onCharge) {
+                IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
             }
         }
+        hideChargeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + showTime, execute: work)
     }
     
     
@@ -81,6 +100,7 @@ final class PowerMonitor {
 
         guard let currentCapacity = description[kIOPSCurrentCapacityKey as String] as? Int,
               let maxCapacity = description[kIOPSMaxCapacityKey as String] as? Int,
+              maxCapacity > 0,
               let isCharging = description[kIOPSIsChargingKey as String] as? Bool,
               let powerSourceState = description[kIOPSPowerSourceStateKey as String] as? String
         else {
@@ -99,7 +119,6 @@ final class PowerMonitor {
         let path = "/System/Applications/Utilities/Activity Monitor.app"
         let url = URL(fileURLWithPath: path)
         NSWorkspace.shared.open(url)
-        
     }
 
 }

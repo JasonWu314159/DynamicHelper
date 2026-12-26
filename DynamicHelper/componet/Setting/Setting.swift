@@ -10,8 +10,8 @@ import AppKit
 import CoreGraphics
 import LaunchAtLogin
 
-struct ScreenInfo:Identifiable, Hashable {
-    let id = UUID()
+struct ScreenInfo: Identifiable, Hashable {
+    var id: CGDirectDisplayID { displayID }
     let index: Int
     let screen: NSScreen
     let displayID: CGDirectDisplayID
@@ -110,37 +110,48 @@ var defaultWindowPos:Int = 0
 
 
 func saveSettings() {
-    UserDefaults.standard.set(IslandTypeManager.shared.defaultWindowType.rawValue, forKey: "defaultWindowType")
-    UserDefaults.standard.set(IslandTypeManager.shared.lastWindowType.rawValue, forKey: "lastWindowType")
-    UserDefaults.standard.set(shouldSaveCopyBook, forKey: "shouldSaveCopyBook")
-    UserDefaults.standard.set(defaultWindowPos, forKey: "defaultWindowPos")
-    if(shouldSaveCopyBook){
-        UserDefaults.standard.set(StringStorage.shared.Item, forKey: "CopyBook")
+    let defaults = UserDefaults.standard
+    defaults.set(IslandTypeManager.shared.defaultWindowType.rawValue, forKey: "defaultWindowType")
+    defaults.set(IslandTypeManager.shared.lastWindowType.rawValue, forKey: "lastWindowType")
+    defaults.set(shouldSaveCopyBook, forKey: "shouldSaveCopyBook")
+    defaults.set(defaultWindowPos, forKey: "defaultWindowPos")
+    if shouldSaveCopyBook {
+        let texts = StringStorage.shared.Item.map(\.0)
+        defaults.set(texts, forKey: "CopyBook")
     }
-    getSettings()
+    ScreenMonitor.invalidateCache()
 }
 
 
 func getSettings() {
-    
-    if let raw = UserDefaults.standard.string(forKey: "lastWindowType"),
+    let defaults = UserDefaults.standard
+    if let raw = defaults.string(forKey: "lastWindowType"),
        let type = IslandTypeManager.IslandType(rawValue: raw) {
         IslandTypeManager.shared.lastWindowType = type
     }
-    if let raw = UserDefaults.standard.string(forKey: "defaultWindowPos"),
-       let Pos = Int(raw) {
-        defaultWindowPos = Pos
+    if defaults.object(forKey: "defaultWindowPos") != nil {
+        if let raw = defaults.string(forKey: "defaultWindowPos"), let pos = Int(raw) {
+            defaultWindowPos = pos
+        } else {
+            defaultWindowPos = defaults.integer(forKey: "defaultWindowPos")
+        }
     }
-    if let raw = UserDefaults.standard.string(forKey: "defaultWindowType"),
+    if let raw = defaults.string(forKey: "defaultWindowType"),
        let type = IslandTypeManager.IslandType(rawValue: raw) {
         IslandTypeManager.shared.defaultWindowType = type
-        if(IslandTypeManager.shared.defaultWindowType != .hide){IslandTypeManager.shared.lastWindowType = IslandTypeManager.shared.defaultWindowType}
+        if IslandTypeManager.shared.defaultWindowType != .hide {
+            IslandTypeManager.shared.lastWindowType = IslandTypeManager.shared.defaultWindowType
+        }
     }
-    shouldSaveCopyBook = UserDefaults.standard.bool(forKey: "shouldSaveCopyBook")
-    if(shouldSaveCopyBook){
-        StringStorage.shared.Item = (UserDefaults.standard.array(forKey: "CopyBook") ?? []) as! [(String,Bool)]
+    shouldSaveCopyBook = defaults.bool(forKey: "shouldSaveCopyBook")
+    if shouldSaveCopyBook {
+        if let savedTexts = defaults.stringArray(forKey: "CopyBook") {
+            StringStorage.shared.Item = savedTexts.map { ($0, false) }
+        } else {
+            StringStorage.shared.Item = []
+        }
     }
-    
+    ScreenMonitor.invalidateCache()
 }
 
 
@@ -186,7 +197,7 @@ extension AppDelegate {
 
 
 final class SettingsWindowDelegate: NSObject, NSWindowDelegate {
-    var appDelegate: AppDelegate?
+    weak var appDelegate: AppDelegate?
 
     init(appDelegate: AppDelegate) {
         self.appDelegate = appDelegate

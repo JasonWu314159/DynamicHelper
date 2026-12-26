@@ -58,15 +58,19 @@ struct LoginAnimation:View {
     }
 }
 
-extension AppDelegate{
+extension AppDelegate {
     func LoginObserver(_ notification: Notification) {
         let dnc = DistributedNotificationCenter.default()
-        
-        dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
-                        object: nil,
-                        queue: .main) { _ in
-            if IslandTypeManager.shared.getNowIslandType() == .hide{
-                IslandTypeManager.shared.OutsideChangeIslandType(to:.onLogin)
+        if let existing = loginObserverToken {
+            dnc.removeObserver(existing)
+        }
+        loginObserverToken = dnc.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            if IslandTypeManager.shared.getNowIslandType() == .hide {
+                IslandTypeManager.shared.OutsideChangeIslandType(to: .onLogin)
             }
         }
     }

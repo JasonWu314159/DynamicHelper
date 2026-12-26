@@ -10,11 +10,13 @@ import SwiftUI
 
 struct GameModeHardwareInfoView: View {
     @State private var timer: Timer?
-    @State private var cpuLoad:CPU_Load = CPU_Load()
-    @State private var ramLoad:RAM_Usage?// = RAM_Usage(from: nil)
-    @State private var gpuLoad:[GPU_Info] = []
-    @State private var SensorsLoad:[Sensor_p] = []
-    @State private var averageTemp:Double = 0
+    @State private var cpuLoad: CPU_Load = CPU_Load()
+    @State private var ramLoad: RAM_Usage?
+    @State private var gpuLoad: [GPU_Info] = []
+    @State private var averageTemp: Double = 0
+    @State private var isUpdating: Bool = false
+    
+    private static let gameModeQueue = DispatchQueue(label: "com.jason.DynamicHelper.GameModeQueue", qos: .utility)
     
     var body: some View {
         GeometryReader { proxy in
@@ -38,10 +40,13 @@ struct GameModeHardwareInfoView: View {
     }
     
     func startMonitoring() {
+        stopMonitoring()
         UpdateHardwareInfo()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             UpdateHardwareInfo()
         }
+        t.tolerance = 0.1
+        timer = t
     }
     
     func stopMonitoring() {
@@ -49,25 +54,32 @@ struct GameModeHardwareInfoView: View {
         timer = nil
     }
     
-    func UpdateHardwareInfo()  {
-        cpuLoad = CPULoadReader.shared.read() ?? CPU_Load()
+    func UpdateHardwareInfo() {
+        guard !isUpdating else { return }
+        isUpdating = true
         
-        gpuLoad = GPUsInfoReader.shared.read() ?? []
-        
-        if let ramLoad = RAMStateMonitor.shared.read(){ self.ramLoad = ramLoad } 
-        else{  self.ramLoad = nil }
-        
-        SensorsLoad = SensorsReader.shared.read()
-        
-        let cpuCoreTemperatures = SensorsLoad.filter {
-            $0.group == .CPU &&
-            $0.type == .temperature &&
-            !$0.isComputed &&
-            $0.name.lowercased().contains("core")
+        Self.gameModeQueue.async {
+            let newCpu = CPULoadReader.shared.read() ?? CPU_Load()
+            let newGpu = GPUsInfoReader.shared.read() ?? []
+            let newRam = RAMStateMonitor.shared.read()
+            let sensors = SensorsReader.shared.read()
+            
+            var sum: Double = 0
+            var count: Int = 0
+            for sensor in sensors where sensor.group == .CPU && sensor.type == .temperature && !sensor.isComputed && sensor.name.lowercased().contains("core") {
+                sum += sensor.value
+                count += 1
+            }
+            let avgTemp = count > 0 ? sum / Double(count) : 0
+            
+            DispatchQueue.main.async {
+                self.isUpdating = false
+                self.cpuLoad = newCpu
+                self.gpuLoad = newGpu
+                self.ramLoad = newRam
+                self.averageTemp = avgTemp
+            }
         }
-        let averageCPUTemp = cpuCoreTemperatures.map(\.value).average
-        averageTemp = averageCPUTemp
-        
     }
 }
 
@@ -104,26 +116,27 @@ struct UsageTextView: View {
     }
 
     var body: some View {
-        Text("\(title)\n\(value.toString())")
+        let formatted = value.toString()
+        Text("\(title)\n\(formatted)")
             .foregroundStyle(color)
             .font(.system(size: size / 3.5).monospaced())
             .fontWeight(.bold)
             .frame(width: maxWidth, height: size, alignment: .center)
             .multilineTextAlignment(.center)
             .onChange(of: title){
-                getWidthSize()
+                getWidthSize(formatted)
             }
-            .onChange(of: value.toString()){
-                getWidthSize()
+            .onChange(of: formatted){ _, newText in
+                getWidthSize(newText)
             }
-//            .background(color)
     }
     
     
-    func getWidthSize(){
-        let len = max(title.count,value.toString().count)
-        if (size / 3.5) * CGFloat(len - 1) > maxWidth{
-            maxWidth = (size / 3.5) * CGFloat(len - 1)
+    func getWidthSize(_ formattedValue: String){
+        let len = max(title.count, formattedValue.count)
+        let candidate = (size / 3.5) * CGFloat(len - 1)
+        if candidate > maxWidth {
+            maxWidth = candidate
         }
     }
     

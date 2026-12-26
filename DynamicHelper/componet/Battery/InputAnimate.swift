@@ -8,10 +8,10 @@
 import SwiftUI
 
 
-struct InputAnimation: View  {
+struct InputAnimation: View {
+    @ObservedObject private var powerMonitor: PowerMonitor = .shared
     @State var spacing: CGFloat = 0
     @State private var isPluggedIn: Bool = false
-    @State private var timer: Timer?
     @State private var isShowInputAnimation: Bool = false
     @State private var AnimateQueue: [Bool] = []
     var body: some View {
@@ -20,7 +20,7 @@ struct InputAnimation: View  {
                 Image(systemName: "cable.connector.horizontal")
                     .foregroundStyle(.white)
                     .font(.system(size: geometry.size.height))
-                    .offset(x:spacing)
+                    .offset(x: spacing)
                 HStack {
                     Image("Magsafe")
                         .resizable()
@@ -30,25 +30,29 @@ struct InputAnimation: View  {
         }
         .clipped()
         .onAppear {
-            startMonitoring()
-            if !isPluggedIn{
-                showInputAnimation(isPluggedIn)
+            powerMonitor.refreshNow()
+            let plugged = powerMonitor.batteryInfo.isPluggedIn
+            isPluggedIn = plugged
+            if !plugged {
+                showInputAnimation(plugged)
             }
         }
-        .onChange(of: isPluggedIn) { _,batteryInfo in
-            showInputAnimation(batteryInfo)
+        .onChange(of: powerMonitor.batteryInfo.isPluggedIn) { _, plugged in
+            if isPluggedIn != plugged {
+                isPluggedIn = plugged
+            }
         }
-        .onDisappear {
-            stopMonitoring()
+        .onChange(of: isPluggedIn) { _, batteryInfo in
+            showInputAnimation(batteryInfo)
         }
     }
     
     func showInputAnimation(_ PluggedIn: Bool) {
         if isShowInputAnimation {
-            if AnimateQueue.count < 1{
+            if AnimateQueue.count < 1 {
                 AnimateQueue.append(PluggedIn)
             }
-            return 
+            return
         }
         isShowInputAnimation = true
         let p = PluggedIn
@@ -59,29 +63,11 @@ struct InputAnimation: View  {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 isShowInputAnimation = false
-                if AnimateQueue.count > 0 {
-                    showInputAnimation(AnimateQueue.first!)
+                if let next = AnimateQueue.first {
                     AnimateQueue.removeFirst()
+                    showInputAnimation(next)
                 }
             }
-        }
-    }
-    
-    func startMonitoring() {
-        updateBatteryInfo() // 立即更新一次
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-            updateBatteryInfo()
-        }
-    }
-
-    func stopMonitoring() {
-        timer?.invalidate()
-        timer = nil
-    }
-
-    func updateBatteryInfo() {
-        if let info = PowerMonitor.getBatteryInfo() {
-            isPluggedIn = info.isPluggedIn
         }
     }
 }

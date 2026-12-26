@@ -78,20 +78,20 @@ struct CMPInfo: View {
             Divider().foregroundStyle(.white)
             MetricTile(
                 title: "記憶體",
-                value: "\(info.ram?.dimms[0].size ?? "0B")",
+                value: "\(info.ram?.dimms.first?.size ?? "0B")",
                 color: .white
             )
             Divider().foregroundStyle(.white)
             MetricTile(
                 title: "顯示卡",
-                value: "\(info.gpu?[0].name ?? "") (\(info.gpu?[0].cores ?? 0)核心)",
+                value: "\(info.gpu?.first?.name ?? "") (\(info.gpu?.first?.cores ?? 0)核心)",
                 color: .white
             )
             Divider().foregroundStyle(.white)
-            let size = TextFormat(Double(info.disk?[0].size ?? 0) ,Unit: .byte)
+            let size = TextFormat(Double(info.disk?.first?.size ?? 0) ,Unit: .byte)
             MetricTile(
                 title: "硬碟",
-                value: "\(info.disk?[0].name ?? "") (\(size.toString()))",
+                value: "\(info.disk?.first?.name ?? "") (\(size.toString()))",
                 color: .white
             )
         }

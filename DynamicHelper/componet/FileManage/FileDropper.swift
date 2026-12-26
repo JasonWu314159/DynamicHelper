@@ -170,14 +170,13 @@ struct FileInfoView: View  {
                                 .foregroundStyle(.gray)
                                 .onTapGesture {
                                     isExist = false
-                                    do {
-                                        try FileManager.default.removeItem(at: file.storageURL)
-                                        print("✅ 檔案已刪除")
-                                    } catch {
-                                        print("❌ 刪除失敗：\(error)")
-                                    }
+                                    let targetURL = file.storageURL
+                                    let targetFile = file
                                     withAnimation(.linear){
-                                        storedFiles.Files.removeAll { $0 == file }
+                                        storedFiles.Files.removeAll { $0 == targetFile }
+                                    }
+                                    DispatchQueue.global(qos: .utility).async {
+                                        try? FileManager.default.removeItem(at: targetURL)
                                     }
                                 }
                         }.frame(width: 16, height: 16)
@@ -198,12 +197,11 @@ struct FileInfoView: View  {
             Divider()
             Button("移除") {
                 isExist = false
-                storedFiles.Files.removeAll { $0 == file }
-                do {
-                    try FileManager.default.removeItem(at: file.storageURL)
-                    print("✅ 檔案已刪除")
-                } catch {
-                    print("❌ 刪除失敗：\(error)")
+                let targetURL = file.storageURL
+                let targetFile = file
+                storedFiles.Files.removeAll { $0 == targetFile }
+                DispatchQueue.global(qos: .utility).async {
+                    try? FileManager.default.removeItem(at: targetURL)
                 }
             }
         }

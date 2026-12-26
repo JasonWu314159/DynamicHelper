@@ -6,8 +6,8 @@
 //
 import AppKit
 import QuickLookThumbnailing
-
 import UniformTypeIdentifiers
+import ImageIO
 
 
 
@@ -98,6 +98,18 @@ class FileStorage: ObservableObject {
         }
 
         static func loadUncroppedImage(for url: URL, size: CGSize) -> NSImage? {
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                let maxPixel = Int(max(size.width, size.height) * 2)
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixel
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    return NSImage(cgImage: cgImage, size: size)
+                }
+            }
             guard let image = NSImage(contentsOf: url) else { return nil }
             image.size = size
             return image
@@ -109,6 +121,7 @@ class FileStorage: ObservableObject {
     
     @Published var Files: [FileEntry] = []
     var lastScrollPos: CGFloat = 0
+    private var inFlightURLs: Set<URL> = []
     
     init(){
 //        appendFileEntry
@@ -151,88 +164,85 @@ class FileStorage: ObservableObject {
     
     
     func appendFileEntry(from url: URL) {
-        DispatchQueue.global().async {
+        let storagePrefix = FileStorage.storageFolder.resolvingSymlinksInPath().path
+        if url.resolvingSymlinksInPath().path.hasPrefix(storagePrefix) { return }
+        if self.FileisExist(url: url) || self.inFlightURLs.contains(url) { return }
+        
+        self.inFlightURLs.insert(url)
+        DispatchQueue.global(qos: .userInitiated).async {
             let entry = FileEntry(url: url)
-            if url.path.hasPrefix(FileStorage.storageFolder.resolvingSymlinksInPath().path){return}
-            if self.FileisExist(url:url){return}
             DispatchQueue.main.async {
-                if !fileStorage.Files.contains(entry) {
-                    fileStorage.Files.append(entry)
-                    print(url.hasDirectoryPath ? "📁 新增資料夾：\(url.lastPathComponent)" : "📄 新增檔案：\(url.lastPathComponent)")
+                self.inFlightURLs.remove(url)
+                if !self.FileisExist(url: url) {
+                    self.Files.append(entry)
                 }
             }
         }
     }
     
     
-    func FileisExist(url:URL)->Bool{
-        var isExist:Bool = false
-        for file in self.Files{
-            if file.RealUrl == url{
-                isExist = true
-                return isExist
-            }
-        }
-        return isExist
+    func FileisExist(url: URL) -> Bool {
+        return self.Files.contains(where: { $0.RealUrl == url })
     }
     
     static func createUnifiedItemProvider(for srcURL: URL) -> NSItemProvider {
-        print("srcURL \(srcURL)")
         let provider = NSItemProvider()
-        
-        
         provider.suggestedName = srcURL.lastPathComponent
         
-//        let fileUTI = UTType(filenameExtension: srcURL.pathExtension) ?? .data
-//        let delegate = FilePromiseWriter(srcURL: srcURL)
-//        let promise = NSFilePromiseProvider(fileType: fileUTI.identifier, delegate: delegate)
-//        provider.registerObject(promise as! NSItemProviderWriting, visibility: .all)
-        
         // ---- A) file-url / url ----
-        // 讓收件端可以以 URL 方式取用
         provider.registerObject(srcURL as NSURL, visibility: .all)
         
-        // ---- B) data ----
-        // 有些 App 直接要位元組資料
-        if let data = try? Data(contentsOf: srcURL) {
+        // ---- B) data (loaded lazily only when receiver requests raw bytes) ----
+        let isRegularFile = (try? srcURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+        if isRegularFile {
             provider.registerDataRepresentation(forTypeIdentifier: UTType.data.identifier, visibility: .all) { completion in
-                completion(data, nil)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let data = try Data(contentsOf: srcURL, options: .mappedIfSafe)
+                        completion(data, nil)
+                    } catch {
+                        completion(nil, error)
+                    }
+                }
                 return nil
             }
             
             // ---- C) image（若為影像檔）----
             if let type = UTType(filenameExtension: srcURL.pathExtension),
                type.conforms(to: .image) {
-                // 儘量維持原格式（例如 heic/png/jpeg）
                 let typeID = type.identifier
                 provider.registerDataRepresentation(forTypeIdentifier: typeID, visibility: .all) { completion in
-                    completion(data, nil)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        do {
+                            let data = try Data(contentsOf: srcURL, options: .mappedIfSafe)
+                            completion(data, nil)
+                        } catch {
+                            completion(nil, error)
+                        }
+                    }
                     return nil
                 }
             }
         }
         
         // ---- D) file representation（promised file）----
-        // 允許對方直接向你「索取一個臨時檔」，系統會在需要時呼叫 loadHandler
-        // 用 .data 作為最泛型別；若知道更精確的 UTI 可改成它（如 .image/.pdf）
         let promisedType = (UTType(filenameExtension: srcURL.pathExtension) ?? .data).identifier
         provider.registerFileRepresentation(forTypeIdentifier: promisedType,
                                             fileOptions: [],
                                             visibility: .all) { completion in
-            
-            let tmp = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString)
-                        .appendingPathExtension(srcURL.pathExtension.isEmpty ? "bin" : srcURL.pathExtension)
-            do {
-                try FileManager.default.copyItem(at: srcURL, to: tmp)
-                // isInPlace=false 表示給的是「副本」
-                completion(tmp, false, nil)
-            } catch {
-                completion(nil, false, error)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString)
+                    .appendingPathExtension(srcURL.pathExtension.isEmpty ? "bin" : srcURL.pathExtension)
+                do {
+                    try FileManager.default.copyItem(at: srcURL, to: tmp)
+                    completion(tmp, false, nil)
+                } catch {
+                    completion(nil, false, error)
+                }
             }
             return nil
         }
-        print(provider)
         return provider
     }
 
@@ -240,21 +250,28 @@ class FileStorage: ObservableObject {
 
 class AirDropFunc{
     
-    static func handleAirDrop(providers: [NSItemProvider]) -> Bool{
+    static func handleAirDrop(providers: [NSItemProvider]) -> Bool {
         var fileURLs: [URL] = []
-        
+        let lock = NSLock()
         let group = DispatchGroup()
         
         for provider in providers {
-            print("🔍 Registered type identifiers: \(provider.registeredTypeIdentifiers)")
             if provider.hasItemConformingToTypeIdentifier("public.item") {
                 group.enter()
                 provider.loadItem(forTypeIdentifier: "public.item", options: nil) { (item, error) in
+                    let resolvedURL: URL?
                     if let data = item as? Data,
                        let url = NSURL(absoluteURLWithDataRepresentation: data, relativeTo: nil) as URL? {
-                        fileURLs.append(url)
+                        resolvedURL = url
                     } else if let url = item as? URL {
+                        resolvedURL = url
+                    } else {
+                        resolvedURL = nil
+                    }
+                    if let url = resolvedURL {
+                        lock.lock()
                         fileURLs.append(url)
+                        lock.unlock()
                     }
                     group.leave()
                 }

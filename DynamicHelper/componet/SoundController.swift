@@ -11,29 +11,26 @@ import Foundation
 
 
 struct SoundController: View {
-    
-    @State private var backgroundColor: CGFloat = 0.0
+    @ObservedObject private var volumeManager = VolumeListenerManager.VolumeManager
     @State private var isPressed = false
     @State var isHovering: Bool = false
     
     var size: CGFloat = defaultMenuItemButtonSize
-    let sizeR:CGFloat = defaultMenuItemButtonSizeR
-    var volumeListenerQueue = DispatchQueue(label: "VolumeListenerQueue")
-    let hoverMaxTime:CGFloat = 1
-    let BigSize:CGFloat = 3.9
-    @State var BigType:Bool = false
-    @State var timer:Timer?
-    @State var volume:Double = Double(VolumeFunc.getSystemVolume() ?? 0.5)
-    @State var isDragged:Bool = false
+    let sizeR: CGFloat = defaultMenuItemButtonSizeR
+    let hoverMaxTime: CGFloat = 1
+    let BigSize: CGFloat = 3.9
+    @State var BigType: Bool = false
+    @State var timer: Timer?
+    @State var volume: Double = Double(VolumeListenerManager.VolumeManager.volume)
+    @State var isDragged: Bool = false
     
     var body: some View {
         let pressGesture = DragGesture(minimumDistance: 0)
             .onChanged { _ in
-//                if(!VolumeManager.canGetVolume){return}
+                guard !isPressed else { return }
                 isPressed = true
-                var mute = !VolumeFunc.isSystemMuted() || VolumeListenerManager.VolumeManager.volume == 0
-                if(!VolumeListenerManager.VolumeManager.canGetVolume){mute = !VolumeFunc.isSystemMuted()}
-//                print(mute)
+                var mute = !VolumeFunc.isSystemMuted() || volumeManager.volume == 0
+                if !volumeManager.canGetVolume { mute = !VolumeFunc.isSystemMuted() }
                 VolumeFunc.setSystemMute(mute)
             }
             .onEnded { _ in
@@ -46,28 +43,30 @@ struct SoundController: View {
             ZStack{
                 HStack{
                     Image(
-                        systemName: getVolumeIcon(VolumeListenerManager.VolumeManager)
+                        systemName: getVolumeIcon(volumeManager)
                     )
                     .font(.system(size: size*sizeR))
-                    .foregroundStyle(VolumeListenerManager.VolumeManager.canGetVolume ? .white : .red)
+                    .foregroundStyle(volumeManager.canGetVolume ? .white : .red)
                     .scaleEffect(isPressed ? 1.0 : defaultMenuItemButtonResizeMagin)
                     .gesture(pressGesture)
                     .offset(x: 0)
-                    .help(VolumeListenerManager.VolumeManager.canGetVolume ? "" : "無法取得聲音資訊")
+                    .help(volumeManager.canGetVolume ? "" : "無法取得聲音資訊")
                 }
                 .padding(.horizontal,4)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,alignment: .leading)
                 if(BigType){
                     HStack{
                         SliderBar(progress: $volume, isDragging: $isDragged)
-                            .onChange(of: volume) { oldValue,newValue in
-                                if(!VolumeListenerManager.VolumeManager.isMuted || newValue != 0) {VolumeFunc.setSystemVolume(Float(newValue))}
+                            .onChange(of: volume) { _, newValue in
+                                if !volumeManager.isMuted || newValue != 0 {
+                                    VolumeFunc.setSystemVolume(Float(newValue))
+                                }
                                 VolumeFunc.setSystemMute(newValue == 0)
-                            }.onChange(of: VolumeListenerManager.VolumeManager.isMuted) { oldValue,newValue in
-                                volume = VolumeListenerManager.VolumeManager.isMuted ? 0.0 : Double(VolumeListenerManager.VolumeManager.volume)
-                            }.onChange(of: VolumeListenerManager.VolumeManager.volume) { oldValue,newValue in
-                                if(!isDragged){
-                                    volume = Double(VolumeListenerManager.VolumeManager.volume)
+                            }.onChange(of: volumeManager.isMuted) { _, _ in
+                                volume = volumeManager.isMuted ? 0.0 : Double(volumeManager.volume)
+                            }.onChange(of: volumeManager.volume) { _, _ in
+                                if !isDragged {
+                                    volume = Double(volumeManager.volume)
                                 }
                             }
                     }
@@ -88,21 +87,25 @@ struct SoundController: View {
         .contextMenu {
             setOutputDeviceView()
         }
-        .onChange(of: VolumeListenerManager.VolumeManager.canGetVolume) { oldValue,newValue in
-            volume = Double(VolumeListenerManager.VolumeManager.volume)
+        .onChange(of: volumeManager.canGetVolume) { _, _ in
+            volume = Double(volumeManager.volume)
         }
-        .onAppear{
-            VolumeListenerManager.VolumeManager.setupVolumeListener()
+        .onAppear {
+            volume = volumeManager.isMuted ? 0.0 : Double(volumeManager.volume)
+        }
+        .onDisappear {
+            stopTimer()
         }
     }
     
     
-    func getVolumeIcon(_ VLM:VolumeListenerManager)->String{
-        let IconArray:[String] = ["volume.1.fill","volume.2.fill","volume.3.fill","volume.3.fill"]
-        if(!VLM.canGetVolume){return VLM.isMuted ? "speaker.badge.exclamationmark" : "speaker.badge.exclamationmark.fill"}
-        if(VLM.isMuted){return "volume.slash.fill"}
-        if(VLM.volume < 0.05){return "volume.fill"}
-        return IconArray[Int(VLM.volume*3)]
+    func getVolumeIcon(_ VLM: VolumeListenerManager) -> String {
+        let IconArray: [String] = ["volume.1.fill", "volume.2.fill", "volume.3.fill", "volume.3.fill"]
+        if !VLM.canGetVolume { return VLM.isMuted ? "speaker.badge.exclamationmark" : "speaker.badge.exclamationmark.fill" }
+        if VLM.isMuted { return "volume.slash.fill" }
+        if VLM.volume < 0.05 { return "volume.fill" }
+        let idx = min(max(Int(VLM.volume * 3), 0), IconArray.count - 1)
+        return IconArray[idx]
     }
     
     
@@ -118,7 +121,8 @@ struct SoundController: View {
     }
     
     func startTimer() {
-        if(!VolumeListenerManager.VolumeManager.canGetVolume){return}
+        stopTimer()
+        if !volumeManager.canGetVolume { return }
         self.timer = Timer.scheduledTimer(withTimeInterval: hoverMaxTime, repeats: false) { _ in
             withAnimation(.easeInOut(duration: 0.2)){
                 BigType = true
@@ -157,10 +161,9 @@ struct setOutputDeviceView: View {
     func getOutputDevice() -> [(ID:UInt32,name:String)] {
         var result: [(ID: UInt32, name: String)] = []
         if let devices = VolumeFunc.getAllAbleOutputDevice() {
-            for id in devices.keys {
-                if devices[id]?.type == .input{continue}
-                if devices[id]?.type == .unkown{continue}
-                result.append((ID: id, name: devices[id]?.name) as! (ID: UInt32,name: String))
+            for (id, info) in devices {
+                if info.type == .input || info.type == .unkown { continue }
+                result.append((ID: id, name: info.name))
             }
         }
         return result

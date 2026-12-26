@@ -53,17 +53,19 @@ public protocol Sensor_p {
 }
 
 public class Sensors_List: Codable {
-    private var queue: DispatchQueue = DispatchQueue(label: "eu.exelban.Stats.Sensors.SynchronizedArray", attributes: .concurrent)
+    private let lock = NSLock()
     
     private var list: [Sensor_p] = []
     public var sensors: [Sensor_p] {
         get {
-            self.queue.sync{ self.list }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return self.list
         }
         set {
-            self.queue.async(flags: .barrier) {
-                self.list = newValue
-            }
+            self.lock.lock()
+            self.list = newValue
+            self.lock.unlock()
         }
     }
     

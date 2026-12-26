@@ -20,6 +20,9 @@ struct HardwareInfoView: View {
     @State private var netDownText: TextFormat = TextFormat(0,Unit:.byte_s)
     @State private var lastUploadBytes: Int64?
     @State private var lastDownloadBytes: Int64?
+    @State private var isUpdating: Bool = false
+    
+    private static let hardwareQueue = DispatchQueue(label: "com.jason.DynamicHelper.HardwareInfoQueue", qos: .utility)
     
     var body: some View {
         HStack(spacing: 10) {
@@ -112,11 +115,11 @@ struct HardwareInfoView: View {
     func startMonitoring() {
         stopMonitoring()
         self.UpdateHardwareInfo()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-            
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             self.UpdateHardwareInfo()
-            
         }
+        t.tolerance = 0.1
+        timer = t
     }
     
     func stopMonitoring() {
@@ -124,49 +127,65 @@ struct HardwareInfoView: View {
         timer = nil
     }
     
-    func UpdateHardwareInfo()  {
-        if !IslandTypeManager.shared.checkNowIslandTypeIs(.Hardware) || StatusModel.shared.nowType != .home{stopMonitoring(); return}
-
+    func UpdateHardwareInfo() {
+        if !IslandTypeManager.shared.checkNowIslandTypeIs(.Hardware) || StatusModel.shared.nowType != .home {
+            stopMonitoring()
+            return
+        }
+        guard !isUpdating else { return }
+        isUpdating = true
         
-        cpuLoad = CPULoadReader.shared.read() ?? CPU_Load()
-        CPU_UsageTypes = [UsageType(cpuLoad.systemLoad,.red, name:"系統"),UsageType(cpuLoad.userLoad,.blue, name:"使用者")]
+        let prevUpload = lastUploadBytes
+        let prevDownload = lastDownloadBytes
         
-        gpuLoad = GPUsInfoReader.shared.read() ?? []
-    
-        
-        guard let ramLoad = RAMStateMonitor.shared.read() else{ return }
-        self.ramLoad = ramLoad
-        RAM_UsageTypes = [UsageType(ramLoad.app / ramLoad.total,.blue, name:"App"),UsageType(ramLoad.wired / ramLoad.total,.orange, name:"核心"),UsageType(ramLoad.compressed / ramLoad.total,.red, name:"已壓縮")]
-        
-        
-        
-        DispatchQueue.global().async{
+        Self.hardwareQueue.async {
+            let newCpu = CPULoadReader.shared.read() ?? CPU_Load()
+            let newGpu = GPUsInfoReader.shared.read() ?? []
+            let newRam = RAMStateMonitor.shared.read()
+            
             let sensors = SensorsReader.shared.read()
-            
-            // CPU 溫度（取 "Average CPU"，無則退而求其次 "Hottest CPU"）
             let cpuTemp = sensors.first(where: { $0.key == "Average CPU" })?.value ?? 0
-            cpuTempText.Value = cpuTemp
-            
-            // GPU 功耗（Apple Silicon；第一次可能為 0，第二次起有值）
             let gpuPower = sensors.first(where: { $0.key == "GPU Power" })?.value ?? 0
-            gpuPowerText.Value = gpuPower
             
-            // 2) Network（使用 NetStateMonitor 的介面累積位元組，自己做差）
-            NetStateMonitor.shared.read()
-            let usage = NetStateMonitor.shared.usage
-            let currUp   = usage.bandwidth.upload      // 注意：這是「累積 bytes」
-            let currDown = usage.bandwidth.download    // 注意：這是「累積 bytes」
+            let bandwidth = NetStateMonitor.shared.readBandwidth()
+            let currUp = bandwidth.upload
+            let currDown = bandwidth.download
             
             var upRate: Int64 = 0
             var downRate: Int64 = 0
-            if let lu = lastUploadBytes, let ld = lastDownloadBytes {
-                upRate   = max(0, currUp   - lu)
+            if let lu = prevUpload, let ld = prevDownload {
+                upRate = max(0, currUp - lu)
                 downRate = max(0, currDown - ld)
             }
-            lastUploadBytes = currUp
-            lastDownloadBytes = currDown
-            netUpText.Value   =  Double(upRate)
-            netDownText.Value =  Double(downRate)
+            
+            DispatchQueue.main.async {
+                self.isUpdating = false
+                guard self.timer != nil || IslandTypeManager.shared.checkNowIslandTypeIs(.Hardware) else { return }
+                
+                self.cpuLoad = newCpu
+                self.CPU_UsageTypes = [
+                    UsageType(newCpu.systemLoad, .red, name: "系統"),
+                    UsageType(newCpu.userLoad, .blue, name: "使用者")
+                ]
+                self.gpuLoad = newGpu
+                
+                if let ramLoad = newRam {
+                    self.ramLoad = ramLoad
+                    let total = ramLoad.total > 0 ? ramLoad.total : 1
+                    self.RAM_UsageTypes = [
+                        UsageType(ramLoad.app / total, .blue, name: "App"),
+                        UsageType(ramLoad.wired / total, .orange, name: "核心"),
+                        UsageType(ramLoad.compressed / total, .red, name: "已壓縮")
+                    ]
+                }
+                
+                self.cpuTempText.Value = cpuTemp
+                self.gpuPowerText.Value = gpuPower
+                self.lastUploadBytes = currUp
+                self.lastDownloadBytes = currDown
+                self.netUpText.Value = Double(upRate)
+                self.netDownText.Value = Double(downRate)
+            }
         }
     }
 //    RAM_Usage(total: 17179869184.0, used: 14284128256.0, free: 2895740928.0, active: 2953478144.0, inactive: 2691579904.0, wired: 2977824768.0, compressed: 7635042304.0, app: 3671261184.0, cache: 2220916736.0, swap: DynamicHelper.Swap(total: 8589934592.0, used: 7197884416.0, free: 1392050176.0), pressure: DynamicHelper.Pressure(level: 2, value: DynamicHelper.RAMPressure.warning), swapins: 2163248, swapouts: 3030240)

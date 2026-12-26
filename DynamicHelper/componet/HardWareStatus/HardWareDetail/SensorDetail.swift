@@ -8,7 +8,6 @@
 import SwiftUI
 
 struct SensorDetail: View {
-    @State private var Sensor:[Sensor_p] = SensorsReader.shared.read()
     @State private var AirportTemp: TextFormat = TextFormat(0,Unit: .Celsius)
     @State private var NandTemp: TextFormat = TextFormat(0,Unit: .Celsius)
     @State private var HottestCPUTemp: TextFormat = TextFormat(0,Unit: .Celsius)
@@ -32,6 +31,9 @@ struct SensorDetail: View {
     @State private var TtlSysCspt: TextFormat = TextFormat(0,Unit: .Energy)
     
     @State private var timer: Timer? = nil
+    @State private var isUpdating: Bool = false
+    
+    private static let sensorQueue = DispatchQueue(label: "com.jason.DynamicHelper.SensorDetailQueue", qos: .utility)
     
     var body: some View {
         HStack(spacing: 10){
@@ -51,6 +53,9 @@ struct SensorDetail: View {
         .padding(.vertical,5)
         .onAppear{
             startMonitoring()
+        }
+        .onDisappear{
+            stopMonitoring()
         }
     }
     
@@ -191,11 +196,11 @@ struct SensorDetail: View {
     func startMonitoring() {
         stopMonitoring()
         self.RefreshSensor()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-            
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             self.RefreshSensor()
-            
         }
+        t.tolerance = 0.1
+        timer = t
     }
     
     func stopMonitoring() {
@@ -203,46 +208,94 @@ struct SensorDetail: View {
         timer = nil
     }
     
-    private func RefreshSensor(){
-        if !IslandTypeManager.shared.checkNowIslandTypeIs(.Hardware) || StatusModel.shared.nowType != .sensor{stopMonitoring(); return  }
+    private struct SensorSnapshot {
+        var airportTemp: Double = 0
+        var nandTemp: Double = 0
+        var hottestCPUTemp: Double = 0
+        var avgCPUTemp: Double = 0
+        var batteryTemps: [Double] = []
+        var cpuECoreTemps: [Double] = []
         
-        Sensor = SensorsReader.shared.read()
-        AirportTemp.Value = readSensor("Airport") as! Double
-        NandTemp.Value = readSensor("NAND") as! Double
-        HottestCPUTemp.Value = readSensor("Hottest CPU") as! Double
-        AvgCPUTemp.Value = readSensor("Average CPU") as! Double
-        BatteryTemp = readSensor("Battery ") as! [Double]
-        CPUeCoreTemp = readSensor("CPU efficiency core ") as! [Double]
+        var cpuPower: Double = 0
+        var gpuPower: Double = 0
+        var ramPower: Double = 0
+        var npuPower: Double = 0
+        var pciPower: Double = 0
+        var avgSysPower: Double = 0
+        var mmtSysPower: Double = 0
         
-        CPUPower.Value = readSensor("CPU Power") as! Double
-        GPUPower.Value = readSensor("GPU Power") as! Double
-        RAMPower.Value = readSensor("RAM Power") as! Double
-        NPUPower.Value = readSensor("ANE Power") as! Double
-        PCIPower.Value = readSensor("PCI Power") as! Double
-        AvgSysPower.Value = readSensor("Average System Total") as! Double
-        MmtSysPower.Value = readSensor(key:"PSTR") as! Double
-        
-        _12Vrail.Value = readSensor("12V rail") as! Double
-        DCInVolt.Value = readSensor(key:"VD0R") as! Double
-        DCInAmpere.Value = readSensor(key:"ID0R") as! Double
-        DCInPower.Value = readSensor(key:"PDTR") as! Double
-        TtlSysCspt.Value = readSensor("Total System Consumption") as! Double
-        BatteryPower.Value = readSensor(key:"PPBR") as! Double
-        
+        var rail12V: Double = 0
+        var dcInVolt: Double = 0
+        var dcInAmpere: Double = 0
+        var dcInPower: Double = 0
+        var ttlSysCspt: Double = 0
+        var batteryPower: Double = 0
     }
     
-    
-    private func readSensor(_ name: String) -> Any {
-        let value = Sensor.filter { $0.name.contains(name) } 
-        let v:[Double] = value.map { $0.value }
-        if v.count == 1{return v[0]}
-        return v
-    }
-    
-    private func readSensor(key: String) -> Any {
-        let value = Sensor.filter { $0.key.contains(key) } 
-        let v:[Double] = value.map { $0.value }
-        if v.count == 1{return v[0]}
-        return v
+    private func RefreshSensor() {
+        if !IslandTypeManager.shared.checkNowIslandTypeIs(.Hardware) || StatusModel.shared.nowType != .sensor {
+            stopMonitoring()
+            return
+        }
+        guard !isUpdating else { return }
+        isUpdating = true
+        
+        Self.sensorQueue.async {
+            let sensors = SensorsReader.shared.read()
+            var snap = SensorSnapshot()
+            
+            for s in sensors {
+                let name = s.name
+                let key = s.key
+                let v = s.value
+                
+                if name.contains("Airport") { snap.airportTemp = v }
+                if name.contains("NAND") { snap.nandTemp = v }
+                if name.contains("Hottest CPU") { snap.hottestCPUTemp = v }
+                if name.contains("Average CPU") { snap.avgCPUTemp = v }
+                if name.contains("Battery ") { snap.batteryTemps.append(v) }
+                if name.contains("CPU efficiency core ") { snap.cpuECoreTemps.append(v) }
+                
+                if name.contains("CPU Power") { snap.cpuPower = v }
+                if name.contains("GPU Power") { snap.gpuPower = v }
+                if name.contains("RAM Power") { snap.ramPower = v }
+                if name.contains("ANE Power") { snap.npuPower = v }
+                if name.contains("PCI Power") { snap.pciPower = v }
+                if name.contains("Average System Total") { snap.avgSysPower = v }
+                if key.contains("PSTR") { snap.mmtSysPower = v }
+                
+                if name.contains("12V rail") { snap.rail12V = v }
+                if key.contains("VD0R") { snap.dcInVolt = v }
+                if key.contains("ID0R") { snap.dcInAmpere = v }
+                if key.contains("PDTR") { snap.dcInPower = v }
+                if name.contains("Total System Consumption") { snap.ttlSysCspt = v }
+                if key.contains("PPBR") { snap.batteryPower = v }
+            }
+            
+            DispatchQueue.main.async {
+                self.isUpdating = false
+                self.AirportTemp.Value = snap.airportTemp
+                self.NandTemp.Value = snap.nandTemp
+                self.HottestCPUTemp.Value = snap.hottestCPUTemp
+                self.AvgCPUTemp.Value = snap.avgCPUTemp
+                self.BatteryTemp = snap.batteryTemps
+                self.CPUeCoreTemp = snap.cpuECoreTemps
+                
+                self.CPUPower.Value = snap.cpuPower
+                self.GPUPower.Value = snap.gpuPower
+                self.RAMPower.Value = snap.ramPower
+                self.NPUPower.Value = snap.npuPower
+                self.PCIPower.Value = snap.pciPower
+                self.AvgSysPower.Value = snap.avgSysPower
+                self.MmtSysPower.Value = snap.mmtSysPower
+                
+                self._12Vrail.Value = snap.rail12V
+                self.DCInVolt.Value = snap.dcInVolt
+                self.DCInAmpere.Value = snap.dcInAmpere
+                self.DCInPower.Value = snap.dcInPower
+                self.TtlSysCspt.Value = snap.ttlSysCspt
+                self.BatteryPower.Value = snap.batteryPower
+            }
+        }
     }
 }

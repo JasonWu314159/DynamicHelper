@@ -182,8 +182,10 @@ class NowPlayingController: ObservableObject {
             payload.bundleIdentifier ??
             (diff ? self.mediaInfo.bundleID : "")
         )
-        print("newPlaybackState:\(newMediaInfo)")
-        self.mediaInfo = newMediaInfo
+        let updatedMediaInfo = newMediaInfo
+        await MainActor.run {
+            self.mediaInfo = updatedMediaInfo
+        }
     }
 }
 
@@ -265,13 +267,16 @@ private actor JSONLinesPipeHandler {
     }
     
     private func readData() async throws -> Data {
-        return try await withCheckedThrowingContinuation { continuation in
-            
-            fileHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                handle.readabilityHandler = nil
-                continuation.resume(returning: data)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                fileHandle.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    handle.readabilityHandler = nil
+                    continuation.resume(returning: data)
+                }
             }
+        } onCancel: {
+            Task { await self.close() }
         }
     }
     

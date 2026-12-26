@@ -12,6 +12,23 @@
 import Cocoa
 import Carbon
 
+private final class RegexCache {
+    static let shared = RegexCache()
+    private let cache = NSCache<NSString, NSRegularExpression>()
+    
+    func regex(pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+        let key = "\(options.rawValue):\(pattern)" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else {
+            return nil
+        }
+        cache.setObject(compiled, forKey: key)
+        return compiled
+    }
+}
+
 extension String: @retroactive LocalizedError {
     public var errorDescription: String? { return self }
     
@@ -31,36 +48,31 @@ extension String: @retroactive LocalizedError {
     }
     
     public func findAndCrop(pattern: String) -> (cropped: String, remain: String) {
-        do {
-            let regex = try NSRegularExpression(pattern: pattern)
-            let range = NSRange(self.startIndex..., in: self)
-            
-            if let match = regex.firstMatch(in: self, options: [], range: range) {
-                if let range = Range(match.range, in: self) {
-                    let cropped = String(self[range]).trimmingCharacters(in: .whitespaces)
-                    let remaining = self.replacingOccurrences(of: cropped, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-                    return (cropped, remaining)
-                }
-            }
-        } catch {
-            print("Error creating regex: \(error.localizedDescription)")
+        guard let regex = RegexCache.shared.regex(pattern: pattern) else {
+            return ("", self)
+        }
+        let range = NSRange(self.startIndex..., in: self)
+        
+        if let match = regex.firstMatch(in: self, options: [], range: range),
+           let swiftRange = Range(match.range, in: self) {
+            let cropped = String(self[swiftRange]).trimmingCharacters(in: .whitespaces)
+            let remaining = self.replacingOccurrences(of: cropped, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+            return (cropped, remaining)
         }
         
         return ("", self)
     }
     
     public func find(pattern: String) -> String {
-        do {
-            let regex = try NSRegularExpression(pattern: pattern)
-            let stringRange = NSRange(location: 0, length: self.utf16.count)
-            
-            if let searchRange = regex.firstMatch(in: self, options: [], range: stringRange) {
-                let start = self.index(self.startIndex, offsetBy: searchRange.range.lowerBound)
-                let end = self.index(self.startIndex, offsetBy: searchRange.range.upperBound)
-                let value  = String(self[start..<end]).trimmingCharacters(in: .whitespaces)
-                return value.trimmingCharacters(in: .whitespaces)
-            }
-        } catch {}
+        guard let regex = RegexCache.shared.regex(pattern: pattern) else {
+            return ""
+        }
+        let stringRange = NSRange(self.startIndex..., in: self)
+        
+        if let searchRange = regex.firstMatch(in: self, options: [], range: stringRange),
+           let swiftRange = Range(searchRange.range, in: self) {
+            return String(self[swiftRange]).trimmingCharacters(in: .whitespaces)
+        }
         
         return ""
     }
@@ -87,13 +99,11 @@ extension String: @retroactive LocalizedError {
     }
     
     public func removedRegexMatches(pattern: String, replaceWith: String = "") -> String {
-        do {
-            let regex = try NSRegularExpression(pattern: pattern, options: NSRegularExpression.Options.caseInsensitive)
-            let range = NSRange(location: 0, length: self.count)
-            return regex.stringByReplacingMatches(in: self, options: [], range: range, withTemplate: replaceWith)
-        } catch {
+        guard let regex = RegexCache.shared.regex(pattern: pattern, options: .caseInsensitive) else {
             return self
         }
+        let range = NSRange(self.startIndex..., in: self)
+        return regex.stringByReplacingMatches(in: self, options: [], range: range, withTemplate: replaceWith)
     }
     
     func removingWhitespaces() -> String {

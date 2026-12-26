@@ -37,6 +37,7 @@ struct RemoteControlChooseView:View{
     var appDelegate: AppDelegate!
     @State var connectedClients: [Int32 : SocketServer.ClientInfo] = [:]
     @State var timer: Timer? = nil
+    @State private var stopDiscoveryWorkItem: DispatchWorkItem? = nil
     @State var chooseComputer: SocketServer.ClientInfo? = nil
     @State var ConnectButtonText: String = "連線"
     
@@ -101,21 +102,33 @@ struct RemoteControlChooseView:View{
             RemoteInputInterceptor.shared.ConnectSocket?.stop()
             StartFoundOtherComputer()
         }
+        .onDisappear {
+            stopDiscovery()
+        }
     }
     
     func UpdateFoundComputerList() {
-        connectedClients = RemoteInputInterceptor.shared.ConnectSocket?.connectedClients ?? [:]
+        connectedClients = RemoteInputInterceptor.shared.ConnectSocket?.getConnectedClients() ?? [:]
+    }
+    
+    func stopDiscovery() {
+        stopDiscoveryWorkItem?.cancel()
+        stopDiscoveryWorkItem = nil
+        timer?.invalidate()
+        timer = nil
     }
     
     func StartFoundOtherComputer(interval: TimeInterval = RemoteInputInterceptor.DetectionInterval) {
+        stopDiscovery()
         RemoteInputInterceptor.shared.startFoundOtherComputer()
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
             UpdateFoundComputerList()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + RemoteInputInterceptor.DetectionTime) {
-            timer?.invalidate()
-            timer = nil
+        let work = DispatchWorkItem {
+            stopDiscovery()
         }
+        stopDiscoveryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + RemoteInputInterceptor.DetectionTime, execute: work)
     }
 }
 
@@ -192,7 +205,7 @@ extension AppDelegate {
 }
 
 final class RemoteControlChooseWindowDelegate: NSObject, NSWindowDelegate {
-    var appDelegate: AppDelegate?
+    weak var appDelegate: AppDelegate?
 
     init(appDelegate: AppDelegate) {
         self.appDelegate = appDelegate

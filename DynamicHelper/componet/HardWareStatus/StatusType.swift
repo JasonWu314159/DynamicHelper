@@ -41,7 +41,6 @@ final class StatusModel: ObservableObject {
             case .sensor: "sensor.fill";
             case .network: "wifi.router.fill";
             case .disk: "opticaldiscdrive.fill";
-            default: "";
             }
         }
         

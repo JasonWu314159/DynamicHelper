@@ -27,11 +27,12 @@ class ViewSpace: ObservableObject {
     @Published var frame:CGRect = CGRect.zero
     @Published var isHovering:Bool = false
     
-    func checkHovering(_ point:CGPoint){
-        withAnimation(.easeInOut(duration: 0.2)){
-            isHovering = frame.contains(point)
+    func checkHovering(_ point: CGPoint) {
+        let hovering = frame.contains(point)
+        guard hovering != isHovering else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isHovering = hovering
         }
-//        print(isHovering)
     }
     
 }

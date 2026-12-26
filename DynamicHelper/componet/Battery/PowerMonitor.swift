@@ -76,7 +76,7 @@ final class PowerMonitor: ObservableObject {
     func monitorChargeEvent() {
         let showTime = 3.0
         hideChargeWorkItem?.cancel()
-        if IslandTypeManager.shared.checkNowIslandTypeIs(.hide) {
+        if IslandTypeManager.shared.getNowIslandType().level < IslandTypeManager.StandardSizeLevel {
             IslandTypeManager.shared.OutsideChangeIslandType(to: .onCharge)
         }
         let work = DispatchWorkItem {

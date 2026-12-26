@@ -43,6 +43,7 @@ struct Battery_Usage: Codable {
 class BatteryMonitor {
     static let shared = BatteryMonitor()
     
+    private let lock = NSLock()
     private var service: io_connect_t = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
     
     private var usage: Battery_Usage = Battery_Usage()
@@ -53,16 +54,18 @@ class BatteryMonitor {
         }
     }
     
-    public func read() -> Battery_Usage?{
-        let psInfo = IOPSCopyPowerSourcesInfo().takeRetainedValue()
-        let psList = IOPSCopyPowerSourcesList(psInfo).takeRetainedValue() as [CFTypeRef]
+    public func read() -> Battery_Usage? {
+        lock.lock()
+        defer { lock.unlock() }
         
-        if psList.isEmpty {
+        guard let psInfo = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let psList = IOPSCopyPowerSourcesList(psInfo)?.takeRetainedValue() as? [CFTypeRef],
+              !psList.isEmpty else {
             return nil
         }
         
         for ps in psList {
-            if let list = IOPSGetPowerSourceDescription(psInfo, ps).takeUnretainedValue() as? [String: Any] {
+            if let list = IOPSGetPowerSourceDescription(psInfo, ps)?.takeUnretainedValue() as? [String: Any] {
                 self.usage.powerSource = list[kIOPSPowerSourceStateKey] as? String ?? "AC Power"
                 self.usage.isBatteryPowered = self.usage.powerSource == "Battery Power"
                 self.usage.isCharged = list[kIOPSIsChargedKey] as? Bool ?? false
@@ -107,7 +110,6 @@ class BatteryMonitor {
                     self.usage.chargingVoltage = chargerData["ChargingVoltage"] as? Int ?? 0
                 }
                 
-//                print(self.usage)
                 return self.usage
             }
         }
@@ -182,9 +184,10 @@ public class BatteryProcessReader{
         
         let outputPipe = Pipe()
         defer {
-            outputPipe.fileHandleForReading.closeFile()
+            try? outputPipe.fileHandleForReading.close()
         }
         task.standardOutput = outputPipe
+        task.standardError = FileHandle.nullDevice
         
         do {
             try task.run()
@@ -193,14 +196,21 @@ public class BatteryProcessReader{
             return []
         }
         
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        let outputData = (try? outputPipe.fileHandleForReading.readToEnd()) ?? Data()
         task.waitUntilExit()
-        if outputData.isEmpty {
+        guard !outputData.isEmpty,
+              let fullOutput = String(data: outputData, encoding: .utf8),
+              !fullOutput.isEmpty else {
             return []
         }
         
-        let output = String(data: outputData.advanced(by: outputData.count/2), encoding: .utf8)
-        guard let output, !output.isEmpty else { return []}
+        // Use the second sample from `top -l 2` safely on character boundaries (avoid splitting UTF-8 mid-sequence)
+        let output: Substring
+        if let secondHeader = fullOutput.range(of: "\nProcesses:", options: .backwards) {
+            output = fullOutput[secondHeader.lowerBound...]
+        } else {
+            output = fullOutput[...]
+        }
         
         var processes: [TopProcess] = []
         output.enumerateLines { (line, _) in
@@ -222,8 +232,6 @@ public class BatteryProcessReader{
                 processes.append(TopProcess(pid: pid, name: name, usage: usage))
             }
         }
-        
-//        print(processes.suffix(self.numberOfProcesses).sorted(by: { $0.usage > $1.usage }))
         
         return processes.suffix(self.numberOfProcesses).sorted(by: { $0.usage > $1.usage })
     }

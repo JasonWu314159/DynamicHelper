@@ -1,23 +1,15 @@
-
 //
-//  values.swift
-//  Sensors
-//
-//  Created by Serhiy Mytrovtsiy on 17/06/2020.
-//  Using Swift 5.0.
-//  Running on macOS 10.15.
-//
-//  Copyright © 2020 Serhiy Mytrovtsiy. All rights reserved.
+//  SensorsValues.swift
+//  DynamicHelper
 //
 
-import Cocoa
+import Foundation
 
 public enum SensorGroup: String, Codable {
     case CPU = "CPU"
     case GPU = "GPU"
     case system = "Systems"
     case sensor = "Sensors"
-    case hid = "HID"
     case unknown = "Unknown"
 }
 
@@ -34,28 +26,19 @@ public protocol Sensor_p {
     var key: String { get }
     var name: String { get }
     var value: Double { get set }
-    var state: Bool { get }
-    var popupState: Bool { get }
-    var notificationThreshold: String { get }
-    
     var group: SensorGroup { get }
     var type: SensorType { get }
     var platforms: [Platform] { get }
     var isComputed: Bool { get }
     var average: Bool { get }
-    
-    var localValue: Double { get }
     var unit: String { get }
-    var miniUnit: String { get }
     var formattedValue: String { get }
-    var formattedMiniValue: String { get }
-    var formattedPopupValue: String { get }
 }
 
-public class Sensors_List: Codable {
+public class Sensors_List {
     private let lock = NSLock()
-    
     private var list: [Sensor_p] = []
+    
     public var sensors: [Sensor_p] {
         get {
             self.lock.lock()
@@ -68,66 +51,12 @@ public class Sensors_List: Codable {
             self.lock.unlock()
         }
     }
-    
-    private enum CodingKeys: String, CodingKey {
-        case sensors
-    }
-    
-    public init() {}
-    
-    public func encode(to encoder: Encoder) throws {
-        let wrappers = sensors.map { Sensor_w($0) }
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(wrappers, forKey: .sensors)
-    }
-    
-    required public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let wrappers = try container.decode([Sensor_w].self, forKey: .sensors)
-        self.sensors = wrappers.map { $0.sensor }
-    }
 }
 
-public struct Sensor_w: Codable {
-    let sensor: Sensor_p
-    
-    private enum CodingKeys: String, CodingKey {
-        case base, payload
-    }
-    
-    private enum Typ: Int, Codable {
-        case sensor
-    }
-    
-    init(_ sensor: Sensor_p) {
-        self.sensor = sensor
-    }
-    
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let base = try container.decode(Typ.self, forKey: .base)
-        switch base {
-        case .sensor: self.sensor = try container.decode(Sensor.self, forKey: .payload)
-        }
-    }
-    
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        switch sensor {
-        case let payload as Sensor:
-            try container.encode(Typ.sensor, forKey: .base)
-            try container.encode(payload, forKey: .payload)
-        default: break
-        }
-    }
-}
-
-public struct Sensor: Sensor_p, Codable {
+public struct Sensor: Sensor_p {
     public var key: String
     public var name: String
-    
     public var value: Double = 0
-    
     public var group: SensorGroup
     public var type: SensorType
     public var platforms: [Platform]
@@ -136,34 +65,12 @@ public struct Sensor: Sensor_p, Codable {
     
     public var unit: String {
         switch self.type {
-        case .temperature:
-            return UnitTemperature.current.symbol
-        case .voltage:
-            return "V"
-        case .power:
-            return "W"
-        case .energy:
-            return "Wh"
-        case .current:
-            return "A"
-        case .fan:
-            return "RPM"
-        }
-    }
-    public var miniUnit: String {
-        switch self.type {
-        case .temperature:
-            return "°"
-        case .voltage:
-            return "V"
-        case .power:
-            return "W"
-        case .energy:
-            return "Wh"
-        case .current:
-            return "A"
-        default:
-            return ""
+        case .temperature: return UnitTemperature.current.symbol
+        case .voltage:     return "V"
+        case .power:       return "W"
+        case .energy:      return "Wh"
+        case .current:     return "A"
+        case .fan:         return "RPM"
         }
     }
     
@@ -174,59 +81,12 @@ public struct Sensor: Sensor_p, Codable {
         case .voltage:
             let val = value >= 100 ? "\(Int(value))" : String(format: "%.3f", value)
             return "\(val)\(unit)"
-        case .power, .energy:
-            let val = value >= 100 ? "\(Int(value))" : String(format: "%.2f", value)
-            return "\(val)\(unit)"
-        case .current:
+        case .power, .energy, .current:
             let val = value >= 100 ? "\(Int(value))" : String(format: "%.2f", value)
             return "\(val)\(unit)"
         case .fan:
             return "\(Int(value)) \(unit)"
         }
-    }
-    public var formattedPopupValue: String {
-        switch self.type {
-        case .temperature:
-            return temperature(value, fractionDigits: 1)
-        case .voltage:
-            let val = value >= 100 ? "\(Int(value))" : String(format: "%.3f", value)
-            return "\(val)\(unit)"
-        case .power, .energy:
-            let val = value >= 100 ? "\(Int(value))" : String(format: "%.2f", value)
-            return "\(val)\(unit)"
-        case .current:
-            let val = value >= 100 ? "\(Int(value))" : String(format: "%.2f", value)
-            return "\(val)\(unit)"
-        case .fan:
-            return "\(Int(value)) \(unit)"
-        }
-    }
-    public var formattedMiniValue: String {
-        switch self.type {
-        case .temperature:
-            return temperature(value).replacingOccurrences(of: "C", with: "").replacingOccurrences(of: "F", with: "")
-        case .voltage, .power, .energy, .current:
-            let val = value >= 9.95 ? "\(Int(round(value)))" : String(format: "%.1f", value)
-            return "\(val)\(unit)"
-        case .fan:
-            return "\(Int(value))"
-        }
-    }
-    public var localValue: Double {
-        if self.type == .temperature {
-            return Double(self.formattedMiniValue.digits) ?? self.value
-        }
-        return self.value
-    }
-    
-    public var state: Bool {
-        false
-    }
-    public var popupState: Bool {
-        true
-    }
-    public var notificationThreshold: String {
-        ""
     }
     
     public func copy() -> Sensor {
@@ -242,13 +102,11 @@ public struct Sensor: Sensor_p, Codable {
     }
 }
 
-
-// List of keys: https://github.com/acidanthera/VirtualSMC/blob/master/Docs/SMCSensorKeys.txt
+// Apple Silicon SMC sensor definitions
 internal let SensorsList: [Sensor] = [
-    // Temperature
+    // Temperature (Common)
     Sensor(key: "TA%P", name: "Ambient %", group: .sensor, type: .temperature, platforms: Platform.all),
     Sensor(key: "TZ%C", name: "Thermal zone %", group: .sensor, type: .temperature, platforms: Platform.all),
-    
     Sensor(key: "Tm0P", name: "Mainboard", group: .system, type: .temperature, platforms: Platform.all),
     Sensor(key: "TW0P", name: "Airport", group: .system, type: .temperature, platforms: Platform.all),
     Sensor(key: "TL0P", name: "Display", group: .system, type: .temperature, platforms: Platform.all),
@@ -256,11 +114,10 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "TH%A", name: "Disk % (A)", group: .system, type: .temperature, platforms: Platform.all),
     Sensor(key: "TH%B", name: "Disk % (B)", group: .system, type: .temperature, platforms: Platform.all),
     Sensor(key: "TH%C", name: "Disk % (C)", group: .system, type: .temperature, platforms: Platform.all),
-    
     Sensor(key: "TTLD", name: "Thunderbolt left", group: .system, type: .temperature, platforms: Platform.all),
     Sensor(key: "TTRD", name: "Thunderbolt right", group: .system, type: .temperature, platforms: Platform.all),
     
-    // Apple Silicon
+    // M1
     Sensor(key: "Tp09", name: "CPU efficiency core 1", group: .CPU, type: .temperature, platforms: Platform.m1Gen, average: true),
     Sensor(key: "Tp0T", name: "CPU efficiency core 2", group: .CPU, type: .temperature, platforms: Platform.m1Gen, average: true),
     Sensor(key: "Tp01", name: "CPU performance core 1", group: .CPU, type: .temperature, platforms: Platform.m1Gen, average: true),
@@ -271,12 +128,10 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "Tp0P", name: "CPU performance core 6", group: .CPU, type: .temperature, platforms: Platform.m1Gen, average: true),
     Sensor(key: "Tp0X", name: "CPU performance core 7", group: .CPU, type: .temperature, platforms: Platform.m1Gen, average: true),
     Sensor(key: "Tp0b", name: "CPU performance core 8", group: .CPU, type: .temperature, platforms: Platform.m1Gen, average: true),
-    
     Sensor(key: "Tg05", name: "GPU 1", group: .GPU, type: .temperature, platforms: Platform.m1Gen, average: true),
     Sensor(key: "Tg0D", name: "GPU 2", group: .GPU, type: .temperature, platforms: Platform.m1Gen, average: true),
     Sensor(key: "Tg0L", name: "GPU 3", group: .GPU, type: .temperature, platforms: Platform.m1Gen, average: true),
     Sensor(key: "Tg0T", name: "GPU 4", group: .GPU, type: .temperature, platforms: Platform.m1Gen, average: true),
-    
     Sensor(key: "Tm02", name: "Memory 1", group: .sensor, type: .temperature, platforms: Platform.m1Gen),
     Sensor(key: "Tm06", name: "Memory 2", group: .sensor, type: .temperature, platforms: Platform.m1Gen),
     Sensor(key: "Tm08", name: "Memory 3", group: .sensor, type: .temperature, platforms: Platform.m1Gen),
@@ -287,7 +142,6 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "Tp1t", name: "CPU efficiency core 2", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     Sensor(key: "Tp1p", name: "CPU efficiency core 3", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     Sensor(key: "Tp1l", name: "CPU efficiency core 4", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
-    
     Sensor(key: "Tp01", name: "CPU performance core 1", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     Sensor(key: "Tp05", name: "CPU performance core 2", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     Sensor(key: "Tp09", name: "CPU performance core 3", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
@@ -296,7 +150,6 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "Tp0b", name: "CPU performance core 6", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     Sensor(key: "Tp0f", name: "CPU performance core 7", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     Sensor(key: "Tp0j", name: "CPU performance core 8", group: .CPU, type: .temperature, platforms: Platform.m2Gen, average: true),
-    
     Sensor(key: "Tg0f", name: "GPU 1", group: .GPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     Sensor(key: "Tg0j", name: "GPU 2", group: .GPU, type: .temperature, platforms: Platform.m2Gen, average: true),
     
@@ -305,7 +158,6 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "Te0L", name: "CPU efficiency core 2", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Te0P", name: "CPU efficiency core 3", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Te0S", name: "CPU efficiency core 4", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
-    
     Sensor(key: "Tf04", name: "CPU performance core 1", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Tf09", name: "CPU performance core 2", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Tf0A", name: "CPU performance core 3", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
@@ -318,7 +170,6 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "Tf4B", name: "CPU performance core 10", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Tf4D", name: "CPU performance core 11", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Tf4E", name: "CPU performance core 12", group: .CPU, type: .temperature, platforms: Platform.m3Gen, average: true),
-    
     Sensor(key: "Tf14", name: "GPU 1", group: .GPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Tf18", name: "GPU 2", group: .GPU, type: .temperature, platforms: Platform.m3Gen, average: true),
     Sensor(key: "Tf19", name: "GPU 3", group: .GPU, type: .temperature, platforms: Platform.m3Gen, average: true),
@@ -333,7 +184,6 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "Te0S", name: "CPU efficiency core 2", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Te09", name: "CPU efficiency core 3", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Te0H", name: "CPU efficiency core 4", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
-    
     Sensor(key: "Tp01", name: "CPU performance core 1", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tp05", name: "CPU performance core 2", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tp09", name: "CPU performance core 3", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
@@ -342,43 +192,34 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "Tp0Y", name: "CPU performance core 6", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tp0b", name: "CPU performance core 7", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tp0e", name: "CPU performance core 8", group: .CPU, type: .temperature, platforms: Platform.m4Gen, average: true),
-    
     Sensor(key: "Tg0G", name: "GPU 1", group: .GPU, type: .temperature, platforms: [.m4], average: true),
     Sensor(key: "Tg0H", name: "GPU 2", group: .GPU, type: .temperature, platforms: [.m4], average: true),
     Sensor(key: "Tg1U", name: "GPU 1", group: .GPU, type: .temperature, platforms: [.m4Pro, .m4Max, .m4Ultra], average: true),
     Sensor(key: "Tg1k", name: "GPU 2", group: .GPU, type: .temperature, platforms: [.m4Pro, .m4Max, .m4Ultra], average: true),
-    
     Sensor(key: "Tg0K", name: "GPU 3", group: .GPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tg0L", name: "GPU 4", group: .GPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tg0d", name: "GPU 5", group: .GPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tg0e", name: "GPU 6", group: .GPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tg0j", name: "GPU 7", group: .GPU, type: .temperature, platforms: Platform.m4Gen, average: true),
     Sensor(key: "Tg0k", name: "GPU 8", group: .GPU, type: .temperature, platforms: Platform.m4Gen, average: true),
-    
     Sensor(key: "Tm0p", name: "Memory Proximity 1", group: .sensor, type: .temperature, platforms: Platform.m4Gen),
     Sensor(key: "Tm1p", name: "Memory Proximity 2", group: .sensor, type: .temperature, platforms: Platform.m4Gen),
     Sensor(key: "Tm2p", name: "Memory Proximity 3", group: .sensor, type: .temperature, platforms: Platform.m4Gen),
     
-    // Apple Silicon
-    
+    // Apple Silicon common
     Sensor(key: "TaLP", name: "Airflow left", group: .sensor, type: .temperature, platforms: Platform.apple),
     Sensor(key: "TaRF", name: "Airflow right", group: .sensor, type: .temperature, platforms: Platform.apple),
-    
     Sensor(key: "TH0x", name: "NAND", group: .system, type: .temperature, platforms: Platform.apple),
     Sensor(key: "TB1T", name: "Battery 1", group: .system, type: .temperature, platforms: Platform.apple),
     Sensor(key: "TB2T", name: "Battery 2", group: .system, type: .temperature, platforms: Platform.apple),
-    Sensor(key: "TW0P", name: "Airport", group: .system, type: .temperature, platforms: Platform.apple),
     
     // Voltage
     Sensor(key: "VCAC", name: "CPU IA", group: .CPU, type: .voltage, platforms: Platform.all),
     Sensor(key: "VCSC", name: "CPU System Agent", group: .CPU, type: .voltage, platforms: Platform.all),
     Sensor(key: "VC%C", name: "CPU Core %", group: .CPU, type: .voltage, platforms: Platform.all),
-    
     Sensor(key: "VG0C", name: "GPU", group: .GPU, type: .voltage, platforms: Platform.all),
-    
     Sensor(key: "VM0R", name: "Memory", group: .system, type: .voltage, platforms: Platform.all),
     Sensor(key: "Vb0R", name: "CMOS", group: .system, type: .voltage, platforms: Platform.all),
-    
     Sensor(key: "VD0R", name: "DC In", group: .sensor, type: .voltage, platforms: Platform.all),
     Sensor(key: "VP0R", name: "12V rail", group: .sensor, type: .voltage, platforms: Platform.all),
     Sensor(key: "Vp0C", name: "12V vcc", group: .sensor, type: .voltage, platforms: Platform.all),
@@ -398,45 +239,15 @@ internal let SensorsList: [Sensor] = [
     Sensor(key: "IU2R", name: "Thunderbolt Right", group: .sensor, type: .current, platforms: Platform.all),
     
     // Power
-    Sensor(key: "PC0C", name: "CPU Core", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PCAM", name: "CPU Core (IMON)", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PCPC", name: "CPU Package", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PCTR", name: "CPU Total", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PCPT", name: "CPU Package total", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PCPR", name: "CPU Package total (SMC)", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PC0R", name: "CPU Computing high side", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PC0G", name: "CPU GFX", group: .CPU, type: .power, platforms: Platform.all),
-    Sensor(key: "PCEC", name: "CPU VccEDRAM", group: .CPU, type: .power, platforms: Platform.all),
-    
     Sensor(key: "PG0C", name: "GPU", group: .GPU, type: .power, platforms: Platform.all),
     Sensor(key: "PG0R", name: "GPU 1", group: .GPU, type: .power, platforms: Platform.all),
     Sensor(key: "PG1R", name: "GPU 2", group: .GPU, type: .power, platforms: Platform.all),
-    
     Sensor(key: "PC3C", name: "RAM", group: .sensor, type: .power, platforms: Platform.all),
     Sensor(key: "PPBR", name: "Battery", group: .sensor, type: .power, platforms: Platform.all),
     Sensor(key: "PDTR", name: "DC In", group: .sensor, type: .power, platforms: Platform.all),
     Sensor(key: "PMTR", name: "Memory Total", group: .sensor, type: .power, platforms: Platform.all),
     Sensor(key: "PSTR", name: "System Total", group: .sensor, type: .power, platforms: Platform.all),
-    
     Sensor(key: "PU1R", name: "Thunderbolt Left", group: .sensor, type: .power, platforms: Platform.all),
     Sensor(key: "PU2R", name: "Thunderbolt Right", group: .sensor, type: .power, platforms: Platform.all),
-    
     Sensor(key: "PDBR", name: "Power Delivery Brightness", group: .sensor, type: .power, platforms: [.m1, .m1Pro, .m1Max, .m1Ultra, .m4, .m4Pro, .m4Max, .m4Ultra])
-]
-
-internal let HIDSensorsList: [Sensor] = [
-    Sensor(key: "pACC MTR Temp Sensor%", name: "CPU performance core %", group: .CPU, type: .temperature, platforms: Platform.all),
-    Sensor(key: "eACC MTR Temp Sensor%", name: "CPU efficiency core %", group: .CPU, type: .temperature, platforms: Platform.all),
-    
-    Sensor(key: "GPU MTR Temp Sensor%", name: "GPU core %", group: .GPU, type: .temperature, platforms: Platform.all),
-    Sensor(key: "SOC MTR Temp Sensor%", name: "SOC core %", group: .sensor, type: .temperature, platforms: Platform.all),
-    Sensor(key: "ANE MTR Temp Sensor%", name: "Neural engine %", group: .sensor, type: .temperature, platforms: Platform.all),
-    Sensor(key: "ISP MTR Temp Sensor%", name: "Image Signal Processor %", group: .sensor, type: .temperature, platforms: Platform.all),
-    
-    Sensor(key: "PMGR SOC Die Temp Sensor%", name: "Power manager die %", group: .sensor, type: .temperature, platforms: Platform.all),
-    Sensor(key: "PMU tdev%", name: "Power management unit dev %", group: .sensor, type: .temperature, platforms: Platform.all),
-    Sensor(key: "PMU tdie%", name: "Power management unit die %", group: .sensor, type: .temperature, platforms: Platform.all),
-    
-    Sensor(key: "gas gauge battery", name: "Battery", group: .sensor, type: .temperature, platforms: Platform.all),
-    Sensor(key: "NAND CH% temp", name: "Disk %s", group: .GPU, type: .temperature, platforms: Platform.all)
 ]

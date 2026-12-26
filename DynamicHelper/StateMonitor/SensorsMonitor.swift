@@ -12,21 +12,13 @@
 import Cocoa
 
 
-class SensorsReader{
+class SensorsReader {
     static let shared: SensorsReader = SensorsReader()
-    
-    static let HIDtypes: [SensorType] = [.temperature, .voltage]
     
     internal var list: Sensors_List = Sensors_List()
     
     private var lastRead: Date = Date()
     private let firstRead: Date = Date()
-    
-    private var HIDState: Bool {
-//        Store.shared.bool(key: "Sensors_hid", defaultValue: false)
-        false
-    }
-    private var unknownSensorsState: Bool
     
     private var channels: CFMutableDictionary? = nil
     private var subscription: IOReportSubscriptionRef? = nil
@@ -46,10 +38,6 @@ class SensorsReader{
     private var gpuAvgIndices: [Int] = []
     
     init() {
-        self.unknownSensorsState = false
-//        self.unknownSensorsState = Store.shared.bool(key: "Sensors_unknown", defaultValue: false)
-//        super.init(.sensors, callback: callback)
-        
         self.channels = self.getChannels()
         if let ch = self.channels {
             var dict: Unmanaged<CFMutableDictionary>?
@@ -74,7 +62,7 @@ class SensorsReader{
             if indexByKey[s.key] == nil {
                 indexByKey[s.key] = i
             }
-            if s.group != .hid && !s.isComputed && (self.unknownSensorsState || s.group != .unknown) {
+            if !s.isComputed && s.group != .unknown {
                 readable.append(i)
             }
             if s.type == .temperature && s.average {
@@ -122,21 +110,6 @@ class SensorsReader{
                 }
             }
         }
-        if self.unknownSensorsState {
-            for key in availableSet {
-                var type: SensorType? = nil
-                switch key.first {
-                case "T": type = .temperature
-                case "V": type = .voltage
-                case "P": type = .power
-                case "I": type = .current
-                default: type = nil
-                }
-                if let t = type {
-                    list.append(Sensor(key: key, name: key, group: .unknown, type: t, platforms: []))
-                }
-            }
-        }
         
         for idx in list.indices {
             if let newValue = SMC.shared.getValue(list[idx].key) {
@@ -154,9 +127,6 @@ class SensorsReader{
             return true
         })
         
-        if self.HIDState {
-            results += self.initHIDSensors()
-        }
         results += self.initIOSensors()
         results += self.initCalculatedSensors(results)
         
@@ -196,49 +166,6 @@ class SensorsReader{
             gpuSum += v
             if v > gpuMax { gpuMax = v }
             gpuCount += 1
-        }
-        
-        if self.HIDState {
-            for typ in SensorsReader.HIDtypes {
-                let (page, usage, type) = self.m1Preset(type: typ)
-                if let hidValues = AppleSiliconSensors(page, usage, type) {
-                    hidValues.forEach { (key, value) in
-                        guard let key = key as? String, let value = value as? Double, value < 300 && value >= 0 else {
-                            return
-                        }
-                        if let idx = self.sensorIndexByKey[key], idx < sensors.count, sensors[idx].group == .hid {
-                            sensors[idx].value = value
-                        }
-                    }
-                }
-            }
-            
-            var socSum: Double = 0
-            var socMax: Double = -.greatestFiniteMagnitude
-            var socCount: Int = 0
-            for s in sensors {
-                if s.key.hasPrefix("pACC MTR Temp") || s.key.hasPrefix("eACC MTR Temp") {
-                    cpuSum += s.value
-                    if s.value > cpuMax { cpuMax = s.value }
-                    cpuCount += 1
-                } else if s.key.hasPrefix("GPU MTR Temp") {
-                    gpuSum += s.value
-                    if s.value > gpuMax { gpuMax = s.value }
-                    gpuCount += 1
-                } else if s.key.hasPrefix("SOC MTR Temp") {
-                    socSum += s.value
-                    if s.value > socMax { socMax = s.value }
-                    socCount += 1
-                }
-            }
-            if socCount > 0 {
-                if let idx = self.sensorIndexByKey["Average SOC"], idx < sensors.count {
-                    sensors[idx].value = socSum / Double(socCount)
-                }
-                if let idx = self.sensorIndexByKey["Hottest SOC"], idx < sensors.count {
-                    sensors[idx].value = socMax
-                }
-            }
         }
         
         if let (cpu, gpu, ane, ram, pci) = self.IOSensors(allowShortSample: !Thread.isMainThread) {
@@ -297,14 +224,8 @@ class SensorsReader{
     private func initCalculatedSensors(_ sensors: [Sensor_p]) -> [Sensor_p] {
         var list: [Sensor_p] = []
         
-        var cpuSensors = sensors.filter({ $0.group == .CPU && $0.type == .temperature && $0.average }).map{ $0.value }
-        var gpuSensors = sensors.filter({ $0.group == .GPU && $0.type == .temperature && $0.average }).map{ $0.value }
-        
-        if self.HIDState {
-            cpuSensors += sensors.filter({ $0.key.hasPrefix("pACC MTR Temp") || $0.key.hasPrefix("eACC MTR Temp") }).map{ $0.value }
-            gpuSensors += sensors.filter({ $0.key.hasPrefix("GPU MTR Temp") }).map{ $0.value }
-        }
-        
+        let cpuSensors = sensors.filter({ $0.group == .CPU && $0.type == .temperature && $0.average }).map { $0.value }
+        let gpuSensors = sensors.filter({ $0.group == .GPU && $0.type == .temperature && $0.average }).map { $0.value }
         
         if !cpuSensors.isEmpty {
             let value = cpuSensors.reduce(0, +) / Double(cpuSensors.count)
@@ -338,128 +259,6 @@ class SensorsReader{
             default: return true
             }
         }).sorted { $0.key.lowercased() < $1.key.lowercased() }
-    }
-    
-    public func unknownCallback() {
-        self.unknownSensorsState = false
-//        self.unknownSensorsState = Store.shared.bool(key: "Sensors_unknown", defaultValue: false)
-    }
-}
-
-// MARK: - Fans
-
-
-// MARK: - HID sensors
-
-extension SensorsReader {
-    private func m1Preset(type: SensorType) -> (Int32, Int32, Int32) {
-        var page: Int32 = 0
-        var usage: Int32 = 0
-        var eventType: Int32 = kIOHIDEventTypeTemperature
-        
-        //  usagePage:
-        //    kHIDPage_AppleVendor                        = 0xff00,
-        //    kHIDPage_AppleVendorTemperatureSensor       = 0xff05,
-        //    kHIDPage_AppleVendorPowerSensor             = 0xff08,
-        //    kHIDPage_GenericDesktop
-        //
-        //  usage:
-        //    kHIDUsage_AppleVendor_TemperatureSensor     = 0x0005,
-        //    kHIDUsage_AppleVendorPowerSensor_Current    = 0x0002,
-        //    kHIDUsage_AppleVendorPowerSensor_Voltage    = 0x0003,
-        //    kHIDUsage_GD_Keyboard
-        //
-        
-        switch type {
-        case .temperature:
-            page = 0xff00
-            usage = 0x0005
-            eventType = kIOHIDEventTypeTemperature
-        case .current:
-            page = 0xff08
-            usage = 0x0002
-            eventType = kIOHIDEventTypePower
-        case .voltage:
-            page = 0xff08
-            usage = 0x0003
-            eventType = kIOHIDEventTypePower
-        case .power, .energy, .fan: break
-        }
-        
-        return (page, usage, eventType)
-    }
-    
-    private func initHIDSensors() -> [Sensor] {
-        var list: [Sensor] = []
-        
-        for typ in SensorsReader.HIDtypes {
-            let (page, usage, type) = self.m1Preset(type: typ)
-            if let sensors = AppleSiliconSensors(page, usage, type) {
-                sensors.forEach { (key, value) in
-                    guard let key = key as? String, let value = value as? Double else {
-                        return
-                    }
-                    var name: String = key
-                    
-                    HIDSensorsList.forEach { (s: Sensor) in
-                        if s.key.contains("%") {
-                            var index = 1
-                            for i in 0..<64 {
-                                if s.key.replacingOccurrences(of: "%", with: "\(i)") == key {
-                                    name = s.name.replacingOccurrences(of: "%", with: "\(index)")
-                                }
-                                index += 1
-                            }
-                        } else if s.key == key {
-                            name = s.name
-                        }
-                    }
-                    
-                    list.append(Sensor(
-                        key: key,
-                        name: name,
-                        value: value,
-                        group: .hid,
-                        type: typ,
-                        platforms: Platform.all
-                    ))
-                }
-            }
-        }
-        
-        let socSensors = list.filter({ $0.key.hasPrefix("SOC MTR Temp") }).map{ $0.value }
-        if !socSensors.isEmpty {
-            let value = socSensors.reduce(0, +) / Double(socSensors.count)
-            list.append(Sensor(key: "Average SOC", name: "Average SOC", value: value, group: .hid, type: .temperature, platforms: Platform.all))
-            if let max = socSensors.max() {
-                list.append(Sensor(key: "Hottest SOC", name: "Hottest SOC", value: max, group: .hid, type: .temperature, platforms: Platform.all))
-            }
-        }
-        
-        return list.filter({ (s: Sensor_p) -> Bool in
-            switch s.type {
-            case .temperature:
-                return s.value < 110 && s.value >= 0
-            case .voltage:
-                return s.value < 300 && s.value >= 0
-            case .current:
-                return s.value < 100 && s.value >= 0
-            default: return true
-            }
-        }).sorted { $0.key.lowercased() < $1.key.lowercased() }
-    }
-    
-    public func HIDCallback() {
-        lock.lock()
-        defer { lock.unlock() }
-        var updated = self.list.sensors
-        if self.HIDState {
-            updated += self.initHIDSensors()
-        } else {
-            updated = updated.filter({ $0.group != .hid })
-        }
-        self.list.sensors = updated
-        self.rebuildIndexCache(from: updated)
     }
 }
 
@@ -540,6 +339,10 @@ extension SensorsReader {
             var baseline: (samples: CFDictionary, time: TimeInterval)? = nil
             var current: (samples: CFDictionary, time: TimeInterval) = first
             
+            if let existing = self.prevEnergySample, first.time - existing.time < 0.12 {
+                return (self.lastIOPowers.CPU, self.lastIOPowers.GPU, self.lastIOPowers.ANE, self.lastIOPowers.RAM, self.lastIOPowers.PCI)
+            }
+            
             if let existing = self.prevEnergySample,
                first.time - existing.time >= 0.12,
                first.time - existing.time <= 4.0 {
@@ -558,15 +361,11 @@ extension SensorsReader {
                 if elapsed > 0.02,
                    let diffCF = IOReportCreateSamplesDelta(baseline.samples, current.samples, nil),
                    let dict = diffCF.takeRetainedValue() as? [String: Any],
-                   let rawItems = dict["IOReportChannels"] {
-                    let items = rawItems as! CFArray
+                   let items = dict["IOReportChannels"] as? [CFDictionary] {
                     var cpuJ: Double = 0, gpuJ: Double = 0, aneJ: Double = 0, ramJ: Double = 0, pciJ: Double = 0
                     var hasCPU = false, hasGPU = false, hasANE = false, hasRAM = false, hasPCI = false
                     
-                    for i in 0..<CFArrayGetCount(items) {
-                        let ptr = CFArrayGetValueAtIndex(items, i)
-                        let item = unsafeBitCast(ptr, to: CFDictionary.self)
-                        
+                    for item in items {
                         guard let group = IOReportChannelGetGroup(item)?.takeUnretainedValue() as? String,
                               group == "Energy Model",
                               let channel = IOReportChannelGetChannelName(item)?.takeUnretainedValue() as? String,
@@ -641,13 +440,13 @@ extension SensorsReader {
         
         // SMC fallbacks when macOS gates IOReport Energy Model counters (e.g. CPU / RAM on macOS 27)
         if cpuWatts == nil {
-            cpuWatts = self.readSMCPower(keys: ["PHPC", "PZC0", "PHPS", "PMVC", "PCPC", "PCPT", "PCPR", "PCTR", "PC0C", "PC0R"])
+            cpuWatts = self.readSMCPower(keys: ["PHPC", "PZC0", "PHPS", "PMVC"])
         }
         if ramWatts == nil {
             ramWatts = self.readSMCPower(keys: ["PZD1", "PMTR", "PC3C"])
         }
         if gpuWatts == nil {
-            gpuWatts = self.readSMCPower(keys: ["PG0C", "PG0R", "PG1R", "PCPG", "PCGC", "PCGM"])
+            gpuWatts = self.readSMCPower(keys: ["PG0C", "PG0R", "PG1R"])
         }
         
         let resolved = (

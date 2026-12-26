@@ -131,12 +131,14 @@ struct FileInfoView: View  {
             .padding(.horizontal,6)
             .onDrag {
                 let f = file
-//                let provider = NSItemProvider(contentsOf: f.RealUrl)
-                let provider = FileStorage.createUnifiedItemProvider(for:f.RealUrl)
-                if(NSEvent.modifierFlags.contains(.command)){
+                let provider = FileStorage.createUnifiedItemProvider(for: f.RealUrl)
+                if NSEvent.modifierFlags.contains(.command) {
+                    let targetStorageURL = f.storageURL
                     storedFiles.Files.removeAll { $0 == file }
+                    DispatchQueue.global(qos: .utility).async {
+                        try? FileManager.default.removeItem(at: targetStorageURL)
+                    }
                 }
-//                return provider!
                 return provider
             }
             .onTapGesture {
@@ -216,14 +218,11 @@ struct FileInfoView: View  {
 
 
 extension AppDelegate{
-    func DeleteAllCopyFile(){
-        for file in fileStorage.Files{
-            do {
-                try FileManager.default.removeItem(at: file.storageURL)
-                print("✅ 檔案已刪除")
-            } catch {
-                print("❌ 刪除失敗：\(error)")
-            }
+    func DeleteAllCopyFile() {
+        fileStorage.Files.removeAll()
+        let folder = FileStorage.storageFolder
+        if FileManager.default.fileExists(atPath: folder.path) {
+            try? FileManager.default.removeItem(at: folder)
         }
     }
 }

@@ -325,9 +325,16 @@ final class MusicScriptEngine {
                 set albumArt to data of artwork 1 of current track
                 set filePath to (POSIX file "/tmp/music_artwork.jpg")
                 set outFile to open for access filePath with write permission
-                set eof outFile to 0
-                write albumArt to outFile
-                close access outFile
+                try
+                    set eof outFile to 0
+                    write albumArt to outFile
+                    close access outFile
+                on error errMsg
+                    try
+                        close access outFile
+                    end try
+                    error errMsg
+                end try
             end if
         end tell
         """
@@ -360,16 +367,23 @@ final class MusicPlaybackMonitor: ObservableObject {
     private var collapseTitleWorkItem: DispatchWorkItem?
     private var isFetching: Bool = false
     private var lastTrackKey: String = ""
+    private var isSleeping: Bool = false
+    private var lastScriptSyncUptime: TimeInterval = 0
+    private var lastLocalTickUptime: TimeInterval = 0
     
     private var playerInfoObserver: NSObjectProtocol?
     private var launchObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var screenSleepObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
     
     private init() {
         setupObservers()
         if MusicScriptEngine.isMusicAppRunning() {
             refreshNow(forceArtwork: false)
-            startIdleFallbackTimerIfNeeded()
+            updateTimers()
         }
     }
     
@@ -380,6 +394,10 @@ final class MusicPlaybackMonitor: ObservableObject {
         let wsCenter = NSWorkspace.shared.notificationCenter
         if let observer = launchObserver { wsCenter.removeObserver(observer) }
         if let observer = terminateObserver { wsCenter.removeObserver(observer) }
+        if let observer = sleepObserver { wsCenter.removeObserver(observer) }
+        if let observer = wakeObserver { wsCenter.removeObserver(observer) }
+        if let observer = screenSleepObserver { wsCenter.removeObserver(observer) }
+        if let observer = screenWakeObserver { wsCenter.removeObserver(observer) }
         syncTimer?.invalidate()
         idleFallbackTimer?.invalidate()
         collapseTitleWorkItem?.cancel()
@@ -402,7 +420,7 @@ final class MusicPlaybackMonitor: ObservableObject {
         ) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == "com.apple.Music" else { return }
-            self?.startIdleFallbackTimerIfNeeded()
+            self?.updateTimers()
             self?.refreshNow(forceArtwork: false)
         }
         
@@ -414,6 +432,54 @@ final class MusicPlaybackMonitor: ObservableObject {
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == "com.apple.Music" else { return }
             self?.handleMusicAppTerminated()
+        }
+        
+        sleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.setSleeping(true)
+        }
+        
+        wakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.setSleeping(false)
+        }
+        
+        screenSleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.setSleeping(true)
+        }
+        
+        screenWakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.setSleeping(false)
+        }
+    }
+    
+    private func setSleeping(_ sleeping: Bool) {
+        guard isSleeping != sleeping else { return }
+        isSleeping = sleeping
+        if sleeping {
+            syncTimer?.invalidate()
+            syncTimer = nil
+            idleFallbackTimer?.invalidate()
+            idleFallbackTimer = nil
+        } else {
+            updateTimers()
+            if MusicScriptEngine.isMusicAppRunning() {
+                refreshNow(forceArtwork: false)
+            }
         }
     }
     
@@ -475,6 +541,8 @@ final class MusicPlaybackMonitor: ObservableObject {
     /// 計時器保留於單例中，避免 `IslandView` 因 `.id(island.NowType)` 重建 `MusicPlaying` 時被 `onDisappear` 提前取消。
     func triggerTrackNameBanner(duration: TimeInterval = 7.0) {
         guard IslandTypeManager.hasNotch else { return }
+        let now = IslandTypeManager.shared.getNowIslandType()
+        guard now == .onMusicPlaying || now == .onMusicChanging else { return }
         IslandTypeManager.shared.OutsideChangeIslandType(to: .onMusicChanging)
         collapseTitleWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -493,27 +561,37 @@ final class MusicPlaybackMonitor: ObservableObject {
     }
     
     private func startIdleFallbackTimerIfNeeded() {
-        guard idleFallbackTimer == nil, MusicScriptEngine.isMusicAppRunning() else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
+        guard !isSleeping, idleFallbackTimer == nil, MusicScriptEngine.isMusicAppRunning() else { return }
+        // DistributedNotification handles instant play/pause/track changes; fallback runs sparsely to avoid OSA churn.
+        let interval: TimeInterval = isPlaying ? 5.0 : 15.0
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self, !self.isSleeping else { return }
             guard MusicScriptEngine.isMusicAppRunning() else {
                 self.handleMusicAppTerminated()
                 return
             }
-            // Only needed when no active UI sync timer is already polling
             if self.syncTimer == nil {
                 self.refreshNow(forceArtwork: false)
             }
         }
-        timer.tolerance = 0.4
+        timer.tolerance = interval * 0.2
         idleFallbackTimer = timer
     }
     
     private func updateTimers() {
-        if activeConsumers > 0 && (isPlaying || MusicScriptEngine.isMusicAppRunning()) {
+        if isSleeping {
+            syncTimer?.invalidate()
+            syncTimer = nil
+            idleFallbackTimer?.invalidate()
+            idleFallbackTimer = nil
+            return
+        }
+        
+        if activeConsumers > 0 && isPlaying {
             if syncTimer == nil {
+                lastLocalTickUptime = ProcessInfo.processInfo.systemUptime
                 let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                    self?.refreshNow(forceArtwork: false)
+                    self?.handleActiveSyncTick()
                 }
                 timer.tolerance = 0.1
                 syncTimer = timer
@@ -523,11 +601,30 @@ final class MusicPlaybackMonitor: ObservableObject {
             syncTimer = nil
         }
         
-        if MusicScriptEngine.isMusicAppRunning() {
+        idleFallbackTimer?.invalidate()
+        idleFallbackTimer = nil
+        if MusicScriptEngine.isMusicAppRunning() && syncTimer == nil {
             startIdleFallbackTimerIfNeeded()
-        } else {
-            idleFallbackTimer?.invalidate()
-            idleFallbackTimer = nil
+        }
+    }
+    
+    /// Interpolates playback position smoothly every 0.5s locally and re-syncs via AppleScript every 5s (or near track end), cutting OSA calls by ~90%.
+    private func handleActiveSyncTick() {
+        guard !isSleeping, isPlaying else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = lastLocalTickUptime > 0 ? min(max(now - lastLocalTickUptime, 0), 2.0) : 0.5
+        lastLocalTickUptime = now
+        
+        if totalTime > 0 {
+            let nextTime = min(totalTime, currentTime + dt)
+            currentTime = nextTime
+            progress = min(max(nextTime / totalTime, 0), 1)
+            syncGlobalMusicInfo()
+        }
+        
+        let nearTrackEnd = totalTime > 0 && (totalTime - currentTime) <= 1.5
+        if nearTrackEnd || (now - lastScriptSyncUptime) >= 5.0 {
+            refreshNow(forceArtwork: false)
         }
     }
     
@@ -542,25 +639,30 @@ final class MusicPlaybackMonitor: ObservableObject {
         }
         
         isFetching = true
+        lastScriptSyncUptime = ProcessInfo.processInfo.systemUptime
         let prevTrackKey = self.lastTrackKey
         let hasArtwork = (self.artwork != nil)
         
         MusicScriptEngine.shared.queue.async { [weak self] in
-            let snapshot = MusicScriptEngine.shared.fetchSnapshotSync()
+            var snapshot: MusicSnapshot? = nil
             var fetchedArtwork: NSImage? = nil
             var didFetchArtwork = false
             
-            if let snap = snapshot, snap.isPlaying, !snap.trackName.isEmpty {
-                let needArtwork = forceArtwork || !hasArtwork || (snap.trackKey != prevTrackKey)
-                if needArtwork {
-                    fetchedArtwork = MusicScriptEngine.shared.fetchArtworkSync(forTrackKey: snap.trackKey)
-                    didFetchArtwork = true
+            autoreleasepool {
+                snapshot = MusicScriptEngine.shared.fetchSnapshotSync()
+                if let snap = snapshot, snap.isPlaying, !snap.trackName.isEmpty {
+                    let needArtwork = forceArtwork || !hasArtwork || (snap.trackKey != prevTrackKey)
+                    if needArtwork {
+                        fetchedArtwork = MusicScriptEngine.shared.fetchArtworkSync(forTrackKey: snap.trackKey)
+                        didFetchArtwork = true
+                    }
                 }
             }
             
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isFetching = false
+                self.lastLocalTickUptime = ProcessInfo.processInfo.systemUptime
                 guard let snap = snapshot else { return }
                 
                 if self.isPlaying != snap.isPlaying {
@@ -602,7 +704,9 @@ final class MusicPlaybackMonitor: ObservableObject {
         progress = totalTime == 0 ? 0 : min(max(clamped / totalTime, 0), 1)
         syncGlobalMusicInfo()
         MusicScriptEngine.shared.queue.async { [weak self] in
-            MusicScriptEngine.shared.setPlaybackPositionSync(clamped)
+            autoreleasepool {
+                MusicScriptEngine.shared.setPlaybackPositionSync(clamped)
+            }
             DispatchQueue.main.async {
                 self?.refreshNow(forceArtwork: false)
             }
@@ -611,7 +715,9 @@ final class MusicPlaybackMonitor: ObservableObject {
     
     func togglePlayPause(seekAfterResume: Double? = nil) {
         MusicScriptEngine.shared.queue.async { [weak self] in
-            MusicScriptEngine.shared.togglePlayPauseSync()
+            autoreleasepool {
+                MusicScriptEngine.shared.togglePlayPauseSync()
+            }
             if let target = seekAfterResume {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                     self?.seek(to: target)

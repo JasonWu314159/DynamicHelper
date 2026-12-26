@@ -9,7 +9,6 @@
 //  Copyright © 2020 Serhiy Mytrovtsiy. All rights reserved.
 //
 import Cocoa
-import WidgetKit
 
 public struct CPU_Load: Codable {
     var totalUsage: Double = 0
@@ -20,40 +19,18 @@ public struct CPU_Load: Codable {
     var systemLoad: Double = 0
     var userLoad: Double = 0
     var idleLoad: Double = 0
-    
-    public func remote() -> Data? {
-        var string = "1,1,\(self.totalUsage),\(self.usagePerCore.count),"
-        for c in self.usagePerCore {
-            string += "\(c),"
-        }
-        string += "$"
-        return string.data(using: .utf8)
-    }
 }
 
 public struct CPU_Frequency: Codable {
     var value: Double = 0
     var eCore: Double = 0
     var pCore: Double = 0
-    
-    public func remote() -> Data? {
-        let string = "1,1,\(self.value)$"
-        return string.data(using: .utf8)
-    }
 }
 
 public struct CPU_Telemetry {
     var frequency: CPU_Frequency? = nil
     var cpuPowerWatts: Double? = nil
 }
-
-public struct CPU_Limit: Codable {
-    var scheduler: Int = 0
-    var cpus: Int = 0
-    var speed: Int = 0
-}
-
-
 
 class CPULoadReader {
     static let shared:CPULoadReader = CPULoadReader()
@@ -65,7 +42,6 @@ class CPULoadReader {
     private var numCPUs: uint = 0
     private let CPUUsageLock: NSLock = NSLock()
     private var previousInfo = host_cpu_load_info()
-    private var hasHyperthreadingCores = false
     
     private var response: CPU_Load = CPU_Load()
     private var numCPUsU: natural_t = 0
@@ -86,7 +62,6 @@ class CPULoadReader {
     }
     
     public func setup() {
-        self.hasHyperthreadingCores = sysctlByName("hw.physicalcpu") != sysctlByName("hw.logicalcpu")
         [CTL_HW, HW_NCPU].withUnsafeBufferPointer { mib in
             var sizeOfNumCPUs: size_t = MemoryLayout<uint>.size
             let status = sysctl(processor_info_array_t(mutating: mib.baseAddress), 2, &numCPUs, &sizeOfNumCPUs, nil, 0)
@@ -110,28 +85,42 @@ class CPULoadReader {
         let result: kern_return_t = host_processor_info(hostPort, PROCESSOR_CPU_LOAD_INFO, &self.numCPUsU, &self.cpuInfo, &self.numCpuInfo)
         if result == KERN_SUCCESS {
             self.usagePerCore.removeAll(keepingCapacity: true)
+            let coreCount = Int(min(UInt32(max(0, numCPUs)), self.numCPUsU))
+            let maxElem = Int(self.numCpuInfo)
+            let maxPrevElem = Int(self.numPrevCpuInfo)
             
-            for i in 0 ..< Int32(numCPUs) {
-                var inUse: Int32
-                var total: Int32
-                if let prevCpuInfo = self.prevCpuInfo {
-                    inUse = self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_USER)]
-                        - prevCpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_USER)]
-                        + self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_SYSTEM)]
-                        - prevCpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_SYSTEM)]
-                        + self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_NICE)]
-                        - prevCpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_NICE)]
-                    total = inUse + (self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_IDLE)]
-                        - prevCpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_IDLE)])
+            for i in 0 ..< coreCount {
+                let base = Int(CPU_STATE_MAX) * i
+                guard base + Int(CPU_STATE_NICE) < maxElem else { break }
+                
+                let curUser = UInt32(bitPattern: self.cpuInfo[base + Int(CPU_STATE_USER)])
+                let curSys  = UInt32(bitPattern: self.cpuInfo[base + Int(CPU_STATE_SYSTEM)])
+                let curIdle = UInt32(bitPattern: self.cpuInfo[base + Int(CPU_STATE_IDLE)])
+                let curNice = UInt32(bitPattern: self.cpuInfo[base + Int(CPU_STATE_NICE)])
+                
+                let inUse: UInt64
+                let total: UInt64
+                if let prevCpuInfo = self.prevCpuInfo, base + Int(CPU_STATE_NICE) < maxPrevElem {
+                    let prevUser = UInt32(bitPattern: prevCpuInfo[base + Int(CPU_STATE_USER)])
+                    let prevSys  = UInt32(bitPattern: prevCpuInfo[base + Int(CPU_STATE_SYSTEM)])
+                    let prevIdle = UInt32(bitPattern: prevCpuInfo[base + Int(CPU_STATE_IDLE)])
+                    let prevNice = UInt32(bitPattern: prevCpuInfo[base + Int(CPU_STATE_NICE)])
+                    
+                    let dUser = UInt64(curUser &- prevUser)
+                    let dSys  = UInt64(curSys  &- prevSys)
+                    let dIdle = UInt64(curIdle &- prevIdle)
+                    let dNice = UInt64(curNice &- prevNice)
+                    inUse = dUser + dSys + dNice
+                    total = inUse + dIdle
                 } else {
-                    inUse = self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_USER)]
-                        + self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_SYSTEM)]
-                        + self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_NICE)]
-                    total = inUse + self.cpuInfo[Int(CPU_STATE_MAX * i + CPU_STATE_IDLE)]
+                    inUse = UInt64(curUser) + UInt64(curSys) + UInt64(curNice)
+                    total = inUse + UInt64(curIdle)
                 }
                 
-                if total != 0 {
+                if total > 0 {
                     self.usagePerCore.append(Double(inUse) / Double(total))
+                } else {
+                    self.usagePerCore.append(0)
                 }
             }
             
@@ -155,10 +144,10 @@ class CPULoadReader {
             return nil
         }
         
-        let userDiff = Double(cpuInfo.cpu_ticks.0 - self.previousInfo.cpu_ticks.0)
-        let sysDiff  = Double(cpuInfo.cpu_ticks.1 - self.previousInfo.cpu_ticks.1)
-        let idleDiff = Double(cpuInfo.cpu_ticks.2 - self.previousInfo.cpu_ticks.2)
-        let niceDiff = Double(cpuInfo.cpu_ticks.3 - self.previousInfo.cpu_ticks.3)
+        let userDiff = Double(cpuInfo.cpu_ticks.0 &- self.previousInfo.cpu_ticks.0)
+        let sysDiff  = Double(cpuInfo.cpu_ticks.1 &- self.previousInfo.cpu_ticks.1)
+        let idleDiff = Double(cpuInfo.cpu_ticks.2 &- self.previousInfo.cpu_ticks.2)
+        let niceDiff = Double(cpuInfo.cpu_ticks.3 &- self.previousInfo.cpu_ticks.3)
         let totalTicks = sysDiff + userDiff + niceDiff + idleDiff
         
         if totalTicks > 0 {
@@ -304,6 +293,12 @@ public final class FrequencyReader: @unchecked Sendable {
         var powerResult: Double? = nil
         
         if self.channels != nil, self.subscription != nil, let firstSample = self.getSample() {
+            if let existing = self.prev, firstSample.time - existing.time < 0.12 {
+                return CPU_Telemetry(
+                    frequency: self.lastFrequency ?? self.readSysctlNominalFrequency(),
+                    cpuPowerWatts: self.lastPowerWatts ?? self.readSMCCPUPower()
+                )
+            }
             let baseline: (samples: CFDictionary, time: TimeInterval)
             let current: (samples: CFDictionary, time: TimeInterval)
             
@@ -554,19 +549,15 @@ public final class FrequencyReader: @unchecked Sendable {
     }
     
     private func collectIOSamples(data: CFDictionary) -> [IOSample] {
-        guard let dict = data as? [String: Any], let rawItems = dict["IOReportChannels"] else {
+        guard let dict = data as? [String: Any],
+              let items = dict["IOReportChannels"] as? [CFDictionary] else {
             return []
         }
-        let items = rawItems as! CFArray
-        let itemSize = CFArrayGetCount(items)
         
         var samples = [IOSample]()
-        samples.reserveCapacity(itemSize)
+        samples.reserveCapacity(items.count)
         
-        for index in 0..<itemSize {
-            let dict = CFArrayGetValueAtIndex(items, index)
-            let item = unsafeBitCast(dict, to: CFDictionary.self)
-            
+        for item in items {
             let group = IOReportChannelGetGroup(item)?.takeUnretainedValue() ?? ("" as CFString)
             let subGroup = IOReportChannelGetSubGroup(item)?.takeUnretainedValue() ?? ("" as CFString)
             let channel = IOReportChannelGetChannelName(item)?.takeUnretainedValue() ?? ("" as CFString)
@@ -579,65 +570,10 @@ public final class FrequencyReader: @unchecked Sendable {
     }
 }
 
-
-public class AverageReader {
-    private let title: String = "CPU"
-    private var list: [Double] = []
-    
-//    public override func setup() {
-//        self.setInterval(60)
-//    }
-    
-    public func read()->[Double] {
-        let task = Process()
-        task.launchPath = "/usr/bin/uptime"
-        
-        let outputPipe = Pipe()
-        defer {
-            outputPipe.fileHandleForReading.closeFile()
-        }
-        task.standardOutput = outputPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("error read uptime: \(err.localizedDescription)")
-            return []
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        guard let raw = String(data: outputData, encoding: .utf8), let line = raw.split(separator: "\n").first else {
-            return []
-        }
-        
-        let str = line.trimmingCharacters(in: .whitespaces)
-        let strFind = str.findAndCrop(pattern: "(\\d+(.|,)\\d+ *){3}$")
-        let strArr = strFind.cropped.split(separator: " ")
-        guard strArr.count == 3 else {
-            return []
-        }
-        
-        var list: [Double] = []
-        strArr.forEach { (n: Substring) in
-            let value = Double(n.replacingOccurrences(of: ",", with: ".")) ?? 0
-            list.append(value)
-        }
-        
-        self.list = list
-        print(self.list)
-        return list
-    }
-}
-
 public class CPUProcessReader {
     static let shared = CPUProcessReader()
     
-    private let title: String = "CPU"
-    
-    private var numberOfProcesses: Int {
-        get { 8 }
-    }
+    private let numberOfProcesses: Int = 8
     
     public func read() -> [TopProcess]{
         if self.numberOfProcesses == 0 {
@@ -649,15 +585,13 @@ public class CPUProcessReader {
         task.arguments = ["-Aceo pid,pcpu,comm", "-r"]
         
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
         
         defer {
-            outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
+            try? outputPipe.fileHandleForReading.close()
         }
         
         task.standardOutput = outputPipe
-        task.standardError = errorPipe
+        task.standardError = FileHandle.nullDevice
         
         do {
             try task.run()
@@ -666,11 +600,9 @@ public class CPUProcessReader {
             return []
         }
         
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        let outputData = (try? outputPipe.fileHandleForReading.readToEnd()) ?? Data()
         task.waitUntilExit()
         let output = String(data: outputData, encoding: .utf8)
-        _ = String(data: errorData, encoding: .utf8)
         guard let output, !output.isEmpty else { return [] }
         
         var index = 0

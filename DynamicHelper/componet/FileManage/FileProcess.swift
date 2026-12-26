@@ -62,7 +62,7 @@ class FileStorage: ObservableObject {
             icon = FileStorage.FileEntry.getIcon(url: storageURL)
         }
         
-        static func getIcon(url u:URL) -> NSImage {
+        static func getIcon(url u: URL) -> NSImage {
             let ext = u.pathExtension.lowercased()
             let isImage = ["png", "jpg", "jpeg", "heic", "bmp", "gif", "tiff"].contains(ext)
             
@@ -71,30 +71,45 @@ class FileStorage: ObservableObject {
             } else if let thumbnail = generateThumbnail(for: u, size: NSSize(width: 64, height: 64)) {
                 return thumbnail
             } else {
-                let icon = NSWorkspace.shared.icon(forFile: u.path)
+                // NSWorkspace.shared.icon is an AppKit API; fetch safely on main thread
+                let icon: NSImage
+                if Thread.isMainThread {
+                    icon = NSWorkspace.shared.icon(forFile: u.path)
+                } else {
+                    icon = DispatchQueue.main.sync {
+                        NSWorkspace.shared.icon(forFile: u.path)
+                    }
+                }
                 icon.size = NSSize(width: 64, height: 64)
                 return icon
             }
         }
         
-        
         static func generateThumbnail(for url: URL, size: CGSize) -> NSImage? {
-            let request = QLThumbnailGenerator.Request(fileAt: url, size: size, scale: NSScreen.main?.backingScaleFactor ?? 2.0, representationTypes: .all)
+            let request = QLThumbnailGenerator.Request(fileAt: url, size: size, scale: 2.0, representationTypes: .all)
 
-            var image: NSImage?
-
+            final class ThumbnailBox {
+                let lock = NSLock()
+                var image: NSImage?
+            }
+            let box = ThumbnailBox()
             let semaphore = DispatchSemaphore(value: 0)
 
-            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { (thumbnail, error) in
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { thumbnail, _ in
                 if let cgImage = thumbnail?.cgImage {
-                    image = NSImage(cgImage: cgImage, size: size)
+                    let rendered = NSImage(cgImage: cgImage, size: size)
+                    box.lock.lock()
+                    box.image = rendered
+                    box.lock.unlock()
                 }
                 semaphore.signal()
             }
 
-            _ = semaphore.wait(timeout: .now() + 1)
-
-            return image
+            _ = semaphore.wait(timeout: .now() + 1.0)
+            box.lock.lock()
+            let result = box.image
+            box.lock.unlock()
+            return result
         }
 
         static func loadUncroppedImage(for url: URL, size: CGSize) -> NSImage? {
@@ -110,9 +125,7 @@ class FileStorage: ObservableObject {
                     return NSImage(cgImage: cgImage, size: size)
                 }
             }
-            guard let image = NSImage(contentsOf: url) else { return nil }
-            image.size = size
-            return image
+            return nil
         }
         
     //    var isSelected: Bool = false
@@ -225,22 +238,12 @@ class FileStorage: ObservableObject {
             }
         }
         
-        // ---- D) file representation（promised file）----
+        // ---- D) file representation（直接提供既有檔案 URL，避免每次拖出都在 /tmp 累積無主暫存檔）----
         let promisedType = (UTType(filenameExtension: srcURL.pathExtension) ?? .data).identifier
         provider.registerFileRepresentation(forTypeIdentifier: promisedType,
                                             fileOptions: [],
                                             visibility: .all) { completion in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(UUID().uuidString)
-                    .appendingPathExtension(srcURL.pathExtension.isEmpty ? "bin" : srcURL.pathExtension)
-                do {
-                    try FileManager.default.copyItem(at: srcURL, to: tmp)
-                    completion(tmp, false, nil)
-                } catch {
-                    completion(nil, false, error)
-                }
-            }
+            completion(srcURL, false, nil)
             return nil
         }
         return provider

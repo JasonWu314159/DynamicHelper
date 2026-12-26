@@ -6,11 +6,11 @@
 //
 
 import SwiftUI
-
+import AppKit
 
 struct MarqueeText: View {
     var text: String
-    let speed: Double // 秒數越大越快
+    let speed: Double // 每秒像素速度
     var delay: Double = 1.0 // 開始前延遲
     var TextColor: Color = .white
     var Space: CGFloat = 15
@@ -20,20 +20,21 @@ struct MarqueeText: View {
     var MaskColor: Color = .black
     
     @State private var isMarquee: Bool = false
-    @State private var textWidth: CGFloat = 0
+    @State private var realTextWidth: CGFloat = 0
     @State private var textHeight: CGFloat = 0
-    
     @State private var startTime: Date?
+    @State private var isScreenAsleep: Bool = false
     
     var body: some View {
         GeometryReader { geometry in
             let containerW = geometry.size.width
-            let shouldScroll = textWidth > containerW && textWidth > 0
+            let shouldScroll = !isScreenAsleep && realTextWidth > containerW && realTextWidth > 0 && containerW > 0
+            let strideWidth = realTextWidth + Space
             
-            TimelineView(.animation(paused: !shouldScroll)) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldScroll)) { timeline in
                 let now = timeline.date
                 let start = startTime ?? now
-                let elapsed = now.timeIntervalSince(start)
+                let elapsed = max(0, now.timeIntervalSince(start) - delay)
                 let dx = -CGFloat(elapsed) * speed
                 
                 HStack(spacing: Space) {
@@ -42,22 +43,30 @@ struct MarqueeText: View {
                         .fontWeight(fontWeight)
                         .lineLimit(1)
                         .fixedSize()
-                        .background(WidthReader(width: $textWidth, height: $textHeight, text: text, Space: Space))
+                        .background(WidthReader(width: $realTextWidth, height: $textHeight, text: text))
                         .foregroundColor(TextColor)
                     if shouldScroll {
                         Text(text)
-                            .font(font).lineLimit(1).fixedSize().foregroundColor(TextColor)
+                            .font(font)
+                            .fontWeight(fontWeight)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundColor(TextColor)
                         Text(text)
-                            .font(font).lineLimit(1).fixedSize().foregroundColor(TextColor)
+                            .font(font)
+                            .fontWeight(fontWeight)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundColor(TextColor)
                     }
                 }
                 .frame(width: containerW, height: geometry.size.height)
-                .offset(x: shouldScroll ? dx.truncatingRemainder(dividingBy: textWidth) : 0)
+                .offset(x: shouldScroll && strideWidth > 0 ? dx.truncatingRemainder(dividingBy: strideWidth) : 0)
                 .onAppear {
                     startTime = Date()
-                    isMarquee = (textWidth > containerW)
+                    isMarquee = (realTextWidth > containerW)
                 }
-                .onChange(of: textWidth) { _, newWidth in
+                .onChange(of: realTextWidth) { _, newWidth in
                     let scrolling = newWidth > containerW
                     if isMarquee != scrolling {
                         isMarquee = scrolling
@@ -73,10 +82,10 @@ struct MarqueeText: View {
                             .fill(
                                 LinearGradient(
                                     gradient: Gradient(stops: [
-                                        .init(color: MaskColor, location: 0.0),   // 左側黑
-                                        .init(color: .clear, location: 0.15),  // 漸淡開始
-                                        .init(color: .clear, location: 0.85),  // 漸淡結束
-                                        .init(color: MaskColor, location: 1.0)    // 右側黑
+                                        .init(color: MaskColor, location: 0.0),
+                                        .init(color: .clear, location: 0.15),
+                                        .init(color: .clear, location: 0.85),
+                                        .init(color: MaskColor, location: 1.0)
                                     ]),
                                     startPoint: .leading,
                                     endPoint: .trailing
@@ -89,16 +98,21 @@ struct MarqueeText: View {
         .clipped()
         .frame(height: textHeight)
         .allowsHitTesting(false)
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            isScreenAsleep = true
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            isScreenAsleep = false
+            startTime = Date()
+        }
     }
-    
 }
 
-// 幫忙讀取 Text 寬度
+// 幫忙讀取 Text 實際寬度（不含間距，避免短文字誤觸無限動畫）
 struct WidthReader: View {
     @Binding var width: CGFloat
     @Binding var height: CGFloat
     var text: String
-    let Space: CGFloat
 
     var body: some View {
         GeometryReader { geometry in
@@ -116,9 +130,9 @@ struct WidthReader: View {
     }
     
     private func updateMetrics(_ size: CGSize) {
-        let newW = size.width + Space
+        let newW = size.width
         let newH = size.height + 1
-        if width != newW { width = newW }
-        if height != newH { height = newH }
+        if abs(width - newW) > 0.5 { width = newW }
+        if abs(height - newH) > 0.5 { height = newH }
     }
 }

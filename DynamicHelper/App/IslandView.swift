@@ -23,11 +23,9 @@ struct IslandView: View {
     @State private var windowPosX: CGFloat = 0
     @State private var windowPosY: CGFloat = 0
 
-    @State private var mousePosition: CGPoint = CGPoint()
-    
-    @State private var idleKeepAliveTimer: Timer? = nil
     @State private var resizeCompletionWorkItem: DispatchWorkItem? = nil
     @State private var dragPollWorkItem: DispatchWorkItem? = nil
+    @State private var dragPollStartUptime: TimeInterval = 0
     @State private var pendingTargetType: IslandTypeManager.IslandType? = nil
     @State private var isContextMenuOpen: Bool = false
     @State private var menuCloseCheckWorkItem: DispatchWorkItem? = nil
@@ -84,6 +82,8 @@ struct IslandView: View {
                                 BatteryView()
                                 Spacer(minLength: 0)
                             }
+                        case .onCopy:
+                            CopyToastView()
                         case .gameMode:
                             VStack{
                                 HStack(spacing:0){
@@ -130,12 +130,9 @@ struct IslandView: View {
                 .clipShape(TopRounded(Radius: (down:windowDownRadius, up:windowUpRadius)))
                 .onAppear(){
                     island.refreshIsland()
-                    startIdleKeepAlive()
                     evaluateBackgroundModes()
                 }
                 .onDisappear {
-                    idleKeepAliveTimer?.invalidate()
-                    idleKeepAliveTimer = nil
                     resizeCompletionWorkItem?.cancel()
                     resizeCompletionWorkItem = nil
                     dragPollWorkItem?.cancel()
@@ -171,9 +168,13 @@ struct IslandView: View {
                     }
                 }
                 .onChange(of: hoverState.isDragger) {
-                    getMousePosition()
-                    if hoverState.isDragger{
+                    if hoverState.isDragger {
+                        dragPollStartUptime = ProcessInfo.processInfo.systemUptime
+                        getMousePosition()
                         onDraggerEvent(hoverState.isDragger)
+                    } else {
+                        dragPollWorkItem?.cancel()
+                        dragPollWorkItem = nil
                     }
                 }
                 .onReceive(island.outsideChangePublisher) { change in
@@ -204,9 +205,21 @@ struct IslandView: View {
     func getMousePosition() {
         dragPollWorkItem?.cancel()
         dragPollWorkItem = nil
-        mousePosition = getMousePoint()
-        ViewSpace.AirDrop.checkHovering(mousePosition)
-        ViewSpace.FileDrop.checkHovering(mousePosition)
+        
+        // Safety guard: if an external drag was aborted (e.g. Esc / Space switch) and SwiftUI left isDragger stuck true,
+        // release it once mouse button is no longer held or after 15s so the 20Hz loop can never spin forever.
+        let elapsed = ProcessInfo.processInfo.systemUptime - dragPollStartUptime
+        if hoverState.isDragger && ((NSEvent.pressedMouseButtons == 0 && elapsed > 0.35) || elapsed > 15.0) {
+            hoverState.isDragger = false
+            ViewSpace.AirDrop.isHovering = false
+            ViewSpace.FileDrop.isHovering = false
+            onHoverEvent(nil)
+            return
+        }
+        
+        let currentPoint = getMousePoint()
+        ViewSpace.AirDrop.checkHovering(currentPoint)
+        ViewSpace.FileDrop.checkHovering(currentPoint)
         if hoverState.isDragger {
             let work = DispatchWorkItem {
                 getMousePosition()
@@ -218,6 +231,7 @@ struct IslandView: View {
     
     private func resolveEffectiveType(_ rawType: IslandTypeManager.IslandType) -> IslandTypeManager.IslandType {
         var resolved = rawType
+        if resolved == .hide && RemoteInputInterceptor.shared.isControling { resolved = .RemoteControl }
         if resolved == .hide && frontAppMonitor.isFrontAppGame { resolved = .gameMode }
         if resolved == .hide && musicMonitor.isPlaying { resolved = .onMusicPlaying }
         return resolved
@@ -346,15 +360,6 @@ struct IslandView: View {
         )        
         let h = WindowRect.contains(getMousePoint())
         island.OutsideChangeIslandType(to: h ? .Drop : .hide)
-    }
-    
-    func startIdleKeepAlive() {
-        idleKeepAliveTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in
-            dummyState.toggle() // 這樣 SwiftUI 會 refresh 並避免 App Nap
-        }
-        timer.tolerance = 60
-        idleKeepAliveTimer = timer
     }
     
     private func evaluateBackgroundModes() {

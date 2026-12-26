@@ -10,7 +10,12 @@
 //
 
 import Cocoa
-import WidgetKit
+
+public enum RAMPressure: String, Codable {
+    case normal
+    case warning
+    case critical
+}
 
 public struct RAM_Usage: Codable {
     var total: Double
@@ -32,12 +37,7 @@ public struct RAM_Usage: Codable {
     var swapouts: Int64
     
     public var usage: Double {
-        get { Double((self.total - self.free) / self.total) }
-    }
-    
-    public func remote() -> Data? {
-        let string = "\(self.total),\(self.used),\(self.pressure.level),\(self.swap.used)$"
-        return string.data(using: .utf8)
+        Double((self.total - self.free) / self.total)
     }
 }
 
@@ -91,7 +91,7 @@ class RAMStateMonitor {
         defer { mach_port_deallocate(mach_task_self_, hostPort) }
         
         let result: kern_return_t = withUnsafeMutablePointer(to: &stats) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
                 host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
             }
         }
@@ -110,9 +110,10 @@ class RAMStateMonitor {
             let used = active + inactive + speculative + wired + compressed - purgeable - external
             let free = self.totalSize - used
             
-            var intSize: size_t = MemoryLayout<uint>.size
-            var pressureLevel: Int = 0
-            sysctlbyname("kern.memorystatus_vm_pressure_level", &pressureLevel, &intSize, nil, 0)
+            var intSize: size_t = MemoryLayout<Int32>.size
+            var pressureLevelRaw: Int32 = 0
+            sysctlbyname("kern.memorystatus_vm_pressure_level", &pressureLevelRaw, &intSize, nil, 0)
+            let pressureLevel = Int(pressureLevelRaw)
             
             var pressureValue: RAMPressure
             switch pressureLevel {
@@ -125,7 +126,7 @@ class RAMStateMonitor {
             var swap: xsw_usage = xsw_usage()
             sysctlbyname("vm.swapusage", &swap, &stringSize, nil, 0)
             
-            self.RAMUsage = RAM_Usage(
+            return RAM_Usage(
                 total: self.totalSize,
                 used: used,
                 free: free,
@@ -148,10 +149,6 @@ class RAMStateMonitor {
                 swapins: swapins,
                 swapouts: swapouts
             )
-            
-//            print("RAM read success")
-//            print(self.RAMUsage ?? "")
-            return self.RAMUsage
         }
         
         error("host_statistics64(): \(String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error")")
@@ -162,12 +159,8 @@ class RAMStateMonitor {
 public class RAMProcessReader {
     static let shared = RAMProcessReader()
     
-    private let title: String = "RAM"
     private let lock = NSLock()
-    
-    private var numberOfProcesses: Int {
-        get { 8 }
-    }
+    private let numberOfProcesses: Int = 8
     
     public func read() -> [TopProcess] {
         lock.lock()
@@ -181,15 +174,13 @@ public class RAMProcessReader {
         task.arguments = ["-l", "1", "-o", "mem", "-n", "\(self.numberOfProcesses)", "-stats", "pid,command,mem"]
         
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
         
         defer {
-            outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
+            try? outputPipe.fileHandleForReading.close()
         }
         
         task.standardOutput = outputPipe
-        task.standardError = errorPipe
+        task.standardError = FileHandle.nullDevice
         
         do {
             try task.run()
@@ -198,11 +189,9 @@ public class RAMProcessReader {
             return []
         }
         
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        let outputData = (try? outputPipe.fileHandleForReading.readToEnd()) ?? Data()
         task.waitUntilExit()
         let output = String(data: outputData, encoding: .utf8)
-        _ = String(data: errorData, encoding: .utf8)
         guard let output, !output.isEmpty else { return [] }
         
         var processes: [TopProcess] = []

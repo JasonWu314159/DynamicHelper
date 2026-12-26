@@ -42,12 +42,24 @@ struct GameModeHardwareInfoView: View {
         .onDisappear(){
             stopMonitoring()
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            stopMonitoring()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            if IslandTypeManager.shared.checkNowIslandTypeIs(.gameMode) {
+                startMonitoring()
+            }
+        }
     }
     
     func startMonitoring() {
         stopMonitoring()
         UpdateHardwareInfo()
         let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            if !IslandTypeManager.shared.checkNowIslandTypeIs(.gameMode) {
+                stopMonitoring()
+                return
+            }
             UpdateHardwareInfo()
         }
         t.tolerance = 0.1

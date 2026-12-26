@@ -150,6 +150,22 @@ final class HardwarePageSwipeController: ObservableObject {
     }
 }
 
+// MARK: - Hardware Pager Rendering
+
+extension View {
+    /// Render the clipped pager as one opaque surface. In a transparent NSPanel,
+    /// macOS can otherwise promote individual backgrounds to separate CALayers
+    /// whose clipping no longer matches the foreground during horizontal motion.
+    /// Keeping this local to the viewport avoids rasterizing the entire island.
+    func hardwarePagerViewport(width: CGFloat, height: CGFloat) -> some View {
+        self
+            .frame(width: width, height: height, alignment: .leading)
+            .clipped()
+            .background(Color.black)
+            .drawingGroup(opaque: true, colorMode: .nonLinear)
+    }
+}
+
 // MARK: - Generic 2-Page Full-Width Swipe Container
 
 struct HardwareTwoPageContainer<Page1: View, Page2: View>: View {
@@ -177,8 +193,7 @@ struct HardwareTwoPageContainer<Page1: View, Page2: View>: View {
                         .frame(width: pageWidth, height: geo.size.height)
                 }
                 .offset(x: -CGFloat(pager.currentPage) * pageStride + combinedDrag)
-                .frame(width: pageWidth, height: geo.size.height, alignment: .leading)
-                .clipped()
+                .hardwarePagerViewport(width: pageWidth, height: geo.size.height)
                 .contentShape(Rectangle())
                 .onAppear {
                     pager.maxSwipeWidth = pageStride
@@ -296,7 +311,7 @@ enum HardwareProcessActions {
             let forceBtn = alert.addButton(withTitle: "強制結束")
             forceBtn.hasDestructiveAction = true
             
-            alert.window.level = .floating
+            alert.window.level = NSWindow.Level(rawValue: 205)
             NSApp.activate(ignoringOtherApps: true)
             
             guard alert.runModal() == .alertSecondButtonReturn else { return }
@@ -317,7 +332,7 @@ enum HardwareProcessActions {
                     errAlert.informativeText = "此行程（PID: \(pid)）需要系統管理員權限，請改用「活動監視器」處理。"
                     errAlert.addButton(withTitle: "好")
                     errAlert.addButton(withTitle: "開啟活動監視器")
-                    errAlert.window.level = .floating
+                    errAlert.window.level = NSWindow.Level(rawValue: 205)
                     NSApp.activate(ignoringOtherApps: true)
                     if errAlert.runModal() == .alertSecondButtonReturn {
                         PowerMonitor.openActivityMonitor()

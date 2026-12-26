@@ -389,8 +389,7 @@ struct GPUDetail: View {
                         .frame(width: pageWidth, height: geo.size.height)
                 }
                 .offset(x: -CGFloat(pager.currentPage) * pageStride + combinedDrag)
-                .frame(width: pageWidth, height: geo.size.height, alignment: .leading)
-                .clipped()
+                .hardwarePagerViewport(width: pageWidth, height: geo.size.height)
                 .contentShape(Rectangle())
                 .onAppear {
                     pager.maxSwipeWidth = pageStride
@@ -1116,7 +1115,7 @@ struct GPUDetail: View {
             let forceBtn = alert.addButton(withTitle: "強制結束")
             forceBtn.hasDestructiveAction = true
             
-            alert.window.level = .floating
+            alert.window.level = NSWindow.Level(rawValue: 205)
             NSApp.activate(ignoringOtherApps: true)
             
             guard alert.runModal() == .alertSecondButtonReturn else { return }
@@ -1141,7 +1140,7 @@ struct GPUDetail: View {
                 errAlert.informativeText = "此行程（PID: \(proc.pid)）需要系統管理員權限，請改用「活動監視器」處理。"
                 errAlert.addButton(withTitle: "好")
                 errAlert.addButton(withTitle: "開啟活動監視器")
-                errAlert.window.level = .floating
+                errAlert.window.level = NSWindow.Level(rawValue: 205)
                 NSApp.activate(ignoringOtherApps: true)
                 if errAlert.runModal() == .alertSecondButtonReturn {
                     PowerMonitor.openActivityMonitor()

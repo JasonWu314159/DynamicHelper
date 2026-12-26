@@ -26,7 +26,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var screenMonitor: ScreenMonitor!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Clean any orphaned CopiedItems left behind if a previous session crashed or force-quit
+        DeleteAllCopyFile()
         getSettings()
+        ClipboardManager.shared.startMonitoring()
         islandView = IslandView(
             hoverState: HoverState.IslandHoverState,
             appDelegate: self
@@ -111,12 +114,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         HotKeyManager.shared.unregisterHotKey()
         SystemAudioSpectrumEngine.shared.shutdownImmediately()
+        NetworkSpeedTester.shared.stopTest(resetToIdle: false)
+        NetStateMonitor.shared.terminate()
         if RemoteInputInterceptor.shared.isControling {
             RemoteInputInterceptor.shared.stopControl()
         }
         RemoteInputInterceptor.shared.ConnectSocket?.stop()
         screenMonitor = nil
+        ClipboardManager.shared.handleAppWillTerminate()
         DeleteAllCopyFile()
+        space.destroy()
     }
 }
 

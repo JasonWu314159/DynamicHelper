@@ -1036,11 +1036,15 @@ struct SSDDetail: View {
         return "0K/s"
     }
     
+    private static let hoursFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        return f
+    }()
+    
     private func formatHours(_ hours: UInt64) -> String {
         if hours >= 1000 {
-            let formatter = NumberFormatter()
-            formatter.numberStyle = .decimal
-            let s = formatter.string(from: NSNumber(value: hours)) ?? "\(hours)"
+            let s = Self.hoursFormatter.string(from: NSNumber(value: hours)) ?? "\(hours)"
             return "\(s) 時"
         }
         return "\(hours) 小時"

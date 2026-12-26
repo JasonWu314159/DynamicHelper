@@ -11,24 +11,10 @@ import IOKit
 import IOKit.graphics
 import Metal
 
-public struct device {
-    public let vendor: String?
-    public let model: String
-    public let pci: String
-    public var used: Bool
-}
-
-let vendors: [Data: String] = [
-    Data.init([0x02, 0x10, 0x00, 0x00]): "AMD"
-]
-
 public typealias GPU_type = String
 public enum GPU_types: GPU_type {
     case unknown = ""
-    
     case integrated = "i"
-    case external = "e"
-    case discrete = "d"
 }
 
 public struct GPU_Info: Codable {
@@ -64,18 +50,10 @@ public struct GPU_Info: Codable {
         self.renderUtilization = render
         self.tilerUtilization = tiler
     }
-    
-    public func remote() -> String {
-        var id = self.id
-        if self.id.isEmpty {
-            id = "0"
-        }
-        return "\(id),1,\(self.utilization ?? 0),\(self.renderUtilization ?? 0),\(self.tilerUtilization ?? 0),,"
-    }
 }
 
-public class GPUs: Codable {
-    private var queue: DispatchQueue = DispatchQueue(label: "eu.exelban.Stats.GPU.SynchronizedArray")
+public class GPUs {
+    private var queue: DispatchQueue = DispatchQueue(label: "com.jason.DynamicHelper.GPU.SynchronizedArray")
     
     private var _list: [GPU_Info] = []
     public var list: [GPU_Info] {
@@ -83,50 +61,22 @@ public class GPUs: Codable {
         set { self.queue.sync { self._list = newValue } }
     }
     
-    enum CodingKeys: String, CodingKey {
-        case list
-    }
-    
-    required public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.list = try container.decode(Array<GPU_Info>.self, forKey: CodingKeys.list)
-    }
-    
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(list, forKey: .list)
-    }
-    
     init() {}
     
     internal func active() -> [GPU_Info] {
-        return self.list.filter{ $0.state && $0.utilization != nil }.sorted{ $0.utilization ?? 0 > $1.utilization ?? 0 }
-    }
-    
-    public func remote() -> Data? {
-        var string = "\(self.list.count),"
-        for (i, v) in self.list.enumerated() {
-            string += v.remote()
-            if i != self.list.count {
-                string += ","
-            }
-        }
-        string += "$"
-        return string.data(using: .utf8)
+        return self.list.filter { $0.state && $0.utilization != nil }.sorted { $0.utilization ?? 0 > $1.utilization ?? 0 }
     }
 }
 
-
-class GPUsInfoReader{
+class GPUsInfoReader {
     static let shared = GPUsInfoReader()
     
     private var gpus: GPUs = GPUs()
     private var displays: [gpu_s] = []
-    private var devices: [device] = []
     private var gpuTempSMCKeys: [String] = []
     private var cachedMaxWorkingSetSize: UInt64? = nil
     
-    init(){
+    init() {
         setup()
     }
     
@@ -141,38 +91,6 @@ class GPUsInfoReader{
                 self.cachedMaxWorkingSetSize = maxBytes
             }
         }
-        
-        guard let PCIdevices = fetchIOService("IOPCIDevice") else {
-            return
-        }
-        let devices = PCIdevices.filter{ $0.object(forKey: "IOName") as? String == "display" }
-        
-        devices.forEach { (dict: NSDictionary) in
-            guard let deviceID = dict["device-id"] as? Data, deviceID.count >= 2,
-                  let vendorID = dict["vendor-id"] as? Data, vendorID.count >= 2 else {
-                return
-            }
-            let pci = "0x" + Data([deviceID[1], deviceID[0], vendorID[1], vendorID[0]]).map { String(format: "%02hhX", $0) }.joined().lowercased()
-            
-            guard let modelData = dict["model"] as? Data, let modelName = String(data: modelData, encoding: .ascii) else {
-//                error("GPU model not found", log: self.log)
-                print("GPU model not found")
-                return
-            }
-            let model = modelName.replacingOccurrences(of: "\0", with: "")
-            
-            var vendor: String? = nil
-            if let v = vendors.first(where: { $0.key == vendorID }) {
-                vendor = v.value
-            }
-            
-            self.devices.append(device(
-                vendor: vendor,
-                model: model,
-                pci: pci,
-                used: false
-            ))
-        }
     }
     
     private func fetchAcceleratorSnapshots() -> [[String: Any]]? {
@@ -185,8 +103,6 @@ class GPUsInfoReader{
         let keys: [CFString] = [
             "IOClass" as CFString,
             "PerformanceStatistics" as CFString,
-            "IOPCIMatch" as CFString,
-            "IOPCIPrimaryMatch" as CFString,
             "AGCInfo" as CFString
         ]
         
@@ -210,7 +126,6 @@ class GPUsInfoReader{
             return nil
         }
         
-        var devices = self.devices
         var list = self.gpus.list
         
         for (index, accelerator) in accelerators.enumerated() {
@@ -224,84 +139,47 @@ class GPUsInfoReader{
                 return nil
             }
             
-            var id: String = ""
-            var vendor: String? = nil
-            var model: String = ""
-            var cores: Int? = nil
-            let accMatch = (accelerator["IOPCIMatch"] as? String ?? accelerator["IOPCIPrimaryMatch"] as? String ?? "").lowercased()
-            
-            for (i, device) in devices.enumerated() {
-                if accMatch.range(of: device.pci) != nil && !device.used {
-                    model = device.model
-                    vendor = device.vendor
-                    id = "\(model) #\(index)"
-                    devices[i].used = true
-                    break
-                }
-            }
-            
             let ioClass = IOClass.lowercased()
-            var predictModel = ""
-            var type: GPU_types = .unknown
+            var model: String = stats["model"] as? String ?? "Apple Graphics"
+            var cores: Int? = nil
+            let type: GPU_types = ioClass.contains("agx") ? .integrated : .unknown
+            let id = "\(IOClass) #\(index)"
             
-            let utilization: Int? = stats["Device Utilization %"] as? Int ?? stats["GPU Activity(%)"] as? Int ?? nil
-            let renderUtilization: Int? = stats["Renderer Utilization %"] as? Int ?? nil
-            let tilerUtilization: Int? = stats["Tiler Utilization %"] as? Int ?? nil
+            let utilization: Int? = stats["Device Utilization %"] as? Int ?? stats["GPU Activity(%)"] as? Int
+            let renderUtilization: Int? = stats["Renderer Utilization %"] as? Int
+            let tilerUtilization: Int? = stats["Tiler Utilization %"] as? Int
             let inUseMem: UInt64? = (stats["In use system memory"] as? NSNumber)?.uint64Value
             let allocMem: UInt64? = (stats["Alloc system memory"] as? NSNumber)?.uint64Value
             var temperature: Double? = (stats["Temperature(C)"] as? NSNumber)?.doubleValue
-            let fanSpeed: Int? = stats["Fan Speed(%)"] as? Int ?? nil
-            let coreClock: Int? = stats["Core Clock(MHz)"] as? Int ?? nil
-            let memoryClock: Int? = stats["Memory Clock(MHz)"] as? Int ?? nil
+            let fanSpeed: Int? = stats["Fan Speed(%)"] as? Int
+            let coreClock: Int? = stats["Core Clock(MHz)"] as? Int
+            let memoryClock: Int? = stats["Memory Clock(MHz)"] as? Int
             
-            if ioClass == "nvaccelerator" || ioClass.contains("nvidia") { // nvidia
-                predictModel = "Nvidia Graphics"
-                type = .discrete
-            } else if ioClass.contains("amd") { // amd
-                predictModel = "AMD Graphics"
-                type = .discrete
-                
-                if temperature == nil || temperature == 0 {
-                    if let tmp = SMC.shared.getValue("TGDD"), tmp > 0 && tmp < 120 {
-                        temperature = tmp
-                    }
-                }
-            } else if ioClass.contains("agx") { // apple
-                predictModel = stats["model"] as? String ?? "Apple Graphics"
+            if ioClass.contains("agx") {
                 if let display = self.displays.first(where: { $0.vendor == "sppci_vendor_Apple" }) {
                     if let name = display.name {
-                        predictModel = name
+                        model = name
                     }
                     if let num = display.cores {
                         cores = num
                     }
                 }
-                type = .integrated
                 if temperature == nil || temperature == 0 {
                     if let avgTemp = self.readAppleSiliconGPUTemperature() {
                         temperature = avgTemp
                     }
                 }
-            } else {
-                predictModel = "Unknown"
-                type = .unknown
             }
             
             let idx: Int
             if let existingIdx = list.firstIndex(where: { $0.id == id }) {
                 idx = existingIdx
             } else {
-                if model.isEmpty {
-                    model = predictModel
-                }
-                if let v = vendor {
-                    model = model.removedRegexMatches(pattern: v, replaceWith: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                }
                 list.append(GPU_Info(
                     id: id,
                     type: type.rawValue,
                     IOClass: IOClass,
-                    vendor: vendor,
+                    vendor: "Apple",
                     model: model,
                     cores: cores
                 ))
@@ -439,6 +317,9 @@ public final class GPUTelemetryReader: @unchecked Sendable {
         }
         
         if let sub = self.subscription, let ch = self.channels, let firstSample = self.getSample(sub: sub, channels: ch) {
+            if let existing = self.prev, firstSample.time - existing.time < 0.12 {
+                return self.lastTelemetry
+            }
             let baseline: (samples: CFDictionary, time: TimeInterval)
             let current: (samples: CFDictionary, time: TimeInterval)
             
@@ -607,14 +488,11 @@ public final class GPUTelemetryReader: @unchecked Sendable {
     }
     
     private func collectIOSamples(data: CFDictionary) -> [IOSample] {
-        guard let dict = data as? [String: Any], let rawItems = dict["IOReportChannels"] else { return [] }
-        let items = rawItems as! CFArray
-        let count = CFArrayGetCount(items)
+        guard let dict = data as? [String: Any],
+              let items = dict["IOReportChannels"] as? [CFDictionary] else { return [] }
         var samples: [IOSample] = []
-        samples.reserveCapacity(count)
-        for idx in 0..<count {
-            let ptr = CFArrayGetValueAtIndex(items, idx)
-            let item = unsafeBitCast(ptr, to: CFDictionary.self)
+        samples.reserveCapacity(items.count)
+        for item in items {
             let group = (IOReportChannelGetGroup(item)?.takeUnretainedValue() as String?) ?? ""
             let subGroup = (IOReportChannelGetSubGroup(item)?.takeUnretainedValue() as String?) ?? ""
             let channel = (IOReportChannelGetChannelName(item)?.takeUnretainedValue() as String?) ?? ""

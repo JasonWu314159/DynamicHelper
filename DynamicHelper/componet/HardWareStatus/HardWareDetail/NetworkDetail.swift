@@ -70,7 +70,7 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
     private var byteEvents: [(time: TimeInterval, bytes: Int64)] = []
     private var smoothedMbps: Double = 0
     private var finalDownloadMbps: Double = 0
-    private var uploadPayload: Data = Data(count: 4 * 1024 * 1024) // 4 MB reusable buffer
+    private var uploadPayload: Data? = nil // 4 MB buffer allocated lazily only during active upload tests
     
     private let downloadDuration: TimeInterval = 5.0
     private let uploadDuration: TimeInterval = 4.5
@@ -140,6 +140,7 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
         let proc = self.fallbackProcess
         self.fallbackProcess = nil
         self.byteEvents.removeAll()
+        self.uploadPayload = nil
         stateLock.unlock()
         
         timer?.cancel()
@@ -178,7 +179,12 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
             return
         }
         
-        var rtts: [Double] = []
+        final class PingProbeBox {
+            let lock = NSLock()
+            var rtts: [Double] = []
+            var succeeded: Bool = false
+        }
+        let probeBox = PingProbeBox()
         let totalProbes = 4
         
         for i in 0..<totalProbes {
@@ -189,19 +195,32 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
             request.timeoutInterval = 3.5
             
             let t0 = ProcessInfo.processInfo.systemUptime
-            var succeeded = false
+            probeBox.lock.lock()
+            probeBox.succeeded = false
+            probeBox.lock.unlock()
+            
             let task = session.dataTask(with: request) { _, response, error in
                 let elapsedMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
                 if error == nil, let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode) {
-                    succeeded = true
+                    probeBox.lock.lock()
+                    probeBox.succeeded = true
                     if i > 0 { // Skip 1st probe (TCP+TLS handshake warmup)
-                        rtts.append(elapsedMs)
+                        probeBox.rtts.append(elapsedMs)
                     }
+                    probeBox.lock.unlock()
                 }
                 sem.signal()
             }
             task.resume()
-            _ = sem.wait(timeout: .now() + 4.0)
+            let waitRes = sem.wait(timeout: .now() + 4.0)
+            if waitRes == .timedOut {
+                task.cancel()
+            }
+            
+            probeBox.lock.lock()
+            let succeeded = probeBox.succeeded
+            let currentMinPing = probeBox.rtts.min()
+            probeBox.lock.unlock()
             
             if !succeeded && i == 0 {
                 // Cloudflare unreachable — fall back to Apple native networkQuality
@@ -210,7 +229,6 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
             }
             
             let pct = 0.04 + 0.06 * Double(i + 1) / Double(totalProbes)
-            let currentMinPing = rtts.min()
             DispatchQueue.main.async {
                 guard self.isRunActive(runID) else { return }
                 self.progress = pct
@@ -221,6 +239,10 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
         }
         
         guard isRunActive(runID) else { return }
+        probeBox.lock.lock()
+        let rtts = probeBox.rtts
+        probeBox.lock.unlock()
+        
         if !rtts.isEmpty {
             let bestPing = rtts.min() ?? rtts[0]
             var jitter: Double = 0
@@ -352,13 +374,20 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         
-        let payload = self.uploadPayload
-        let task = session.uploadTask(with: req, from: payload)
         stateLock.lock()
         guard self.activeRunID == runID, self.internalPhase == .upload else {
             stateLock.unlock()
             return
         }
+        let payload: Data
+        if let existing = self.uploadPayload {
+            payload = existing
+        } else {
+            let created = Data(count: 4 * 1024 * 1024)
+            self.uploadPayload = created
+            payload = created
+        }
+        let task = session.uploadTask(with: req, from: payload)
         self.activeTasks.append(task)
         stateLock.unlock()
         task.resume()
@@ -378,6 +407,8 @@ final class NetworkSpeedTester: NSObject, ObservableObject, URLSessionDataDelega
         let dlResult = self.finalDownloadMbps
         self.internalPhase = .completed
         self.activeRunID = nil
+        self.uploadPayload = nil
+        self.byteEvents.removeAll()
         stateLock.unlock()
         
         tasks.forEach { $0.cancel() }
@@ -687,6 +718,9 @@ final class NetworkDetailStore: ObservableObject {
     func stopMonitoring() {
         timer?.invalidate()
         timer = nil
+        workerQueue.async {
+            NetStateMonitor.shared.terminate()
+        }
     }
     
     func refreshPublicIP() {
@@ -960,8 +994,7 @@ struct NetworkDetail: View {
                         .frame(width: pageWidth, height: geo.size.height)
                 }
                 .offset(x: -CGFloat(pager.currentPage) * pageStride + combinedDrag)
-                .frame(width: pageWidth, height: geo.size.height, alignment: .leading)
-                .clipped()
+                .hardwarePagerViewport(width: pageWidth, height: geo.size.height)
                 .contentShape(Rectangle())
                 .onAppear {
                     pager.maxSwipeWidth = pageStride
@@ -1725,7 +1758,7 @@ struct NetworkDetail: View {
             let forceBtn = alert.addButton(withTitle: "強制結束")
             forceBtn.hasDestructiveAction = true
             
-            alert.window.level = .floating
+            alert.window.level = NSWindow.Level(rawValue: 205)
             NSApp.activate(ignoringOtherApps: true)
             
             guard alert.runModal() == .alertSecondButtonReturn else { return }
@@ -1750,7 +1783,7 @@ struct NetworkDetail: View {
                 errAlert.informativeText = "此行程（PID: \(proc.pid)）需要系統管理員權限，請改用「活動監視器」處理。"
                 errAlert.addButton(withTitle: "好")
                 errAlert.addButton(withTitle: "開啟活動監視器")
-                errAlert.window.level = .floating
+                errAlert.window.level = NSWindow.Level(rawValue: 205)
                 NSApp.activate(ignoringOtherApps: true)
                 if errAlert.runModal() == .alertSecondButtonReturn {
                     PowerMonitor.openActivityMonitor()

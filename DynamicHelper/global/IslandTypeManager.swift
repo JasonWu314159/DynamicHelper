@@ -21,6 +21,7 @@ class IslandTypeManager: ObservableObject {
         case onMusicPlaying
         case onMusicChanging
         case onCharge
+        case onCopy
         case gameMode
         case exten
         case Music
@@ -32,12 +33,13 @@ class IslandTypeManager: ObservableObject {
         
         var level: Int {
             switch self {
-            case .onMusicPlaying,.onLogin,.onMusicChanging:return IslandTypeManager.StandardSizeLevel-3
-            case .onCharge, .RemoteControl: return IslandTypeManager.StandardSizeLevel-2
-            case .gameMode: return IslandTypeManager.StandardSizeLevel-1
+            case .onMusicPlaying, .onLogin, .onMusicChanging: return IslandTypeManager.StandardSizeLevel - 4
+            case .gameMode: return IslandTypeManager.StandardSizeLevel - 3
+            case .RemoteControl: return IslandTypeManager.StandardSizeLevel - 2
+            case .onCharge, .onCopy: return IslandTypeManager.StandardSizeLevel - 1
             case .exten, .Drop, .Clock, .Hardware, .Music: return IslandTypeManager.StandardSizeLevel
-            case .ForceFocus: return IslandTypeManager.StandardSizeLevel+1
-            default: return IslandTypeManager.StandardSizeLevel-4
+            case .ForceFocus: return IslandTypeManager.StandardSizeLevel + 1
+            default: return IslandTypeManager.StandardSizeLevel - 5
             }
         }
     }
@@ -48,6 +50,7 @@ class IslandTypeManager: ObservableObject {
         .onMusicChanging:(width:70,height:20,downRadius:13,upRadius:8),
         .onLogin:(width:70,height:1,downRadius:13,upRadius:8),
         .onCharge:(width:210,height:1,downRadius:13,upRadius:8),
+        .onCopy:(width:220,height:1,downRadius:13,upRadius:8),
         .RemoteControl:(width:210,height:1,downRadius:13,upRadius:8),
         .gameMode:(width:300,height:1,downRadius:13,upRadius:8),
         .exten:(width:410,height:168,downRadius:25,upRadius:20),

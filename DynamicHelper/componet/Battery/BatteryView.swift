@@ -89,7 +89,6 @@ struct BatteryView: View {
                     Label(infoLabel.rawValue, systemImage: infoLabel.icon)
                 }
             }
-            id(status.nowType)
         }
     }
 

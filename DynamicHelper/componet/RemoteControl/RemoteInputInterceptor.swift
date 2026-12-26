@@ -23,6 +23,9 @@ class RemoteInputInterceptor {
     public private(set) var clientInfo: SocketServer.ClientInfo = SocketServer.ClientInfo(ip: "127.0.0.1", port: 8888,fd: 0)
     private var lastTimeIslandType: IslandTypeManager.IslandType = .hide
     private var ReconnectTimer: Timer?
+    private var activeBroadcaster: UDPBroadcaster?
+    private var stopBroadcastWorkItem: DispatchWorkItem?
+    private var stopReconnectWorkItem: DispatchWorkItem?
     private var CurrentInputSource: TISInputSource?
     private var cachedABCInputSource: TISInputSource?
     private var lastAliveCheckTime: TimeInterval = 0
@@ -242,32 +245,49 @@ class RemoteInputInterceptor {
     }
 
     func startFoundOtherComputer(DetectionTime: Double = RemoteInputInterceptor.DetectionTime, DetectionInterval: Double = RemoteInputInterceptor.DetectionInterval) {
-        print("開始廣播")
-        let uDPBroadcaster = UDPBroadcaster(message: "Remote Control is finding other computer")
-        uDPBroadcaster.startBroadcasting(interval: DetectionInterval)
+        stopBroadcastWorkItem?.cancel()
+        stopBroadcastWorkItem = nil
+        activeBroadcaster?.stopBroadcasting()
+        
+        let broadcaster = UDPBroadcaster(message: "Remote Control is finding other computer")
+        activeBroadcaster = broadcaster
+        broadcaster.startBroadcasting(interval: DetectionInterval)
         ConnectSocket = ConnectSocket ?? SocketServer()
         ConnectSocket?.start()
-        DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime) {
-            uDPBroadcaster.stopBroadcasting()
-            print("結束廣播")
+        
+        let work = DispatchWorkItem { [weak self] in
+            broadcaster.stopBroadcasting()
+            if self?.activeBroadcaster === broadcaster {
+                self?.activeBroadcaster = nil
+            }
+            self?.stopBroadcastWorkItem = nil
         }
+        stopBroadcastWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime, execute: work)
     }
     
     func ReconnectToLastComputer(DetectionTime: Double = 1, DetectionInterval: Double = 0.1) {
         startFoundOtherComputer(DetectionTime: DetectionTime, DetectionInterval: DetectionInterval)
+        stopReconnectWorkItem?.cancel()
+        stopReconnectWorkItem = nil
         ReconnectTimer?.invalidate()
         ReconnectTimer = nil
         ReconnectTimer = Timer.scheduledTimer(withTimeInterval: DetectionInterval, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.startContorl() {
+                self.stopReconnectWorkItem?.cancel()
+                self.stopReconnectWorkItem = nil
                 self.ReconnectTimer?.invalidate()
                 self.ReconnectTimer = nil
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime) { [weak self] in
+        let stopWork = DispatchWorkItem { [weak self] in
             self?.ReconnectTimer?.invalidate()
             self?.ReconnectTimer = nil
+            self?.stopReconnectWorkItem = nil
         }
+        stopReconnectWorkItem = stopWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime, execute: stopWork)
     }
     
     func rememberCurrentInputSource() {
@@ -330,7 +350,13 @@ class RemoteInputInterceptor {
         
     }
     
-    private func isSelfGenerated(_ event: CGEvent) -> Bool {
+    fileprivate func handleTapDisabled() {
+        if let tap = eventTap, isControling {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+    
+    fileprivate func isSelfGenerated(_ event: CGEvent) -> Bool {
         // 第一層：PID 比對（本程式產生的 Quartz 事件，通常會帶本 PID）
         let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
         if pid == selfPID { return true }
@@ -356,6 +382,13 @@ func eventTapCallback(
     }
 
     let interceptor = Unmanaged<RemoteInputInterceptor>.fromOpaque(refcon).takeUnretainedValue()
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        interceptor.handleTapDisabled()
+        return Unmanaged.passUnretained(event)
+    }
+    if interceptor.isSelfGenerated(event) {
+        return Unmanaged.passUnretained(event)
+    }
     interceptor.HandleInputEvent(event)
     return nil // 阻止本地處理（可改為 return event 傳下去）
 }

@@ -71,8 +71,13 @@ struct ClockView: View {
         .aspectRatio(1, contentMode: .fit)
         .onAppear { initTimer() }
         .onDisappear {
-            timerCancellable?.cancel()
-            timerCancellable = nil
+            stopTimer()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
+            stopTimer()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            initTimer()
         }
     }
     
@@ -83,6 +88,11 @@ struct ClockView: View {
             .sink { input in
                 self.date = input
             }
+    }
+    
+    private func stopTimer() {
+        timerCancellable?.cancel()
+        timerCancellable = nil
     }
 }
 
@@ -124,15 +134,8 @@ struct ClockHand: View {
 }
 
 func openClockApp() {
-    DispatchQueue.global(qos: .userInitiated).async {
-        let script: String = """
-        tell application "Clock"
-            if it is not running then
-                launch
-            end if
-            activate
-        end tell
-        """
-        _ = NSAppleScript(source: script)?.executeAndReturnError(nil)
-    }
+    let clockURL = URL(fileURLWithPath: "/System/Applications/Clock.app")
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = true
+    NSWorkspace.shared.openApplication(at: clockURL, configuration: config, completionHandler: nil)
 }

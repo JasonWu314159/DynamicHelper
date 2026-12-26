@@ -29,6 +29,8 @@ final class SystemAudioSpectrumEngine {
     private var retainerCount: Int = 0
     private var stopWorkItem: DispatchWorkItem?
     private var isCapturing: Bool = false
+    private var isSuspendedForSleep: Bool = false
+    private var sleepObservers: [NSObjectProtocol] = []
     
     // Audio format & FFT state (accessed strictly on ioQueue)
     private var sampleRate: Double = 48000.0
@@ -40,6 +42,7 @@ final class SystemAudioSpectrumEngine {
     private var ringWriteIndex: Int = 0
     private var window: [Float]
     private var windowed: [Float]
+    private var fftInput: [Float]
     private var realPart: [Float]
     private var imagPart: [Float]
     private var magSquared: [Float]
@@ -53,23 +56,65 @@ final class SystemAudioSpectrumEngine {
     private var _hasEverReceivedLiveAudio: Bool = false
     private var _captureStartTime: CFTimeInterval = 0
     private var _tapFailed: Bool = false
+    private var _isSilentPermissionShutdownScheduled: Bool = false
     
     private init() {
         ringBuffer = [Float](repeating: 0, count: fftSize)
         window = [Float](repeating: 0, count: fftSize)
         windowed = [Float](repeating: 0, count: fftSize)
+        fftInput = [Float](repeating: 0, count: fftSize)
         realPart = [Float](repeating: 0, count: halfN)
         imagPart = [Float](repeating: 0, count: halfN)
         magSquared = [Float](repeating: 0, count: halfN)
         vDSP_hann_window(&window, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
+        installSleepObservers()
     }
     
     deinit {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in sleepObservers {
+            wsCenter.removeObserver(obs)
+        }
+        sleepObservers.removeAll()
         shutdownImmediately()
         if let setup = fftSetup {
             vDSP_destroy_fftsetup(setup)
             fftSetup = nil
+        }
+    }
+    
+    private func installSleepObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification
+        ]
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification
+        ]
+        for name in sleepNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.controlQueue.async {
+                    guard let self, !self.isSuspendedForSleep else { return }
+                    self.isSuspendedForSleep = true
+                    self.stopCaptureOnControlQueue(removeOutputListener: true)
+                }
+            }
+            sleepObservers.append(obs)
+        }
+        for name in wakeNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.controlQueue.async {
+                    guard let self, self.isSuspendedForSleep else { return }
+                    self.isSuspendedForSleep = false
+                    if self.retainerCount > 0 && !self.isCapturing {
+                        self.startCaptureOnControlQueue()
+                    }
+                }
+            }
+            sleepObservers.append(obs)
         }
     }
     
@@ -81,7 +126,7 @@ final class SystemAudioSpectrumEngine {
             self.retainerCount += 1
             self.stopWorkItem?.cancel()
             self.stopWorkItem = nil
-            if !self.isCapturing {
+            if !self.isCapturing && !self.isSuspendedForSleep {
                 self.startCaptureOnControlQueue()
             }
         }
@@ -97,7 +142,7 @@ final class SystemAudioSpectrumEngine {
             self.stopWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.retainerCount == 0 else { return }
-                self.stopCaptureOnControlQueue()
+                self.stopCaptureOnControlQueue(removeOutputListener: true)
             }
             self.stopWorkItem = work
             self.controlQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
@@ -109,7 +154,7 @@ final class SystemAudioSpectrumEngine {
             stopWorkItem?.cancel()
             stopWorkItem = nil
             retainerCount = 0
-            stopCaptureOnControlQueue()
+            stopCaptureOnControlQueue(removeOutputListener: true)
         }
     }
     
@@ -120,7 +165,23 @@ final class SystemAudioSpectrumEngine {
         let everLive = _hasEverReceivedLiveAudio
         let failed = _tapFailed
         let startTime = _captureStartTime
+        let shouldStopDeadTap: Bool
+        if !everLive && !failed && startTime > 0 && (CACurrentMediaTime() - startTime) > 3.0 && !_isSilentPermissionShutdownScheduled {
+            _isSilentPermissionShutdownScheduled = true
+            _tapFailed = true
+            shouldStopDeadTap = true
+        } else {
+            shouldStopDeadTap = false
+        }
         levelsLock.unlock()
+        
+        if shouldStopDeadTap {
+            // 權限遭拒時 Tap 持續只送出 0 樣本；主動關閉 Aggregate Device + IOProc，避免背景長期空轉
+            controlQueue.async { [weak self] in
+                self?.stopCaptureOnControlQueue(removeOutputListener: false)
+            }
+            return (levels, false)
+        }
         
         if everLive {
             return (levels, true)
@@ -139,7 +200,8 @@ final class SystemAudioSpectrumEngine {
     // MARK: - CoreAudio Process Tap Setup
     
     private func startCaptureOnControlQueue() {
-        stopCaptureOnControlQueue()
+        stopCaptureOnControlQueue(removeOutputListener: false)
+        installDefaultOutputChangeListener()
         
         let tapDesc = CATapDescription(monoGlobalTapButExcludeProcesses: [])
         tapDesc.name = "DynamicHelper Audio Spectrum Tap"
@@ -250,14 +312,16 @@ final class SystemAudioSpectrumEngine {
         
         levelsLock.lock()
         _tapFailed = false
+        _hasEverReceivedLiveAudio = false
+        _isSilentPermissionShutdownScheduled = false
         _captureStartTime = CACurrentMediaTime()
         levelsLock.unlock()
-        
-        installDefaultOutputChangeListener()
     }
     
-    private func stopCaptureOnControlQueue() {
-        removeDefaultOutputChangeListener()
+    private func stopCaptureOnControlQueue(removeOutputListener: Bool = true) {
+        if removeOutputListener {
+            removeDefaultOutputChangeListener()
+        }
         
         if aggregateDeviceID != kAudioObjectUnknown {
             if let procID = ioProcID {
@@ -277,12 +341,15 @@ final class SystemAudioSpectrumEngine {
         isCapturing = false
         levelsLock.lock()
         _levels = Array(repeating: 0, count: Self.bandCount)
+        _hasEverReceivedLiveAudio = false
+        _captureStartTime = 0
         levelsLock.unlock()
     }
     
     private func markTapFailed() {
         levelsLock.lock()
         _tapFailed = true
+        _hasEverReceivedLiveAudio = false
         _levels = Array(repeating: 0, count: Self.bandCount)
         levelsLock.unlock()
     }
@@ -424,15 +491,15 @@ final class SystemAudioSpectrumEngine {
             windowed[tailCount + i] = ringBuffer[i]
         }
         
-        // 套用 Hann 窗函數降低頻譜洩漏
-        vDSP_vmul(windowed, 1, window, 1, &windowed, 1, vDSP_Length(fftSize))
+        // 套用 Hann 窗函數降低頻譜洩漏（獨立輸出緩衝區，避免即時音訊執行緒 CoW 堆複製與 exclusivity 風險）
+        vDSP_vmul(windowed, 1, window, 1, &fftInput, 1, vDSP_Length(fftSize))
         
         // 執行 Accelerate 硬體加速實數 FFT
         realPart.withUnsafeMutableBufferPointer { realBuf in
             imagPart.withUnsafeMutableBufferPointer { imagBuf in
                 guard let realBase = realBuf.baseAddress, let imagBase = imagBuf.baseAddress else { return }
                 var splitComplex = DSPSplitComplex(realp: realBase, imagp: imagBase)
-                windowed.withUnsafeBufferPointer { winBuf in
+                fftInput.withUnsafeBufferPointer { winBuf in
                     guard let winBase = winBuf.baseAddress else { return }
                     winBase.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { complexPtr in
                         vDSP_ctoz(complexPtr, 2, &splitComplex, 1, vDSP_Length(halfN))
@@ -659,10 +726,8 @@ final class AudioSpectrum: NSView {
             }
         }
         
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(0.055)
-        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-        
+        var anyChanged = false
+        var nextScales = smoothedScales
         for idx in 0..<barLayers.count {
             let targetScale: CGFloat
             if useLiveAudio {
@@ -676,11 +741,21 @@ final class AudioSpectrum: NSView {
             let current = smoothedScales[idx]
             let smoothing: CGFloat = targetScale > current ? 0.62 : 0.24
             let nextScale = max(minScale, min(1.0, current + (targetScale - current) * smoothing))
-            smoothedScales[idx] = nextScale
-            
-            barLayers[idx].transform = CATransform3DMakeScale(1, nextScale, 1)
+            if abs(nextScale - current) >= 0.002 {
+                anyChanged = true
+            }
+            nextScales[idx] = nextScale
         }
         
+        guard anyChanged else { return }
+        smoothedScales = nextScales
+        
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.055)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        for idx in 0..<barLayers.count {
+            barLayers[idx].transform = CATransform3DMakeScale(1, smoothedScales[idx], 1)
+        }
         CATransaction.commit()
     }
 }

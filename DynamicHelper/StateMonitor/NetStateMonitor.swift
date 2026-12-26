@@ -12,7 +12,7 @@
 import Cocoa
 import SystemConfiguration
 import CoreWLAN
-import WidgetKit
+import Network
 
 public enum Network_t: String, Codable {
     case wifi
@@ -92,17 +92,6 @@ public struct Network_Usage: Codable {
         
         self.wifiDetails.reset()
     }
-    
-    public func remote() -> Data? {
-        let addr = "\(self.laddr.v4 ?? ""),\(self.laddr.v6 ?? ""),\(self.raddr.v4 ?? ""),\(self.raddr.v6 ?? "")"
-        let string = "1,\(self.interface?.BSDName ?? ""),1,\(self.bandwidth.download),\(self.bandwidth.upload),\(addr)$"
-        return string.data(using: .utf8)
-    }
-}
-
-public struct Network_Connectivity: Codable {
-    var status: Bool = false
-    var latency: Double = 0
 }
 
 public struct Network_Process: Codable, Process_p {
@@ -130,22 +119,17 @@ public struct Network_Process: Codable, Process_p {
 }
 
 
-struct ipResponse: Decodable {
-    var ip: String
-    var country: String
-    var cc: String
-}
-
 // swiftlint:disable control_statement
 extension CWPHYMode: @retroactive CustomStringConvertible {
     public var description: String {
-        switch(self) {
+        switch self {
         case .mode11a:  return "802.11a"
         case .mode11ac: return "802.11ac"
         case .mode11b:  return "802.11b"
         case .mode11g:  return "802.11g"
         case .mode11n:  return "802.11n"
         case .mode11ax: return "802.11ax"
+        case .mode11be: return "802.11be"
         case .modeNone: return "none"
         @unknown default: return "unknown"
         }
@@ -154,7 +138,7 @@ extension CWPHYMode: @retroactive CustomStringConvertible {
 
 extension CWInterfaceMode: @retroactive CustomStringConvertible {
     public var description: String {
-        switch(self) {
+        switch self {
         case .hostAP:       return "AP"
         case .IBSS:         return "Adhoc"
         case .station:      return "Station"
@@ -166,7 +150,7 @@ extension CWInterfaceMode: @retroactive CustomStringConvertible {
 
 extension CWSecurity: @retroactive CustomStringConvertible {
     public var description: String {
-        switch(self) {
+        switch self {
         case .none:               return "none"
         case .WEP:                return "WEP"
         case .wpaPersonal:        return "WPA Personal"
@@ -182,6 +166,8 @@ extension CWSecurity: @retroactive CustomStringConvertible {
         case .wpa3Personal:       return "WPA3 Personal"
         case .wpa3Enterprise:     return "WPA3 Enterprise"
         case .wpa3Transition:     return "WPA3 Transition"
+        case .OWE:                return "OWE"
+        case .oweTransition:      return "OWE Transition"
         @unknown default:         return "unknown"
         }
     }
@@ -222,8 +208,16 @@ extension CWChannel {
 class NetStateMonitor: CWEventDelegate {
     static let shared: NetStateMonitor = NetStateMonitor()
     
-    private var reachability: Reachability = Reachability(start: true)
-    private let variablesQueue = DispatchQueue(label: "eu.exelban.NetworkUsageReader")
+    private var pathMonitor: NWPathMonitor? = nil
+    private let pathMonitorQueue = DispatchQueue(label: "com.jason.DynamicHelper.NetPathMonitor", qos: .utility)
+    private let variablesQueue = DispatchQueue(label: "com.jason.DynamicHelper.NetworkUsageReader")
+    private lazy var publicIPSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 6
+        return URLSession(configuration: config)
+    }()
+    private var _isReachable: Bool = true
     private var _usage: Network_Usage = Network_Usage()
     public var usage: Network_Usage {
         get { self.variablesQueue.sync { self._usage } }
@@ -231,41 +225,23 @@ class NetStateMonitor: CWEventDelegate {
     }
     
     private var primaryInterface: String {
-        get {
-            if let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString), let name = global["PrimaryInterface"] as? String {
-                return name
-            }
-            return ""
+        if let global = SCDynamicStoreCopyValue(nil, "State:/Network/Global/IPv4" as CFString),
+           let name = global["PrimaryInterface"] as? String {
+            return name
         }
+        return ""
     }
     
     private var interfaceID: String {
-        get { self.primaryInterface }
-//        set { Store.shared.set(key: "Network_interface", value: newValue) }
-    }
-    
-    private var reader: String {
-        get { "interface" }
+        self.primaryInterface
     }
     
     public var isVPNConnected: Bool {
-        vpnConnection
-    }
-    
-    private var vpnConnection: Bool {
-        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any], let scopes = settings["__SCOPED__"] as? [String: Any] {
-            return !scopes.filter({ $0.key.contains("tap") || $0.key.contains("tun") || $0.key.contains("ppp") || $0.key.contains("ipsec") || $0.key.contains("ipsec0")}).isEmpty
+        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
+           let scopes = settings["__SCOPED__"] as? [String: Any] {
+            return !scopes.filter({ $0.key.contains("tap") || $0.key.contains("tun") || $0.key.contains("ppp") || $0.key.contains("ipsec") }).isEmpty
         }
         return false
-    }
-    
-    private var VPNMode: Bool {
-//        get { Store.shared.bool(key: "Network_VPNMode", defaultValue: false) }
-        get { false }
-    }
-    private var publicIPState: Bool {
-        get { true }
-//        get { Store.shared.bool(key: "Network_publicIP", defaultValue: true) }
     }
     
     private let wifiClient = CWWiFiClient.shared()
@@ -314,75 +290,81 @@ class NetStateMonitor: CWEventDelegate {
     }
     
     public func setup() {
-        self.reachability.reachable = {
-//            if self.active {
-                self.getPublicIP()
-                self.getDetails()
-                self.getWiFiDetails()
-//            }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let reachable = (path.status == .satisfied)
+            let (previous, hasInterface) = self.variablesQueue.sync { () -> (Bool, Bool) in
+                let old = self._isReachable
+                self._isReachable = reachable
+                return (old, self._usage.interface != nil)
+            }
+            if reachable {
+                if !previous || !hasInterface {
+                    self.getPublicIP()
+                    self.getDetails()
+                    self.getWiFiDetails()
+                }
+            } else {
+                self.variablesQueue.sync {
+                    self._usage.reset()
+                }
+            }
         }
-        self.reachability.unreachable = {
-//            if self.active {
-                self.getWiFiDetails()
-                self.usage.reset()
-//                self.callback(self.usage)
-//            }
+        self.variablesQueue.sync {
+            self.pathMonitor?.cancel()
+            self.pathMonitor = monitor
         }
+        monitor.start(queue: self.pathMonitorQueue)
         
-//        NotificationCenter.default.addObserver(self, selector: #selector(refreshPublicIP), name: .refreshPublicIP, object: nil)
-//        NotificationCenter.default.addObserver(self, selector: #selector(resetTotalNetworkUsage), name: .resetTotalNetworkUsage, object: nil)
-        
-        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 1) {
-//            if self.active {
-                self.getPublicIP()
-                self.getDetails()
-//            }
+        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            let active = self.variablesQueue.sync { self.didSetup }
+            guard active else { return }
+            self.getPublicIP()
+            self.getDetails()
         }
-        
-//        if let usage = self.value {
-//            self.usage = usage
-//            self.usage.bandwidth = Bandwidth()
-//        }
         
         self.wifiClient.delegate = self
         self.startListeningForWifiEvents()
     }
     
     public func terminate() {
-        self.reachability.stop()
+        let monitorToCancel: NWPathMonitor? = self.variablesQueue.sync {
+            self.didSetup = false
+            let m = self.pathMonitor
+            self.pathMonitor = nil
+            return m
+        }
+        monitorToCancel?.cancel()
         self.stopListeningForWifiEvents()
+        self.wifiClient.delegate = nil
     }
     
     public func read() {
         let targetInterface = self.interfaceID
-        if targetInterface != self.lastDetailInterfaceID {
+        let prevDetailInterface = self.variablesQueue.sync { self.lastDetailInterfaceID }
+        if targetInterface != prevDetailInterface {
             self.getDetails(for: targetInterface)
         }
         
-        let current: Bandwidth = self.reader == "interface"
-            ? self.readInterfaceBandwidth(for: targetInterface)
-            : self.readProcessBandwidth()
+        let current = self.readInterfaceBandwidth(for: targetInterface)
         
-        var updatedUsage = self.usage
-        
-        // allows to reset the value to 0 when first read
-        var deltaUpload: Int64 = 0
-        var deltaDownload: Int64 = 0
-        if updatedUsage.bandwidth.upload != 0 {
-            deltaUpload = max(current.upload - updatedUsage.bandwidth.upload, 0)
+        self.variablesQueue.sync {
+            var deltaUpload: Int64 = 0
+            var deltaDownload: Int64 = 0
+            if self._usage.bandwidth.upload != 0 {
+                deltaUpload = max(current.upload - self._usage.bandwidth.upload, 0)
+            }
+            if self._usage.bandwidth.download != 0 {
+                deltaDownload = max(current.download - self._usage.bandwidth.download, 0)
+            }
+            self._usage.total.upload += deltaUpload
+            self._usage.total.download += deltaDownload
+            self._usage.status = self._isReachable
+            self._usage.bandwidth.upload = current.upload
+            self._usage.bandwidth.download = current.download
         }
-        if updatedUsage.bandwidth.download != 0 {
-            deltaDownload = max(current.download - updatedUsage.bandwidth.download, 0)
-        }
-        
-        updatedUsage.total.upload += deltaUpload
-        updatedUsage.total.download += deltaDownload
-        updatedUsage.status = self.reachability.isReachable
-        
-        updatedUsage.bandwidth.upload = current.upload
-        updatedUsage.bandwidth.download = current.download
-        
-        self.usage = updatedUsage
     }
     
     /// Fast path for bandwidth-only consumers (e.g. HardwareInfoView) without spawning system_profiler
@@ -435,72 +417,12 @@ class NetStateMonitor: CWEventDelegate {
         return Bandwidth(upload: totalUpload, download: totalDownload)
     }
     
-    private func readProcessBandwidth() -> Bandwidth {
-        let task = Process()
-        task.launchPath = "/usr/bin/nettop"
-        task.arguments = ["-P", "-L", "1", "-n", "-k", "time,interface,state,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win,tc_class,tc_mgt,cc_algo,P,C,R,W,arch"]
-        task.environment = [
-            "NSUnbufferedIO": "YES",
-            "LC_ALL": "en_US.UTF-8"
-        ]
-        
-        let inputPipe = Pipe()
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        
-        defer {
-            inputPipe.fileHandleForWriting.closeFile()
-            outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
-        }
-        
-        task.standardInput = inputPipe
-        task.standardOutput = outputPipe
-        task.standardError = errorPipe
-        
-        do {
-            try task.run()
-        } catch let err {
-            error("read bandwidth from processes: \(err)")
-            return Bandwidth()
-        }
-        
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        let output = String(data: outputData, encoding: .utf8)
-        _ = String(data: errorData, encoding: .utf8)
-        guard let output, !output.isEmpty else { return Bandwidth() }
-
-        var totalUpload: Int64 = 0
-        var totalDownload: Int64 = 0
-        var firstLine = false
-        output.enumerateLines { (line, _) in
-            if !firstLine {
-                firstLine = true
-                return
-            }
-            
-            let parsedLine = line.split(separator: ",")
-            guard parsedLine.count >= 3 else {
-                return
-            }
-            
-            if let download = Int64(parsedLine[1]) {
-                totalDownload += download
-            }
-            if let upload = Int64(parsedLine[2]) {
-                totalUpload += upload
-            }
-        }
-        
-        return Bandwidth(upload: totalUpload, download: totalDownload)
-    }
-    
     public func getDetails(for overrideInterfaceID: String? = nil) {
         let targetInterface = overrideInterfaceID ?? self.interfaceID
         guard !targetInterface.isEmpty else { return }
-        self.lastDetailInterfaceID = targetInterface
+        self.variablesQueue.sync {
+            self.lastDetailInterfaceID = targetInterface
+        }
         
         var matchedInterface: Network_interface?
         var matchedType: Network_t?
@@ -527,98 +449,118 @@ class NetStateMonitor: CWEventDelegate {
         }
         
         guard let matchedInterface else { return }
-        self.variablesQueue.sync {
+        let shouldFetchWiFi: Bool = self.variablesQueue.sync {
             self._usage.interface = matchedInterface
             self._usage.connectionType = matchedType
+            if matchedType == .wifi && self.lastWiFiDetailInterfaceID != targetInterface {
+                self.lastWiFiDetailInterfaceID = targetInterface
+                return true
+            }
+            return false
         }
         
-        if matchedType == .wifi && self.lastWiFiDetailInterfaceID != targetInterface {
-            self.lastWiFiDetailInterfaceID = targetInterface
+        if shouldFetchWiFi {
             self.getWiFiDetails()
         }
     }
     
     private func getWiFiDetails() {
-        if let interface = CWWiFiClient.shared().interface(withName: self.interfaceID) {
-            if let ssid = interface.ssid() {
-                self.usage.wifiDetails.ssid = ssid
-            }
-            if let bssid = interface.bssid() {
-                self.usage.wifiDetails.bssid = bssid
-            }
-            if let cc = interface.countryCode() {
-                self.usage.wifiDetails.countryCode = cc
-            }
-            
-            self.usage.wifiDetails.RSSI = interface.rssiValue()
-            self.usage.wifiDetails.noise = interface.noiseMeasurement()
-            self.usage.wifiDetails.transmitRate = interface.transmitRate()
-            
-            self.usage.wifiDetails.standard = interface.activePHYMode().description
-            self.usage.wifiDetails.mode = interface.interfaceMode().description
-            self.usage.wifiDetails.security = interface.security().description
-            
+        let targetInterface = self.interfaceID
+        var ssid: String?
+        var bssid: String?
+        var countryCode: String?
+        var rssi: Int?
+        var noise: Int?
+        var transmitRate: Double?
+        var standard: String?
+        var mode: String?
+        var security: String?
+        var channel: String?
+        var channelBand: String?
+        var channelWidth: String?
+        var channelNumber: String?
+        
+        if let interface = CWWiFiClient.shared().interface(withName: targetInterface) {
+            ssid = interface.ssid()
+            bssid = interface.bssid()
+            countryCode = interface.countryCode()
+            rssi = interface.rssiValue()
+            noise = interface.noiseMeasurement()
+            transmitRate = interface.transmitRate()
+            standard = interface.activePHYMode().description
+            mode = interface.interfaceMode().description
+            security = interface.security().description
             if let ch = interface.wlanChannel() {
-                self.usage.wifiDetails.channel = ch.description
-                
-                self.usage.wifiDetails.channelBand = ch.channelBand.description
-                self.usage.wifiDetails.channelWidth = ch.channelWidth.description
-                self.usage.wifiDetails.channelNumber = ch.channelNumber.description
+                channel = ch.description
+                channelBand = ch.channelBand.description
+                channelWidth = ch.channelWidth.description
+                channelNumber = ch.channelNumber.description
             }
         }
         
-        if self.usage.wifiDetails.ssid == nil || self.usage.wifiDetails.ssid == "" {
-            if #available(macOS 15, *) {
-                guard let res = process(path: "/usr/sbin/system_profiler", arguments: ["SPAirPortDataType", "-json"]) else {
-                    return
-                }
-                do {
-                    if let json = try JSONSerialization.jsonObject(with: Data(res.utf8), options: []) as? [String: Any] {
-                        if let arr = json["SPAirPortDataType"] as? [[String: Any]],
-                           let airport = arr.first(where: { $0["spairport_airport_interfaces"] != nil }),
-                           let interfaces = airport["spairport_airport_interfaces"] as? [[String: Any]],
-                           let interface = interfaces.first(where: { $0["_name"] as? String == self.interfaceID }),
-                           let obj = interface["spairport_current_network_information"] as? [String: Any] {
-                            
-                            self.usage.wifiDetails.ssid = obj["_name"] as? String
-                            self.usage.wifiDetails.countryCode = obj["spairport_network_country_code"] as? String
-                            self.usage.wifiDetails.standard = obj["spairport_network_phymode"] as? String
-                        }
+        let needsSSIDFallback = self.variablesQueue.sync { () -> Bool in
+            if let ssid { self._usage.wifiDetails.ssid = ssid }
+            if let bssid { self._usage.wifiDetails.bssid = bssid }
+            if let countryCode { self._usage.wifiDetails.countryCode = countryCode }
+            if let rssi { self._usage.wifiDetails.RSSI = rssi }
+            if let noise { self._usage.wifiDetails.noise = noise }
+            if let transmitRate { self._usage.wifiDetails.transmitRate = transmitRate }
+            if let standard { self._usage.wifiDetails.standard = standard }
+            if let mode { self._usage.wifiDetails.mode = mode }
+            if let security { self._usage.wifiDetails.security = security }
+            if let channel { self._usage.wifiDetails.channel = channel }
+            if let channelBand { self._usage.wifiDetails.channelBand = channelBand }
+            if let channelWidth { self._usage.wifiDetails.channelWidth = channelWidth }
+            if let channelNumber { self._usage.wifiDetails.channelNumber = channelNumber }
+            let curSSID = self._usage.wifiDetails.ssid
+            return (curSSID == nil || curSSID == "") && self.didSetup
+        }
+        
+        if needsSSIDFallback {
+            guard let res = process(path: "/usr/sbin/system_profiler", arguments: ["SPAirPortDataType", "-json"]) else {
+                return
+            }
+            do {
+                if let json = try JSONSerialization.jsonObject(with: Data(res.utf8), options: []) as? [String: Any],
+                   let arr = json["SPAirPortDataType"] as? [[String: Any]],
+                   let airport = arr.first(where: { $0["spairport_airport_interfaces"] != nil }),
+                   let interfaces = airport["spairport_airport_interfaces"] as? [[String: Any]],
+                   let interface = interfaces.first(where: { $0["_name"] as? String == targetInterface }),
+                   let obj = interface["spairport_current_network_information"] as? [String: Any] {
+                    let spSSID = obj["_name"] as? String
+                    let spCountry = obj["spairport_network_country_code"] as? String
+                    let spPhy = obj["spairport_network_phymode"] as? String
+                    self.variablesQueue.sync {
+                        if let spSSID { self._usage.wifiDetails.ssid = spSSID }
+                        if let spCountry { self._usage.wifiDetails.countryCode = spCountry }
+                        if let spPhy { self._usage.wifiDetails.standard = spPhy }
                     }
-                } catch let err as NSError {
-                    error("error to parse system_profiler SPAirPortDataType: \(err.localizedDescription)")
-                    return
                 }
-            } else {
-                let networksetupResponse = syncShell("networksetup -getairportnetwork \(self.interfaceID)")
-                if networksetupResponse.split(separator: "\n").count == 1 {
-                    let arr = networksetupResponse.split(separator: ":")
-                    if let ssid = arr.last {
-                        self.usage.wifiDetails.ssid = ssid.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-                    }
-                }
+            } catch let err as NSError {
+                error("error to parse system_profiler SPAirPortDataType: \(err.localizedDescription)")
+                return
             }
         }
     }
     
     private func extractLocalIP(_ pointer: UnsafeMutablePointer<ifaddrs>) -> (UInt8, String)? {
         guard let ifaAddr = pointer.pointee.ifa_addr else { return nil }
-        var addr = ifaAddr.pointee
-        guard addr.sa_family == UInt8(AF_INET) || addr.sa_family == UInt8(AF_INET6) else { return nil }
+        let family = ifaAddr.pointee.sa_family
+        guard family == UInt8(AF_INET) || family == UInt8(AF_INET6) else { return nil }
+        let addrLen = socklen_t(ifaAddr.pointee.sa_len)
+        guard addrLen > 0 else { return nil }
         
         var ip = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        guard getnameinfo(&addr, socklen_t(addr.sa_len), &ip, socklen_t(ip.count), nil, socklen_t(0), NI_NUMERICHOST) == 0 else {
+        guard getnameinfo(ifaAddr, addrLen, &ip, socklen_t(ip.count), nil, socklen_t(0), NI_NUMERICHOST) == 0 else {
             return nil
         }
         
         let ipStr = String(cString: ip)
         guard !ipStr.isEmpty else { return nil }
-        return (addr.sa_family, ipStr)
+        return (family, ipStr)
     }
     
     private func getPublicIP() {
-        guard self.publicIPState else { return }
-        
         struct MacStatsAddr: Decodable {
             let ipv4: String?
             let ipv6: String?
@@ -628,10 +570,7 @@ class NetStateMonitor: CWEventDelegate {
             let ip: String?
         }
         
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 5
-        config.timeoutIntervalForResource = 6
-        let session = URLSession(configuration: config)
+        let session = self.publicIPSession
         
         if let url = URL(string: "https://api.mac-stats.com/ip") {
             session.dataTask(with: url) { [weak self] data, _, _ in
@@ -666,15 +605,14 @@ class NetStateMonitor: CWEventDelegate {
     }
     
     private func getBytesInfo(_ pointer: UnsafeMutablePointer<ifaddrs>) -> (upload: Int64, download: Int64)? {
-        guard let ifaAddr = pointer.pointee.ifa_addr else { return nil }
-        let addr = ifaAddr.pointee
-        
-        guard addr.sa_family == UInt8(AF_LINK) else {
+        guard let ifaAddr = pointer.pointee.ifa_addr,
+              ifaAddr.pointee.sa_family == UInt8(AF_LINK),
+              let rawData = pointer.pointee.ifa_data else {
             return nil
         }
         
-        let data: UnsafeMutablePointer<if_data>? = unsafeBitCast(pointer.pointee.ifa_data, to: UnsafeMutablePointer<if_data>.self)
-        return (upload: Int64(data?.pointee.ifi_obytes ?? 0), download: Int64(data?.pointee.ifi_ibytes ?? 0))
+        let data = rawData.assumingMemoryBound(to: if_data.self)
+        return (upload: Int64(data.pointee.ifi_obytes), download: Int64(data.pointee.ifi_ibytes))
     }
     
     private func isIPv4(_ ip: String) -> Bool {
@@ -683,17 +621,20 @@ class NetStateMonitor: CWEventDelegate {
     }
     
     @objc func refreshPublicIP() {
-        self.usage.raddr.v4 = nil
-        self.usage.raddr.v6 = nil
+        self.variablesQueue.sync {
+            self._usage.raddr.v4 = nil
+            self._usage.raddr.v6 = nil
+        }
         
-        DispatchQueue.global(qos: .background).async {
-            self.getPublicIP()
+        DispatchQueue.global(qos: .background).async { [weak self] in
+            self?.getPublicIP()
         }
     }
     
     @objc func resetTotalNetworkUsage() {
-        self.usage.total = Bandwidth()
-//        self.save(self.usage)
+        self.variablesQueue.sync {
+            self._usage.total = Bandwidth()
+        }
     }
     
     private func startListeningForWifiEvents() {
@@ -720,16 +661,10 @@ class NetStateMonitor: CWEventDelegate {
 public class NetWorkProcessReader {
     static let shared = NetWorkProcessReader()
     
-    private let title: String = "Network"
     private let lock = NSLock()
     private var previous: [Network_Process] = []
     private var previousTimestamp: TimeInterval = 0
-    
-    private var numberOfProcesses: Int {
-        get {
-            return 8
-        }
-    }
+    private let numberOfProcesses: Int = 8
     
     public func read() -> [Network_Process] {
         lock.lock()
@@ -746,19 +681,15 @@ public class NetWorkProcessReader {
             "LC_ALL": "en_US.UTF-8"
         ]
         
-        let inputPipe = Pipe()
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
         
         defer {
-            inputPipe.fileHandleForWriting.closeFile()
-            outputPipe.fileHandleForReading.closeFile()
-            errorPipe.fileHandleForReading.closeFile()
+            try? outputPipe.fileHandleForReading.close()
         }
         
-        task.standardInput = inputPipe
+        task.standardInput = FileHandle.nullDevice
         task.standardOutput = outputPipe
-        task.standardError = errorPipe
+        task.standardError = FileHandle.nullDevice
         
         do {
             try task.run()
@@ -767,11 +698,9 @@ public class NetWorkProcessReader {
             return []
         }
         
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        let outputData = (try? outputPipe.fileHandleForReading.readToEnd()) ?? Data()
         task.waitUntilExit()
         let output = String(data: outputData, encoding: .utf8)
-        _ = String(data: errorData, encoding: .utf8)
         guard let output, !output.isEmpty else { return [] }
         
         var list: [Network_Process] = []
@@ -794,13 +723,8 @@ public class NetWorkProcessReader {
             if let pid = nameArray.last {
                 process.pid = Int(pid) ?? 0
             }
-            if let app = NSRunningApplication(processIdentifier: pid_t(process.pid) ) {
-                process.name = app.localizedName ?? nameArray.dropLast().joined(separator: ".")
-            } else {
-                process.name = nameArray.dropLast().joined(separator: ".")
-            }
-            
-            if process.name == "" {
+            process.name = nameArray.dropLast().joined(separator: ".")
+            if process.name.isEmpty {
                 process.name = "\(process.pid)"
             }
             
@@ -864,6 +788,13 @@ public class NetWorkProcessReader {
         
 //        print(processes.suffix(self.numberOfProcesses).reversed())
         
-        return processes.suffix(self.numberOfProcesses).reversed()
+        return processes.suffix(self.numberOfProcesses).reversed().map { proc in
+            var resolved = proc
+            if let app = NSRunningApplication(processIdentifier: pid_t(proc.pid)),
+               let localized = app.localizedName, !localized.isEmpty {
+                resolved.name = localized
+            }
+            return resolved
+        }
     }
 }

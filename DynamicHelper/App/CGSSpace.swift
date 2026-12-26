@@ -43,17 +43,25 @@ public final class CGSSpace {
         self.createdByInit = false // Mark as created externally
     }
 
-    deinit {
+    private var isDestroyed: Bool = false
+
+    public func destroy() {
+        guard !isDestroyed else { return }
+        isDestroyed = true
+        windows.removeAll()
         CGSHideSpaces(_CGSDefaultConnection(), [self.identifier])
-        // Only call CGSSpaceDestroy if the space was created by the first init
         if createdByInit {
             CGSSpaceDestroy(_CGSDefaultConnection(), self.identifier)
         }
     }
+
+    deinit {
+        destroy()
+    }
 }
 
 // CGSSpace stuff:
-fileprivate typealias CGSConnectionID = UInt
+fileprivate typealias CGSConnectionID = UInt32
 fileprivate typealias CGSSpaceID = UInt64
 @_silgen_name("_CGSDefaultConnection")
 fileprivate func _CGSDefaultConnection() -> CGSConnectionID

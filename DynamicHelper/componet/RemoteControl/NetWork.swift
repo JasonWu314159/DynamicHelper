@@ -204,12 +204,34 @@ class SocketServer {
                 let client = ClientInfo(ip: ip, port: port, fd: clientFD)
 
                 lock.lock()
-                connectedClients[clientFD] = client
+                let stillRunning = self.isRunning
+                if stillRunning {
+                    connectedClients[clientFD] = client
+                }
                 lock.unlock()
 
-                DispatchQueue.global(qos: .utility).async {
-                    self.handleClient(fd: clientFD, info: client)
+                if stillRunning {
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        self?.handleClient(fd: clientFD, info: client)
+                    }
+                } else {
+                    shutdown(clientFD, SHUT_RDWR)
+                    close(clientFD)
+                    break
                 }
+            } else {
+                let err = errno
+                lock.lock()
+                let stillRunning = self.isRunning
+                lock.unlock()
+                if !stillRunning || err == EBADF || err == EINVAL || err == ENOTSOCK {
+                    break
+                }
+                if err == EINTR {
+                    continue
+                }
+                // Brief backoff prevents 100% CPU spin on transient accept() errors (e.g. EMFILE/ENOBUFS)
+                Thread.sleep(forTimeInterval: 0.05)
             }
         }
     }
@@ -312,8 +334,12 @@ private func getLocalIPv4Address() -> String? {
         var ptr = ifaddr
         while ptr != nil {
             let interface = ptr!.pointee
+            guard let ifaAddr = interface.ifa_addr else {
+                ptr = interface.ifa_next
+                continue
+            }
 
-            let addrFamily = interface.ifa_addr.pointee.sa_family
+            let addrFamily = ifaAddr.pointee.sa_family
             if addrFamily == UInt8(AF_INET) { // 只找 IPv4
                 let name = String(cString: interface.ifa_name)
                 
@@ -321,8 +347,8 @@ private func getLocalIPv4Address() -> String? {
                 if name != "lo0" && !name.hasPrefix("awdl") && !name.hasPrefix("utun") {
                     var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     let result = getnameinfo(
-                        interface.ifa_addr,
-                        socklen_t(interface.ifa_addr.pointee.sa_len),
+                        ifaAddr,
+                        socklen_t(ifaAddr.pointee.sa_len),
                         &hostname,
                         socklen_t(hostname.count),
                         nil,

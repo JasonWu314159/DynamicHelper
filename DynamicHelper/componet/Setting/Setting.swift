@@ -105,8 +105,12 @@ struct GlassEffectIfAvailable: ViewModifier {
 
 //var defaultWindowType:WindowType = .exten
 //var lastWindowType:WindowType = .exten
-var shouldSaveCopyBook:Bool = false
-var defaultWindowPos:Int = 0
+var shouldSaveCopyBook: Bool = false
+var autoRecordCopyBook: Bool = true
+var ignoreConcealedCopyBook: Bool = true
+var showCopyToastWhenHidden: Bool = true
+var copyBookMaxItems: Int = 20
+var defaultWindowPos: Int = 0
 
 
 func saveSettings() {
@@ -114,11 +118,27 @@ func saveSettings() {
     defaults.set(IslandTypeManager.shared.defaultWindowType.rawValue, forKey: "defaultWindowType")
     defaults.set(IslandTypeManager.shared.lastWindowType.rawValue, forKey: "lastWindowType")
     defaults.set(shouldSaveCopyBook, forKey: "shouldSaveCopyBook")
+    defaults.set(autoRecordCopyBook, forKey: "autoRecordCopyBook")
+    defaults.set(ignoreConcealedCopyBook, forKey: "ignoreConcealedCopyBook")
+    defaults.set(showCopyToastWhenHidden, forKey: "showCopyToastWhenHidden")
+    defaults.set(copyBookMaxItems, forKey: "copyBookMaxItems")
     defaults.set(defaultWindowPos, forKey: "defaultWindowPos")
-    if shouldSaveCopyBook {
-        let texts = StringStorage.shared.Item.map(\.0)
-        defaults.set(texts, forKey: "CopyBook")
+
+    let manager = ClipboardManager.shared
+    if manager.isAutoRecordEnabled != autoRecordCopyBook {
+        manager.isAutoRecordEnabled = autoRecordCopyBook
     }
+    if manager.ignoreConcealedItems != ignoreConcealedCopyBook {
+        manager.ignoreConcealedItems = ignoreConcealedCopyBook
+    }
+    if manager.showCopyToastWhenHidden != showCopyToastWhenHidden {
+        manager.showCopyToastWhenHidden = showCopyToastWhenHidden
+    }
+    if manager.maxUnpinnedItems != copyBookMaxItems {
+        manager.updateMaxUnpinnedItems(copyBookMaxItems)
+    }
+    manager.saveToDisk()
+
     ScreenMonitor.invalidateCache()
 }
 
@@ -144,13 +164,31 @@ func getSettings() {
         }
     }
     shouldSaveCopyBook = defaults.bool(forKey: "shouldSaveCopyBook")
-    if shouldSaveCopyBook {
-        if let savedTexts = defaults.stringArray(forKey: "CopyBook") {
-            StringStorage.shared.Item = savedTexts.map { ($0, false) }
-        } else {
-            StringStorage.shared.Item = []
-        }
+    if defaults.object(forKey: "autoRecordCopyBook") != nil {
+        autoRecordCopyBook = defaults.bool(forKey: "autoRecordCopyBook")
+    } else {
+        autoRecordCopyBook = true
     }
+    if defaults.object(forKey: "ignoreConcealedCopyBook") != nil {
+        ignoreConcealedCopyBook = defaults.bool(forKey: "ignoreConcealedCopyBook")
+    } else {
+        ignoreConcealedCopyBook = true
+    }
+    if defaults.object(forKey: "showCopyToastWhenHidden") != nil {
+        showCopyToastWhenHidden = defaults.bool(forKey: "showCopyToastWhenHidden")
+    } else {
+        showCopyToastWhenHidden = true
+    }
+    let savedMax = defaults.integer(forKey: "copyBookMaxItems")
+    copyBookMaxItems = savedMax >= 5 ? savedMax : 20
+
+    let manager = ClipboardManager.shared
+    manager.isAutoRecordEnabled = autoRecordCopyBook
+    manager.ignoreConcealedItems = ignoreConcealedCopyBook
+    manager.showCopyToastWhenHidden = showCopyToastWhenHidden
+    manager.maxUnpinnedItems = copyBookMaxItems
+    manager.loadFromDisk()
+
     ScreenMonitor.invalidateCache()
 }
 

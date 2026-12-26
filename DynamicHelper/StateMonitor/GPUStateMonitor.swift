@@ -19,7 +19,6 @@ public struct device {
 }
 
 let vendors: [Data: String] = [
-    Data.init([0x86, 0x80, 0x00, 0x00]): "Intel",
     Data.init([0x02, 0x10, 0x00, 0x00]): "AMD"
 ]
 
@@ -267,15 +266,6 @@ class GPUsInfoReader{
                         temperature = tmp
                     }
                 }
-            } else if ioClass.contains("intel") { // intel
-                predictModel = "Intel Graphics"
-                type = .integrated
-                
-                if temperature == nil || temperature == 0 {
-                    if let tmp = SMC.shared.getValue("TCGC"), tmp > 0 && tmp < 120 {
-                        temperature = tmp
-                    }
-                }
             } else if ioClass.contains("agx") { // apple
                 predictModel = stats["model"] as? String ?? "Apple Graphics"
                 if let display = self.displays.first(where: { $0.vendor == "sppci_vendor_Apple" }) {
@@ -290,10 +280,6 @@ class GPUsInfoReader{
                 if temperature == nil || temperature == 0 {
                     if let avgTemp = self.readAppleSiliconGPUTemperature() {
                         temperature = avgTemp
-                    } else if let tmp = SMC.shared.getValue("TGDD"), tmp > 0 && tmp < 120 {
-                        temperature = tmp
-                    } else if let tmp = SMC.shared.getValue("TC0D"), tmp > 0 && tmp < 120 {
-                        temperature = tmp
                     }
                 }
             } else {
@@ -547,9 +533,9 @@ public final class GPUTelemetryReader: @unchecked Sendable {
             }
         }
         
-        // SMC fallback for GPU power on Intel/AMD Macs
+        // SMC fallback for GPU power
         if result.powerWatts == nil {
-            for key in ["PG0C", "PG0R", "PG1R", "PCPG", "PCGC", "PCGM"] {
+            for key in ["PG0C", "PG0R", "PG1R"] {
                 if let v = SMC.shared.getValue(key), v.isFinite, v >= 0, v < 300 {
                     result.powerWatts = v
                     break
@@ -572,15 +558,16 @@ public final class GPUTelemetryReader: @unchecked Sendable {
         guard status == kIOReturnSuccess else { return [] }
         defer { IOObjectRelease(iterator) }
         
+        let platform = SystemKit.shared.device.platform
         let cpuName = SystemKit.shared.device.info.cpu?.name?.lowercased() ?? ""
-        let isM4 = cpuName.contains("m4")
+        let isM4OrNewer = (platform?.isNewerThanOrEqual(.m4) ?? false) || platform == .a18Pro || cpuName.contains("m4")
         
         while case let child = IOIteratorNext(iterator), child != 0 {
             defer { IOObjectRelease(child) }
             guard let name = getIOName(child), name == "pmgr", let props = getIOProperties(child) else { continue }
             if let data = (props.value(forKey: "voltage-states9") ?? props.value(forKey: "voltage-states9-sram")) as? Data {
                 // Leading 0 entry corresponds to OFF state; P1..Pn map 1:1 to positive entries.
-                return convertCFDataToArr(data as CFData, isM4).filter { $0 > 0 }
+                return convertCFDataToArr(data as CFData, isM4OrNewer).filter { $0 > 0 }
             }
         }
         return []

@@ -56,16 +56,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         window = DynamicWindow(
             contentRect: rect,
-            styleMask: [.borderless, .nonactivatingPanel, .utilityWindow, .hudWindow],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false
         )
         window.level = NSWindow.Level(rawValue: 200)//min:102 max:500
         window.ignoresMouseEvents = false
         window.hasShadow = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         
         window.contentView = hostView
-        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
         space.windows.insert(window)
         startKeepAliveTimer()
         preventAppNap()

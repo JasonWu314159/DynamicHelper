@@ -13,8 +13,6 @@ struct IslandView: View {
     @ObservedObject private var musicMonitor = MusicPlaybackMonitor.shared
     @ObservedObject private var frontAppMonitor = FrontAppMonitor.shared
     @State private var dummyState = false
-    @State private var isPlayingGame: Bool = false
-    @State private var isPlayingMusic: Bool = false
     @ObservedObject var hoverState: HoverState
     var appDelegate: AppDelegate
     @State private var windowWidth: CGFloat = 0
@@ -178,12 +176,8 @@ struct IslandView: View {
                         onDraggerEvent(hoverState.isDragger)
                     }
                 }
-                .onChange(of: island.outsideChange) {_,newValue in
-                    DispatchQueue.main.async{
-                        if(newValue != nil){
-                            refreshWindowSize(isAnimated:island.ousideChangeWithAnimate)
-                        }
-                    }
+                .onReceive(island.outsideChangePublisher) { change in
+                    refreshWindowSize(change)
                 }
                 .onHover { hovering in
                     if(hoverState.isDragger){return}
@@ -224,25 +218,21 @@ struct IslandView: View {
     
     private func resolveEffectiveType(_ rawType: IslandTypeManager.IslandType) -> IslandTypeManager.IslandType {
         var resolved = rawType
-        isPlayingGame = frontAppMonitor.isFrontAppGame
-        isPlayingMusic = musicMonitor.isPlaying
-        if resolved == .hide && isPlayingGame { resolved = .gameMode }
-        if resolved == .hide && isPlayingMusic { resolved = .onMusicPlaying }
+        if resolved == .hide && frontAppMonitor.isFrontAppGame { resolved = .gameMode }
+        if resolved == .hide && musicMonitor.isPlaying { resolved = .onMusicPlaying }
         return resolved
     }
     
-    func refreshWindowSize(isAnimated: Bool = true) {
-        if !island.ShouldRefreshIsland() { island.resetOutsideChange(); return }
-        
-        let rawType = island.outsideChange ?? .hide
-        let type = resolveEffectiveType(rawType)
+    func refreshWindowSize(_ change: IslandTypeManager.outsideChangeInfo) {
+        let type = resolveEffectiveType(change.type)
         let effectiveCurrentType = pendingTargetType ?? island.getNowIslandType()
         
         // 避免目標狀態與目前（或正在切換中的目標）完全相同時重複縮放視窗造成畫面裁切
-        if !island.ousideEnforceChange && type == effectiveCurrentType {
-            island.resetOutsideChange()
+        if !change.Enforce && type == effectiveCurrentType {
             return
         }
+        
+        let isAnimated = change.animate
         
         resizeCompletionWorkItem?.cancel()
         resizeCompletionWorkItem = nil
@@ -295,7 +285,6 @@ struct IslandView: View {
         }
         
         island.changelastIslandType(type)
-        island.resetOutsideChange()
         
         let settleDelay = isAnimated ? animateTime * (isToBig ? 1.5 : 1.05) : 0
         let completionWork = DispatchWorkItem {
@@ -375,18 +364,17 @@ struct IslandView: View {
     }
     
     func MonitorIsPlayingGame() {
-        isPlayingGame = frontAppMonitor.isFrontAppGame
-        if !isPlayingGame && island.checkNowIslandTypeIs(.gameMode) {
+        let playingGame = frontAppMonitor.isFrontAppGame
+        if !playingGame && island.checkNowIslandTypeIs(.gameMode) {
             island.OutsideChangeIslandType(to: .hide, EnforceChange: true)
         }
-        if island.getNowIslandType().level < IslandTypeManager.IslandType.gameMode.level && isPlayingGame {
+        if island.getNowIslandType().level < IslandTypeManager.IslandType.gameMode.level && playingGame {
             island.OutsideChangeIslandType(to: .gameMode, EnforceChange: true)
         }
     }
     
     func MonitorIsMusicPlaying() {
-        isPlayingMusic = musicMonitor.isPlaying
-        if isPlayingMusic && island.getNowIslandType().level < IslandTypeManager.IslandType.onMusicPlaying.level {
+        if musicMonitor.isPlaying && island.getNowIslandType().level < IslandTypeManager.IslandType.onMusicPlaying.level {
             island.OutsideChangeIslandType(to: .onMusicPlaying, EnforceChange: true)
         }
     }

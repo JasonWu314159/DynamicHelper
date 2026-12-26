@@ -7,6 +7,7 @@
 
 import SwiftUI
 import AppKit
+import Combine
 
 
 
@@ -64,15 +65,13 @@ class IslandTypeManager: ObservableObject {
     }
     
     @Published private(set) var NowType:IslandType = .hide
-    @Published private(set) var outsideChange:IslandType? = nil
     @Published var isLock:Bool = false
-    @Published private(set) var ousideEnforceChange:Bool = false
-    @Published private(set) var ousideChangeWithAnimate:Bool = false
     @Published var defaultWindowType:IslandType = .exten
     @Published var lastWindowType:IslandType = .exten
-    @Published private var isPendingOutsideChange:Bool = false
     @Published private(set) var isTypeChanging:Bool = false
     
+    let outsideChangePublisher = PassthroughSubject<outsideChangeInfo, Never>()
+    private var isPendingOutsideChange: Bool = false
     private var islandViewChangeQueue:[outsideChangeInfo] = []
     
     static var NotchHeight:CGFloat {
@@ -144,7 +143,7 @@ class IslandTypeManager: ObservableObject {
             self.islandViewChangeQueue.append(OusideChangeInfo)
             if !self.isPendingOutsideChange {
                 self.isPendingOutsideChange = true
-                // 安排在下一幀執行
+                // 合併同一幀內的多筆請求，於下一個 RunLoop 週期派發一次事件
                 DispatchQueue.main.async {
                     guard var best = self.islandViewChangeQueue.first else {
                         self.isPendingOutsideChange = false
@@ -155,11 +154,9 @@ class IslandTypeManager: ObservableObject {
                             best = item
                         }
                     }
-                    self.ousideEnforceChange = best.Enforce
-                    self.outsideChange = best.type
-                    self.ousideChangeWithAnimate = best.animate
                     self.islandViewChangeQueue.removeAll(keepingCapacity: true)
                     self.isPendingOutsideChange = false
+                    self.outsideChangePublisher.send(best)
                 }
             }
         }
@@ -188,20 +185,6 @@ class IslandTypeManager: ObservableObject {
     
     func refreshIsland(Animate:Bool = true){
         OutsideChangeIslandType(to: NowType,Animate: Animate, EnforceChange: true)
-    }
-    
-    func checkWeatherOusideChange() -> Bool {
-        return outsideChange != nil
-    }
-    
-    func resetOutsideChange(){
-        outsideChange = nil
-        ousideEnforceChange = false
-        ousideChangeWithAnimate = false 
-    }
-    
-    func ShouldRefreshIsland() -> Bool {
-        return ousideEnforceChange || (outsideChange != NowType && outsideChange != nil)
     }
     
     func changelastIslandType(_ typeOptional:IslandType?){

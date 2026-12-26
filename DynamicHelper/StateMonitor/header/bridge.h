@@ -53,6 +53,7 @@ int64_t IOReportStateGetResidency(CFDictionaryRef a, int32_t b);
 int64_t IOReportSimpleGetIntegerValue(CFDictionaryRef a, int32_t b);
 
 NSDictionary*AppleSiliconSensors(int page, int usage, int32_t type);
+NSDictionary*ReadAppleNVMeSMARTData(void);
 
 
 

@@ -12,8 +12,6 @@
 import Cocoa
 
 public enum Platform: String, Codable {
-    case intel
-    
     case m1
     case m1Pro
     case m1Max
@@ -34,12 +32,27 @@ public enum Platform: String, Codable {
     case m4Max
     case m4Ultra
     
+    case m5
+    case m5Pro
+    case m5Max
+    case m5Ultra
+    
+    case m6
+    case m6Pro
+    case m6Max
+    case m6Ultra
+    
+    case a18Pro
+    
     public static var apple: [Platform] {
         return [
             .m1, .m1Pro, .m1Max, .m1Ultra,
             .m2, .m2Pro, .m2Max, .m2Ultra,
             .m3, .m3Pro, .m3Max, .m3Ultra,
-            .m4, .m4Pro, .m4Max, .m4Ultra
+            .m4, .m4Pro, .m4Max, .m4Ultra,
+            .m5, .m5Pro, .m5Max, .m5Ultra,
+            .m6, .m6Pro, .m6Max, .m6Ultra,
+            .a18Pro
         ]
     }
     
@@ -55,9 +68,38 @@ public enum Platform: String, Codable {
     public static var m4Gen: [Platform] {
         return [.m4, .m4Pro, .m4Max, .m4Ultra]
     }
+    public static var m5Gen: [Platform] {
+        return [.m5, .m5Pro, .m5Max, .m5Ultra]
+    }
+    public static var m6Gen: [Platform] {
+        return [.m6, .m6Pro, .m6Max, .m6Ultra]
+    }
+    public static var a18Gen: [Platform] {
+        return [.a18Pro]
+    }
+    
+    public var generation: Int {
+        switch self {
+        case .a18Pro: return 0
+        case .m1, .m1Pro, .m1Max, .m1Ultra: return 1
+        case .m2, .m2Pro, .m2Max, .m2Ultra: return 2
+        case .m3, .m3Pro, .m3Max, .m3Ultra: return 3
+        case .m4, .m4Pro, .m4Max, .m4Ultra: return 4
+        case .m5, .m5Pro, .m5Max, .m5Ultra: return 5
+        case .m6, .m6Pro, .m6Max, .m6Ultra: return 6
+        }
+    }
+    
+    public func isNewerThan(_ other: Platform) -> Bool {
+        return self.generation > other.generation
+    }
+    
+    public func isNewerThanOrEqual(_ other: Platform) -> Bool {
+        return self.generation >= other.generation
+    }
     
     public static var all: [Platform] {
-        return apple + [.intel]
+        return apple
     }
 }
 
@@ -66,14 +108,13 @@ public enum deviceType: String {
     case macMini
     case macPro
     case iMac
-    case iMacPro
-    case macbook
+    case macbookNeo
     case macbookAir
     case macbookPro
     case macStudio
     
     public static var all: [deviceType] {
-        return [.macMini, .macPro, .iMac, .iMacPro, .macbook, .macbookAir, .macbookPro, .macStudio]
+        return [.macMini, .macPro, .iMac, .macbookNeo, .macbookAir, .macbookPro, .macStudio]
     }
 }
 
@@ -81,6 +122,7 @@ public enum coreType: Int, Codable {
     case unknown = -1
     case efficiency = 1
     case performance = 2
+    case `super` = 3
 }
 
 public struct model_s {
@@ -121,9 +163,11 @@ public struct cpu_s: Codable {
     public var logicalCores: Int8? = nil
     public var eCores: Int32? = nil
     public var pCores: Int32? = nil
+    public var sCores: Int32? = nil
     public var cores: [core_s]? = nil
     public var eCoreFrequencies: [Int32]? = nil
     public var pCoreFrequencies: [Int32]? = nil
+    public var sCoreFrequencies: [Int32]? = nil
 }
 
 public struct dimm_s: Codable {
@@ -263,11 +307,7 @@ public class SystemKit {
             self.device.model = model
         }
         
-        #if arch(x86_64)
-        self.device.arch = "x86_64"
-        #elseif arch(arm64)
         self.device.arch = "arm64"
-        #endif
         
         self.device.bootDate = self.bootDate() ?? Date()
         
@@ -284,7 +324,7 @@ public class SystemKit {
         self.device.os = os_s(name: osDict[version] ?? "Unknown", version: systemVersion, build: build)
         
         self.device.info.cpu = self.getCPUInfo()
-        self.device.platform = self.getPlatform()
+        self.device.platform = self.getPlatform(cpuName: self.device.info.cpu?.name)
         
         // Load slow subprocess-based hardware info (system_profiler / diskutil) concurrently in background
         // so app launch never stalls the main thread.
@@ -405,20 +445,24 @@ public class SystemKit {
         cpu.physicalCores = Int8(data.physical_cpu)
         cpu.logicalCores = Int8(data.logical_cpu)
         
-        if let cores = getCPUCores() {
+        let detectedPlatform = self.getPlatform(cpuName: cpu.name)
+        
+        if let cores = getCPUCores(for: detectedPlatform) {
             cpu.eCores = cores.0
             cpu.pCores = cores.1
-            cpu.cores = cores.2
+            cpu.sCores = cores.2
+            cpu.cores = cores.3
         }
-        if let freq = getFrequencies(cpuName: cpu.name ?? "") {
+        if let freq = getFrequencies(for: detectedPlatform) {
             cpu.eCoreFrequencies = freq.0
             cpu.pCoreFrequencies = freq.1
+            cpu.sCoreFrequencies = freq.2
         }
         
         return cpu
     }
     
-    func getCPUCores() -> (Int32?, Int32?, [core_s])? {
+    func getCPUCores(for platform: Platform? = nil) -> (Int32?, Int32?, Int32?, [core_s])? {
         var iterator: io_iterator_t = io_iterator_t()
         let result = IOServiceGetMatchingServices(
             kIOMainPortDefault,
@@ -432,9 +476,11 @@ public class SystemKit {
         
         defer { IOObjectRelease(iterator) }
         
+        let isM5GenOrNewer = platform?.isNewerThanOrEqual(.m5) ?? false
         var list: [core_s] = []
-        var pCores: Int32? = nil
         var eCores: Int32? = nil
+        var pCores: Int32? = nil
+        var sCores: Int32? = nil
         
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
@@ -456,34 +502,59 @@ public class SystemKit {
                     
                     if let rawType = props.object(forKey: "cluster-type") as? Data,
                        let typ = String(data: rawType, encoding: .utf8)?.trimmed {
-                        switch typ {
-                        case "E":
-                            type = .efficiency
-                        case "P":
-                            type = .performance
-                        default:
-                            type = .unknown
+                        if isM5GenOrNewer {
+                            switch typ {
+                            case "E":
+                                type = .efficiency
+                            case "M":
+                                type = .performance
+                            case "P":
+                                type = .super
+                            default:
+                                type = .unknown
+                            }
+                        } else {
+                            switch typ {
+                            case "E":
+                                type = .efficiency
+                            case "P":
+                                type = .performance
+                            default:
+                                type = .unknown
+                            }
                         }
                     }
                     
                     let rawCPUId = props.object(forKey: "cpu-id") as? Data
                     let id = rawCPUId?.withUnsafeBytes { pointer in
                         return pointer.load(as: Int32.self)
-                    }
+                    } ?? Int32(name.trimmed.dropFirst(3))
                     
                     list.append(core_s(id: id ?? -1, type: type))
                 } else if name.trimmed == "cpus" {
-                    eCores = (props.object(forKey: "e-core-count") as? Data)?.withUnsafeBytes { pointer in
-                        return pointer.load(as: Int32.self)
-                    }
-                    pCores = (props.object(forKey: "p-core-count") as? Data)?.withUnsafeBytes { pointer in
-                        return pointer.load(as: Int32.self)
+                    if isM5GenOrNewer {
+                        eCores = (props.object(forKey: "e-core-count") as? Data)?.withUnsafeBytes { pointer in
+                            return pointer.load(as: Int32.self)
+                        }
+                        pCores = (props.object(forKey: "m-core-count") as? Data)?.withUnsafeBytes { pointer in
+                            return pointer.load(as: Int32.self)
+                        }
+                        sCores = (props.object(forKey: "p-core-count") as? Data)?.withUnsafeBytes { pointer in
+                            return pointer.load(as: Int32.self)
+                        }
+                    } else {
+                        eCores = (props.object(forKey: "e-core-count") as? Data)?.withUnsafeBytes { pointer in
+                            return pointer.load(as: Int32.self)
+                        }
+                        pCores = (props.object(forKey: "p-core-count") as? Data)?.withUnsafeBytes { pointer in
+                            return pointer.load(as: Int32.self)
+                        }
                     }
                 }
             }
         }
         
-        return (eCores, pCores, list)
+        return (eCores, pCores, sCores, list)
     }
     
     private func getGPUInfo() -> [gpu_s]? {
@@ -621,36 +692,56 @@ public class SystemKit {
         return bootableDisks
     }
     
-    private func getFrequencies(cpuName: String) -> ([Int32], [Int32])? {
-        var iterator = io_iterator_t()
-        let result = IOServiceGetMatchingServices(
-            kIOMainPortDefault,
-            IOServiceMatching("AppleARMIODevice"),
-            &iterator
-        )
-        if result != kIOReturnSuccess {
-            print("Error find AppleARMIODevice: " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
-            return nil
-        }
-        defer { IOObjectRelease(iterator) }
-        let isM4: Bool = cpuName.lowercased().contains("m4")
+    private func getFrequencies(for platform: Platform?) -> ([Int32], [Int32], [Int32])? {
+        let isM4GenOrNewer = (platform?.isNewerThanOrEqual(.m4) ?? false) || platform == .a18Pro
+        let isM5GenOrNewer = platform?.isNewerThanOrEqual(.m5) ?? false
+        let isM6GenOrNewer = platform?.isNewerThanOrEqual(.m6) ?? false
+        let targetNames = isM6GenOrNewer ? ["pmgr", "pmgr-child"] : ["pmgr"]
         
         var eFreq: [Int32] = []
         var pFreq: [Int32] = []
+        var sFreq: [Int32] = []
         
-        while case let child = IOIteratorNext(iterator), child != 0 {
-            defer { IOObjectRelease(child) }
-            guard let name = getIOName(child), name == "pmgr", let props = getIOProperties(child) else { continue }
-            
-            if let data = props.value(forKey: "voltage-states1-sram") as? Data {
-                eFreq = convertCFDataToArr(data as CFData, isM4)
+        for targetName in targetNames {
+            var iterator = io_iterator_t()
+            let result = IOServiceGetMatchingServices(
+                kIOMainPortDefault,
+                IOServiceNameMatching(targetName),
+                &iterator
+            )
+            if result != kIOReturnSuccess {
+                print("Error find \(targetName): " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
+                continue
             }
-            if let data = props.value(forKey: "voltage-states5-sram") as? Data {
-                pFreq = convertCFDataToArr(data as CFData, isM4)
+            defer { IOObjectRelease(iterator) }
+            
+            while case let child = IOIteratorNext(iterator), child != 0 {
+                defer { IOObjectRelease(child) }
+                guard let props = getIOProperties(child) else { continue }
+                
+                if let data = props.value(forKey: "voltage-states1-sram") as? Data {
+                    eFreq = convertCFDataToArr(data as CFData, isM4GenOrNewer)
+                }
+                if isM5GenOrNewer {
+                    if let data = props.value(forKey: "voltage-states22-sram") as? Data {
+                        pFreq = convertCFDataToArr(data as CFData, isM4GenOrNewer)
+                    }
+                    if let data = props.value(forKey: "voltage-states5-sram") as? Data {
+                        sFreq = convertCFDataToArr(data as CFData, isM4GenOrNewer)
+                    }
+                } else {
+                    if let data = props.value(forKey: "voltage-states5-sram") as? Data {
+                        pFreq = convertCFDataToArr(data as CFData, isM4GenOrNewer)
+                    }
+                }
             }
         }
         
-        return (eFreq, pFreq)
+        if pFreq.isEmpty && !sFreq.isEmpty {
+            pFreq = sFreq
+        }
+        
+        return (eFreq, pFreq, sFreq)
     }
     
     public func getRamInfo() -> ram_s? {
@@ -710,24 +801,14 @@ public class SystemKit {
             if year >= 2024 {
                 return NSImage(named: NSImage.Name("macMini2024")) ?? fallback
             }
-            if year >= 2020 && year <= 2023 {
-                return NSImage(named: NSImage.Name("macMini2020")) ?? fallback
-            }
-            return NSImage(named: NSImage.Name("macMini")) ?? fallback
+            return NSImage(named: NSImage.Name("macMini2020")) ?? fallback
         case .macStudio:
             return NSImage(named: NSImage.Name("macStudio")) ?? fallback
-        case .iMacPro:
-            return fallback
         case .macPro:
-            switch year {
-            case 2019:
-                return NSImage(named: NSImage.Name("macPro2019")) ?? fallback
-            default:
-                return NSImage(named: NSImage.Name("macPro")) ?? fallback
-            }
+            return NSImage(named: NSImage.Name("macPro2019")) ?? fallback
         case .iMac:
             return NSImage(named: NSImage.Name("imac")) ?? fallback
-        case .macbook:
+        case .macbookNeo:
             return NSImage(named: NSImage.Name("macbookAir")) ?? fallback
         case .macbookAir:
             if year >= 2022 {
@@ -771,10 +852,10 @@ public class SystemKit {
         return nil
     }
     
-    private func getPlatform() -> Platform? {
-        if let name = self.device.info.cpu?.name?.lowercased() {
-            if name.contains("intel") {
-                return .intel
+    private func getPlatform(cpuName: String? = nil) -> Platform? {
+        if let name = (cpuName ?? self.device.info.cpu?.name)?.lowercased() {
+            if name.contains("a18 pro") {
+                return .a18Pro
             } else if name.contains("m1") {
                 if name.contains("pro") {
                     return .m1Pro
@@ -815,6 +896,26 @@ public class SystemKit {
                 } else {
                     return .m4
                 }
+            } else if name.contains("m5") {
+                if name.contains("pro") {
+                    return .m5Pro
+                } else if name.contains("max") {
+                    return .m5Max
+                } else if name.contains("ultra") {
+                    return .m5Ultra
+                } else {
+                    return .m5
+                }
+            } else if name.contains("m6") {
+                if name.contains("pro") {
+                    return .m6Pro
+                } else if name.contains("max") {
+                    return .m6Max
+                } else if name.contains("ultra") {
+                    return .m6Ultra
+                } else {
+                    return .m6
+                }
             }
         }
         return nil
@@ -822,144 +923,54 @@ public class SystemKit {
 }
 
 let deviceDict: [String: model_s] = [
-    // Mac Mini
-    "Macmini1,1": model_s(name: "Mac mini", year: 2006, type: .macMini),
-    "Macmini2,1": model_s(name: "Mac mini", year: 2007, type: .macMini),
-    "Macmini3,1": model_s(name: "Mac mini", year: 2009, type: .macMini),
-    "Macmini4,1": model_s(name: "Mac mini", year: 2010, type: .macMini),
-    "Macmini5,1": model_s(name: "Mac mini", year: 2011, type: .macMini),
-    "Macmini5,2": model_s(name: "Mac mini", year: 2011, type: .macMini),
-    "Macmini5,3": model_s(name: "Mac mini", year: 2011, type: .macMini),
-    "Macmini6,1": model_s(name: "Mac mini", year: 2012, type: .macMini),
-    "Macmini6,2": model_s(name: "Mac mini", year: 2012, type: .macMini),
-    "Macmini7,1": model_s(name: "Mac mini", year: 2014, type: .macMini),
-    "Macmini8,1": model_s(name: "Mac mini", year: 2018, type: .macMini),
+    // Mac mini
     "Macmini9,1": model_s(name: "Mac mini (M1)", year: 2020, type: .macMini),
     "Mac14,3": model_s(name: "Mac mini (M2)", year: 2023, type: .macMini),
     "Mac14,12": model_s(name: "Mac mini (M2 Pro)", year: 2023, type: .macMini),
     "Mac16,10": model_s(name: "Mac mini (M4)", year: 2024, type: .macMini),
     "Mac16,11": model_s(name: "Mac mini (M4 Pro)", year: 2024, type: .macMini),
+    "Mac17,16": model_s(name: "Mac mini (M5 Pro)", year: 2026, type: .macMini),
+    "Mac18,5": model_s(name: "Mac mini (M6)", year: 2026, type: .macMini),
     
     // Mac Studio
     "Mac13,1": model_s(name: "Mac Studio (M1 Max)", year: 2022, type: .macStudio),
     "Mac13,2": model_s(name: "Mac Studio (M1 Ultra)", year: 2022, type: .macStudio),
     "Mac14,13": model_s(name: "Mac Studio (M2 Max)", year: 2023, type: .macStudio),
     "Mac14,14": model_s(name: "Mac Studio (M2 Ultra)", year: 2023, type: .macStudio),
-    "Mac15,14": model_s(name: "Mac Studio (M3 Max)", year: 2023, type: .macStudio),
-    "Mac16,9": model_s(name: "Mac Studio (M4 Max)", year: 2024, type: .macStudio),
+    "Mac15,14": model_s(name: "Mac Studio (M3 Ultra)", year: 2025, type: .macStudio),
+    "Mac16,9": model_s(name: "Mac Studio (M4 Max)", year: 2025, type: .macStudio),
+    "Mac17,14": model_s(name: "Mac Studio (M5 Max)", year: 2026, type: .macStudio),
+    "Mac17,15": model_s(name: "Mac Studio (M5 Ultra)", year: 2026, type: .macStudio),
     
     // Mac Pro
-    "MacPro1,1": model_s(name: "Mac Pro", year: 2006, type: .macPro),
-    "MacPro2,1": model_s(name: "Mac Pro", year: 2007, type: .macPro),
-    "MacPro3,1": model_s(name: "Mac Pro", year: 2008, type: .macPro),
-    "MacPro4,1": model_s(name: "Mac Pro", year: 2009, type: .macPro),
-    "MacPro5,1": model_s(name: "Mac Pro", year: 2010, type: .macPro),
-    "MacPro6,1": model_s(name: "Mac Pro", year: 2016, type: .macPro),
-    "MacPro7,1": model_s(name: "Mac Pro", year: 2019, type: .macPro),
     "Mac14,8": model_s(name: "Mac Pro (M2 Ultra)", year: 2023, type: .macPro),
     
     // iMac
-    "iMac10,1": model_s(name: "iMac 21.5-Inch", year: 2009, type: .iMac),
-    "iMac11,2": model_s(name: "iMac 21.5-Inch", year: 2010, type: .iMac),
-    "iMac11,3": model_s(name: "iMac 27-Inch", year: 2010, type: .iMac),
-    "iMac12,1": model_s(name: "iMac 21.5-Inch", year: 2011, type: .iMac),
-    "iMac12,2": model_s(name: "iMac 27-Inch", year: 2011, type: .iMac),
-    "iMac13,1": model_s(name: "iMac 21.5-Inch", year: 2012, type: .iMac),
-    "iMac13,2": model_s(name: "iMac 27-Inch", year: 2012, type: .iMac),
-    "iMac14,1": model_s(name: "iMac 21.5-Inch", year: 2013, type: .iMac),
-    "iMac14,2": model_s(name: "iMac 27-Inch", year: 2013, type: .iMac),
-    "iMac14,3": model_s(name: "iMac 21.5-Inch", year: 2013, type: .iMac),
-    "iMac14,4": model_s(name: "iMac 21.5-Inch", year: 2014, type: .iMac),
-    "iMac15,1": model_s(name: "iMac 27-Inch", year: 2014, type: .iMac),
-    "iMac16,1": model_s(name: "iMac 21.5-Inch", year: 2015, type: .iMac),
-    "iMac16,2": model_s(name: "iMac 21.5-Inch", year: 2015, type: .iMac),
-    "iMac17,1": model_s(name: "iMac 27-Inch", year: 2015, type: .iMac),
-    "iMac18,1": model_s(name: "iMac 21.5-Inch", year: 2017, type: .iMac),
-    "iMac18,2": model_s(name: "iMac 21.5-Inch", year: 2017, type: .iMac),
-    "iMac18,3": model_s(name: "iMac 27-Inch", year: 2017, type: .iMac),
-    "iMac19,1": model_s(name: "iMac 27-Inch", year: 2019, type: .iMac),
-    "iMac19,2": model_s(name: "iMac 21.5-Inch", year: 2019, type: .iMac),
-    "iMac20,1": model_s(name: "iMac 27-Inch", year: 2020, type: .iMac),
-    "iMac20,2": model_s(name: "iMac 27-Inch", year: 2020, type: .iMac),
     "iMac21,1": model_s(name: "iMac 24-Inch (M1)", year: 2021, type: .iMac),
     "iMac21,2": model_s(name: "iMac 24-Inch (M1)", year: 2021, type: .iMac),
     "Mac15,4": model_s(name: "iMac 24-Inch (M3, 8 CPU/8 GPU)", year: 2023, type: .iMac),
     "Mac15,5": model_s(name: "iMac 24-Inch (M3, 8 CPU/10 GPU)", year: 2023, type: .iMac),
     "Mac16,2": model_s(name: "iMac 24-Inch (M4, 8 CPU/8 GPU)", year: 2024, type: .iMac),
     "Mac16,3": model_s(name: "iMac 24-Inch (M4, 10 CPU/10 GPU)", year: 2024, type: .iMac),
+    "Mac18,2": model_s(name: "iMac 24-Inch (M6)", year: 2026, type: .iMac),
+    "Mac18,3": model_s(name: "iMac 24-Inch (M6, Two ports)", year: 2026, type: .iMac),
+    "Mac18,4": model_s(name: "iMac 24-Inch (M6, Four ports)", year: 2026, type: .iMac),
     
-    // iMac Pro
-    "iMacPro1,1": model_s(name: "iMac Pro", year: 2017, type: .iMacPro),
-    
-    // MacBook
-    "MacBook8,1": model_s(name: "MacBook", year: 2015, type: .macbook),
-    "MacBook9,1": model_s(name: "MacBook", year: 2016, type: .macbook),
-    "MacBook10,1": model_s(name: "MacBook", year: 2017, type: .macbook),
+    // MacBook Neo
+    "Mac17,5": model_s(name: "MacBook Neo (A18 Pro)", year: 2026, type: .macbookNeo),
     
     // MacBook Air
-    "MacBookAir1,1": model_s(name: "MacBook Air 13\"", year: 2008, type: .macbookAir),
-    "MacBookAir2,1": model_s(name: "MacBook Air 13\"", year: 2009, type: .macbookAir),
-    "MacBookAir3,1": model_s(name: "MacBook Air 11\"", year: 2010, type: .macbookAir),
-    "MacBookAir3,2": model_s(name: "MacBook Air 13\"", year: 2010, type: .macbookAir),
-    "MacBookAir4,1": model_s(name: "MacBook Air 11\"", year: 2011, type: .macbookAir),
-    "MacBookAir4,2": model_s(name: "MacBook Air 13\"", year: 2011, type: .macbookAir),
-    "MacBookAir5,1": model_s(name: "MacBook Air 11\"", year: 2012, type: .macbookAir),
-    "MacBookAir5,2": model_s(name: "MacBook Air 13\"", year: 2012, type: .macbookAir),
-    "MacBookAir6,1": model_s(name: "MacBook Air 11\"", year: 2014, type: .macbookAir),
-    "MacBookAir6,2": model_s(name: "MacBook Air 13\"", year: 2014, type: .macbookAir),
-    "MacBookAir7,1": model_s(name: "MacBook Air 11\"", year: 2015, type: .macbookAir),
-    "MacBookAir7,2": model_s(name: "MacBook Air 13\"", year: 2015, type: .macbookAir),
-    "MacBookAir8,1": model_s(name: "MacBook Air 13\"", year: 2018, type: .macbookAir),
-    "MacBookAir8,2": model_s(name: "MacBook Air 13\"", year: 2019, type: .macbookAir),
-    "MacBookAir9,1": model_s(name: "MacBook Air 13\"", year: 2020, type: .macbookAir),
     "MacBookAir10,1": model_s(name: "MacBook Air 13\" (M1)", year: 2020, type: .macbookAir),
     "Mac14,2": model_s(name: "MacBook Air 13\" (M2)", year: 2022, type: .macbookAir),
     "Mac14,15": model_s(name: "MacBook Air 15\" (M2)", year: 2023, type: .macbookAir),
     "Mac15,12": model_s(name: "MacBook Air 13\" (M3)", year: 2024, type: .macbookAir),
     "Mac15,13": model_s(name: "MacBook Air 15\" (M3)", year: 2024, type: .macbookAir),
+    "Mac16,12": model_s(name: "MacBook Air 13\" (M4)", year: 2025, type: .macbookAir),
+    "Mac16,13": model_s(name: "MacBook Air 15\" (M4)", year: 2025, type: .macbookAir),
+    "Mac17,3": model_s(name: "MacBook Air 13\" (M5)", year: 2026, type: .macbookAir),
+    "Mac17,4": model_s(name: "MacBook Air 15\" (M5)", year: 2026, type: .macbookAir),
     
     // MacBook Pro
-    "MacBookPro1,1": model_s(name: "MacBook Pro 15\"", year: 2006, type: .macbookPro),
-    "MacBookPro1,2": model_s(name: "MacBook Pro 17\"", year: 2006, type: .macbookPro),
-    "MacBookPro2,1": model_s(name: "MacBook Pro 17\"", year: 2006, type: .macbookPro),
-    "MacBookPro2,2": model_s(name: "MacBook Pro 15\"", year: 2006, type: .macbookPro),
-    "MacBookPro3,1": model_s(name: "MacBook Pro", year: 2007, type: .macbookPro),
-    "MacBookPro4,1": model_s(name: "MacBook Pro", year: 2008, type: .macbookPro),
-    "MacBookPro5,1": model_s(name: "MacBook Pro 15\"", year: 2008, type: .macbookPro),
-    "MacBookPro5,2": model_s(name: "MacBook Pro 17\"", year: 2009, type: .macbookPro),
-    "MacBookPro5,3": model_s(name: "MacBook Pro 15\"", year: 2009, type: .macbookPro),
-    "MacBookPro5,4": model_s(name: "MacBook Pro 15\"", year: 2009, type: .macbookPro),
-    "MacBookPro5,5": model_s(name: "MacBook Pro 13\"", year: 2009, type: .macbookPro),
-    "MacBookPro6,1": model_s(name: "MacBook Pro 17\"", year: 2010, type: .macbookPro),
-    "MacBookPro6,2": model_s(name: "MacBook Pro 15\"", year: 2010, type: .macbookPro),
-    "MacBookPro7,1": model_s(name: "MacBook Pro 13\"", year: 2010, type: .macbookPro),
-    "MacBookPro8,1": model_s(name: "MacBook Pro 13\"", year: 2011, type: .macbookPro),
-    "MacBookPro8,2": model_s(name: "MacBook Pro 15\"", year: 2011, type: .macbookPro),
-    "MacBookPro8,3": model_s(name: "MacBook Pro 17\"", year: 2011, type: .macbookPro),
-    "MacBookPro9,1": model_s(name: "MacBook Pro 15\"", year: 2012, type: .macbookPro),
-    "MacBookPro9,2": model_s(name: "MacBook Pro 13\"", year: 2012, type: .macbookPro),
-    "MacBookPro10,1": model_s(name: "MacBook Pro 15\"", year: 2012, type: .macbookPro),
-    "MacBookPro10,2": model_s(name: "MacBook Pro 13\"", year: 2012, type: .macbookPro),
-    "MacBookPro11,1": model_s(name: "MacBook Pro 13\"", year: 2014, type: .macbookPro),
-    "MacBookPro11,2": model_s(name: "MacBook Pro 15\"", year: 2014, type: .macbookPro),
-    "MacBookPro11,3": model_s(name: "MacBook Pro 15\"", year: 2014, type: .macbookPro),
-    "MacBookPro11,4": model_s(name: "MacBook Pro 15\"", year: 2015, type: .macbookPro),
-    "MacBookPro11,5": model_s(name: "MacBook Pro 15\"", year: 2015, type: .macbookPro),
-    "MacBookPro12,1": model_s(name: "MacBook Pro 13\"", year: 2015, type: .macbookPro),
-    "MacBookPro13,1": model_s(name: "MacBook Pro 13\"", year: 2016, type: .macbookPro),
-    "MacBookPro13,2": model_s(name: "MacBook Pro 13\"", year: 2016, type: .macbookPro),
-    "MacBookPro13,3": model_s(name: "MacBook Pro 15\"", year: 2016, type: .macbookPro),
-    "MacBookPro14,1": model_s(name: "MacBook Pro 13\"", year: 2017, type: .macbookPro),
-    "MacBookPro14,2": model_s(name: "MacBook Pro 13\"", year: 2017, type: .macbookPro),
-    "MacBookPro14,3": model_s(name: "MacBook Pro 15\"", year: 2017, type: .macbookPro),
-    "MacBookPro15,1": model_s(name: "MacBook Pro 15\"", year: 2018, type: .macbookPro),
-    "MacBookPro15,2": model_s(name: "MacBook Pro 13\"", year: 2019, type: .macbookPro),
-    "MacBookPro15,3": model_s(name: "MacBook Pro 15\"", year: 2019, type: .macbookPro),
-    "MacBookPro15,4": model_s(name: "MacBook Pro 13\"", year: 2019, type: .macbookPro),
-    "MacBookPro16,1": model_s(name: "MacBook Pro 16\"", year: 2019, type: .macbookPro),
-    "MacBookPro16,2": model_s(name: "MacBook Pro 13\"", year: 2019, type: .macbookPro),
-    "MacBookPro16,3": model_s(name: "MacBook Pro 13\"", year: 2020, type: .macbookPro),
-    "MacBookPro16,4": model_s(name: "MacBook Pro 16\"", year: 2019, type: .macbookPro),
     "MacBookPro17,1": model_s(name: "MacBook Pro 13\" (M1)", year: 2020, type: .macbookPro),
     "MacBookPro18,1": model_s(name: "MacBook Pro 16\" (M1 Pro)", year: 2021, type: .macbookPro),
     "MacBookPro18,2": model_s(name: "MacBook Pro 16\" (M1 Max)", year: 2021, type: .macbookPro),
@@ -976,21 +987,31 @@ let deviceDict: [String: model_s] = [
     "Mac15,8": model_s(name: "MacBook Pro 14\" (M3 Max)", year: 2023, type: .macbookPro),
     "Mac15,9": model_s(name: "MacBook Pro 16\" (M3 Max)", year: 2023, type: .macbookPro),
     "Mac15,10": model_s(name: "MacBook Pro 14\" (M3 Max)", year: 2023, type: .macbookPro),
+    "Mac15,11": model_s(name: "MacBook Pro 16\" (M3 Max)", year: 2023, type: .macbookPro),
     "Mac16,1": model_s(name: "MacBook Pro 14\" (M4)", year: 2024, type: .macbookPro),
+    "Mac16,4": model_s(name: "MacBook Pro 14\" (M4 Max)", year: 2024, type: .macbookPro),
     "Mac16,5": model_s(name: "MacBook Pro 16\" (M4 Max)", year: 2024, type: .macbookPro),
     "Mac16,6": model_s(name: "MacBook Pro 14\" (M4 Max)", year: 2024, type: .macbookPro),
     "Mac16,7": model_s(name: "MacBook Pro 16\" (M4 Pro)", year: 2024, type: .macbookPro),
-    "Mac16,8": model_s(name: "MacBook Pro 14\" (M4 Pro)", year: 2024, type: .macbookPro)
+    "Mac16,8": model_s(name: "MacBook Pro 14\" (M4 Pro)", year: 2024, type: .macbookPro),
+    "Mac17,2": model_s(name: "MacBook Pro 14\" (M5)", year: 2025, type: .macbookPro),
+    "Mac17,6": model_s(name: "MacBook Pro 16\" (M5 Max)", year: 2026, type: .macbookPro),
+    "Mac17,7": model_s(name: "MacBook Pro 14\" (M5 Max)", year: 2026, type: .macbookPro),
+    "Mac17,8": model_s(name: "MacBook Pro 16\" (M5 Pro)", year: 2026, type: .macbookPro),
+    "Mac17,9": model_s(name: "MacBook Pro 14\" (M5 Pro)", year: 2026, type: .macbookPro),
+    "Mac17,10": model_s(name: "MacBook Pro 16\" PROLED XDR (M5 Max)", year: 2026, type: .macbookPro),
+    "Mac17,11": model_s(name: "MacBook Pro 14\" PROLED XDR (M5 Max)", year: 2026, type: .macbookPro),
+    "Mac17,12": model_s(name: "MacBook Pro 16\" PROLED XDR (M5 Pro)", year: 2026, type: .macbookPro),
+    "Mac17,13": model_s(name: "MacBook Pro 14\" PROLED XDR (M5 Pro)", year: 2026, type: .macbookPro),
+    "Mac18,1": model_s(name: "MacBook Pro 14\" (M6)", year: 2026, type: .macbookPro)
 ]
 
 let osDict: [String: String] = [
-    "10.13": "High Sierra",
-    "10.14": "Mojave",
-    "10.15": "Catalina",
     "11": "Big Sur",
     "12": "Monterey",
     "13": "Ventura",
     "14": "Sonoma",
     "15": "Sequoia",
-    "26": "Tahoe"
+    "26": "Tahoe",
+    "27": "Golden Gate"
 ]

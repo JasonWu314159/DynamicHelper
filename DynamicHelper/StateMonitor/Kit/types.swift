@@ -282,9 +282,6 @@ public let TemperatureUnits: [KeyValue_t] = [
 //    static let remoteState = Notification.Name("remoteState")
 //}
 //
-public var isARM: Bool {
-    SystemKit.shared.device.platform != .intel
-}
 //
 //public let notificationLevels: [KeyValue_t] = [
 //    KeyValue_t(key: "", value: "Disabled"),

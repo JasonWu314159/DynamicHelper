@@ -96,7 +96,7 @@ class CPULoadReader {
         }
         if let cores = SystemKit.shared.device.info.cpu?.cores {
             self.eCoreIndices = cores.filter { $0.type == .efficiency }.map { Int($0.id) }
-            self.pCoreIndices = cores.filter { $0.type == .performance }.map { Int($0.id) }
+            self.pCoreIndices = cores.filter { $0.type == .performance || $0.type == .super }.map { Int($0.id) }
         }
     }
     
@@ -234,34 +234,16 @@ public class TemperatureReader {
         }
     }
     
-    public func read() -> Double?{
-        var temperature: Double? = nil
-        
-        if let value = SMC.shared.getValue("TC0D"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0E"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0F"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0P"), value < 110 {
-            temperature = value
-        } else if let value = SMC.shared.getValue("TC0H"), value < 110 {
-            temperature = value
-        } else {
-            var total: Double = 0
-            var counter: Double = 0
-            self.list.forEach { (key: String) in
-                if let value = SMC.shared.getValue(key) {
-                    total += value
-                    counter += 1
-                }
-            }
-            if total != 0 && counter != 0 {
-                temperature = total / counter
+    public func read() -> Double? {
+        var total: Double = 0
+        var counter: Double = 0
+        self.list.forEach { (key: String) in
+            if let value = SMC.shared.getValue(key), value > 10 && value < 120 {
+                total += value
+                counter += 1
             }
         }
-        
-        self.Temperature = temperature
+        self.Temperature = counter > 0 ? (total / counter) : nil
         return self.Temperature
     }
 }
@@ -448,7 +430,7 @@ public final class FrequencyReader: @unchecked Sendable {
             }
         }
         
-        // Fallback: Apple Silicon SMC (PHPC/PZC0/PHPS) or Intel SMC when IOReport Energy Model is gated/unavailable
+        // Fallback: Apple Silicon SMC (PHPC/PZC0/PHPS/PMVC) when IOReport Energy Model is gated/unavailable
         if freqResult == nil {
             freqResult = self.readSysctlNominalFrequency() ?? self.lastFrequency
         }
@@ -494,9 +476,8 @@ public final class FrequencyReader: @unchecked Sendable {
     }
     
     private func readSMCCPUPower() -> Double? {
-        // Apple Silicon 優先讀取即時晶片封裝功耗（PHPC 反應最即時，其次為 PZC0/PHPS/PMVC），
-        // Intel 機型則回退至 PCPC/PCPT/PCPR/PCTR/PC0C/PC0R。
-        let keys = ["PHPC", "PZC0", "PHPS", "PMVC", "PCPC", "PCPT", "PCPR", "PCTR", "PC0C", "PC0R"]
+        // Apple Silicon 優先讀取即時晶片封裝功耗（PHPC 反應最即時，其次為 PZC0/PHPS/PMVC）
+        let keys = ["PHPC", "PZC0", "PHPS", "PMVC"]
         for key in keys {
             if let v = SMC.shared.getValue(key), v.isFinite, v > 0.01, v < 300 {
                 return v

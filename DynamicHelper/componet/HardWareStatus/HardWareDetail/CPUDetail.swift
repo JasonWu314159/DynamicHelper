@@ -14,7 +14,7 @@ import Darwin
 final class CPUDetailStore: ObservableObject {
     static let shared = CPUDetailStore()
     
-    struct Sample: Equatable {
+    struct Sample: Equatable, Sendable {
         let total: Double
         let system: Double
         let user: Double
@@ -42,11 +42,16 @@ final class CPUDetailStore: ObservableObject {
     @Published private(set) var history: [Sample] = []
     @Published private(set) var topProcesses: [ProcessItem] = []
     @Published private(set) var cpuTemperature: Double? = nil
+    @Published private(set) var hottestTemperature: Double? = nil
     @Published private(set) var cpuFrequency: CPU_Frequency? = nil
     @Published private(set) var cpuPowerWatts: Double? = nil
+    @Published private(set) var loadAverage: (one: Double, five: Double, fifteen: Double) = (0, 0, 0)
+    @Published private(set) var uptimeSeconds: TimeInterval = 0
     
     let coreDescriptors: [CoreDescriptor]
     let hasHybridCores: Bool
+    let chipDisplayName: String
+    let clusterSummary: String
     
     private let workerQueue = DispatchQueue(label: "com.jason.DynamicHelper.CPUDetailQueue", qos: .utility)
     private var timer: Timer?
@@ -57,16 +62,25 @@ final class CPUDetailStore: ObservableObject {
     private let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
     
     private init() {
-        let (descriptors, hybrid) = Self.buildCoreDescriptors()
+        let (descriptors, hybrid, eCount, pCount, sCount) = Self.buildCoreDescriptors()
         self.coreDescriptors = descriptors
         self.hasHybridCores = hybrid
+        self.chipDisplayName = SystemKit.shared.device.info.cpu?.name ?? "Apple Silicon"
+        if sCount > 0 {
+            self.clusterSummary = "\(sCount)S + \(pCount)P + \(eCount)E"
+        } else if hybrid {
+            self.clusterSummary = "\(pCount)P + \(eCount)E"
+        } else {
+            self.clusterSummary = "\(descriptors.count) 核"
+        }
     }
     
-    private static func buildCoreDescriptors() -> ([CoreDescriptor], Bool) {
+    private static func buildCoreDescriptors() -> ([CoreDescriptor], Bool, Int, Int, Int) {
         if let rawCores = SystemKit.shared.device.info.cpu?.cores, !rawCores.isEmpty {
             let valid = rawCores.filter { $0.id >= 0 }
             let eCores = valid.filter { $0.type == .efficiency }.sorted { $0.id < $1.id }
             let pCores = valid.filter { $0.type == .performance }.sorted { $0.id < $1.id }
+            let sCores = valid.filter { $0.type == .super }.sorted { $0.id < $1.id }
             let otherCores = valid.filter { $0.type == .unknown }.sorted { $0.id < $1.id }
             
             var result: [CoreDescriptor] = []
@@ -76,17 +90,21 @@ final class CPUDetailStore: ObservableObject {
             for (idx, c) in pCores.enumerated() {
                 result.append(CoreDescriptor(id: Int(c.id), type: .performance, label: "P\(idx + 1)"))
             }
+            for (idx, c) in sCores.enumerated() {
+                result.append(CoreDescriptor(id: Int(c.id), type: .super, label: "S\(idx + 1)"))
+            }
             for (idx, c) in otherCores.enumerated() {
                 result.append(CoreDescriptor(id: Int(c.id), type: .unknown, label: "C\(idx + 1)"))
             }
             if !result.isEmpty {
-                return (result, !eCores.isEmpty && !pCores.isEmpty)
+                let hasHybrid = !eCores.isEmpty && (!pCores.isEmpty || !sCores.isEmpty)
+                return (result, hasHybrid, eCores.count, pCores.count, sCores.count)
             }
         }
         
         let logicalCount = max(1, Int(ProcessInfo.processInfo.processorCount))
         let fallback = (0..<logicalCount).map { CoreDescriptor(id: $0, type: .unknown, label: "C\($0 + 1)") }
-        return (fallback, false)
+        return (fallback, false, 0, 0, 0)
     }
     
     func startMonitoring() {
@@ -100,7 +118,6 @@ final class CPUDetailStore: ObservableObject {
                 return
             }
             self.tickCount += 1
-            // 每秒更新 CPU 核心、折線圖、頻率與功耗；每 2 秒更新高耗能程式清單（降低 /bin/ps 負擔）
             self.refresh(includeProcesses: self.tickCount % 2 == 0)
         }
         t.tolerance = 0.1
@@ -131,12 +148,18 @@ final class CPUDetailStore: ObservableObject {
             let load = CPULoadReader.shared.read() ?? CPU_Load()
             let telemetry = FrequencyReader.shared.readTelemetry(cpuLoad: load)
             let temp = TemperatureReader.shared.read()
+            let hottest = Self.readHottestCPUTemperature(fallback: temp)
+            let loadAvg = Self.readLoadAverage()
+            let uptime = ProcessInfo.processInfo.systemUptime
             let rawProcesses: [TopProcess]? = includeProcesses ? CPUProcessReader.shared.read() : nil
             
             DispatchQueue.main.async {
                 self.isUpdating = false
                 self.cpuLoad = load
                 self.cpuTemperature = temp
+                self.hottestTemperature = hottest
+                self.loadAverage = loadAvg
+                self.uptimeSeconds = uptime
                 if let freq = telemetry.frequency {
                     self.cpuFrequency = freq
                 }
@@ -161,6 +184,25 @@ final class CPUDetailStore: ObservableObject {
         }
     }
     
+    private static func readLoadAverage() -> (Double, Double, Double) {
+        var vals: [Double] = [0, 0, 0]
+        let count = getloadavg(&vals, 3)
+        guard count == 3 else { return (0, 0, 0) }
+        return (vals[0], vals[1], vals[2])
+    }
+    
+    private static func readHottestCPUTemperature(fallback: Double?) -> Double? {
+        let keys = TemperatureReader.shared.list
+        var maxVal: Double = 0
+        for key in keys {
+            if let v = SMC.shared.getValue(key), v > 10 && v < 120 {
+                if v > maxVal { maxVal = v }
+            }
+        }
+        if maxVal > 0 { return maxVal }
+        return fallback
+    }
+    
     private func applyProcesses(_ rawProcesses: [TopProcess]) {
         var activePIDs = Set<Int>()
         self.topProcesses = rawProcesses.map { proc in
@@ -180,7 +222,7 @@ final class CPUDetailStore: ObservableObject {
             if let cachedURL = self.urlCache[proc.pid] {
                 revealURL = cachedURL
             } else {
-                let resolvedURL = Self.resolveProcessURL(pid: proc.pid, runningApp: runningApp)
+                let resolvedURL = HardwareProcessActions.resolveURL(pid: proc.pid, runningApp: runningApp)
                 if let resolvedURL {
                     self.urlCache[proc.pid] = resolvedURL
                 }
@@ -205,30 +247,14 @@ final class CPUDetailStore: ObservableObject {
             self.urlCache = self.urlCache.filter { activePIDs.contains($0.key) }
         }
     }
-    
-    private static func resolveProcessURL(pid: Int, runningApp: NSRunningApplication?) -> URL? {
-        if let bundleURL = runningApp?.bundleURL,
-           FileManager.default.fileExists(atPath: bundleURL.path) {
-            return bundleURL
-        }
-        if let execURL = runningApp?.executableURL,
-           FileManager.default.fileExists(atPath: execURL.path) {
-            return execURL
-        }
-        guard pid > 0 else { return nil }
-        var pathBuffer = [CChar](repeating: 0, count: 4096)
-        let length = proc_pidpath(pid_t(pid), &pathBuffer, UInt32(pathBuffer.count))
-        guard length > 0 else { return nil }
-        let path = String(cString: pathBuffer)
-        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
-        return URL(fileURLWithPath: path)
-    }
 }
 
-// MARK: - CPU Detail View
+// MARK: - CPU Detail View (2 Full-Width Swipeable Pages, Zero ScrollView)
 
 struct CPUDetail: View {
     @ObservedObject private var store = CPUDetailStore.shared
+    @StateObject private var pager = HardwarePageSwipeController(pageCount: 2)
+    
     @State private var hoveredChartIndex: Int? = nil
     @State private var hoveredCoreIndex: Int? = nil
     @State private var isHoveringFreq: Bool = false
@@ -240,6 +266,31 @@ struct CPUDetail: View {
     private static let pCoreColor = Color(red: 0.30, green: 0.64, blue: 1.0)
     
     var body: some View {
+        HardwareTwoPageContainer(
+            pager: pager,
+            accentColor: Self.pCoreColor,
+            page1Title: "總覽與負載",
+            page2Title: "程式與核心"
+        ) {
+            pageOneOverview
+        } page2: {
+            pageTwoProcessesAndCores
+        }
+        .onAppear {
+            store.startMonitoring()
+            pager.install()
+        }
+        .onDisappear {
+            copyFeedbackWorkItem?.cancel()
+            copyFeedbackWorkItem = nil
+            pager.uninstall()
+            store.stopMonitoring()
+        }
+    }
+    
+    // MARK: - Page 1: Core Bars + 60s Trend + Load Average & Chip Info
+    
+    private var pageOneOverview: some View {
         HStack(spacing: 8) {
             cpuCoresAndTelemetryCard
                 .frame(width: 152)
@@ -247,22 +298,24 @@ struct CPUDetail: View {
             cpuHistoryChartCard
                 .frame(maxWidth: .infinity)
             
-            topProcessesCard
+            loadAndSystemCard
                 .frame(width: 166)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 5)
-        .onAppear {
-            store.startMonitoring()
-        }
-        .onDisappear {
-            copyFeedbackWorkItem?.cancel()
-            copyFeedbackWorkItem = nil
-            store.stopMonitoring()
         }
     }
     
-    // MARK: - Left: Per-Core Bars + Frequency & Power Card
+    // MARK: - Page 2: Top 8 CPU Processes (2x4 Grid) + Per-Core Detail Matrix
+    
+    private var pageTwoProcessesAndCores: some View {
+        HStack(spacing: 8) {
+            topProcessesGridCard
+                .frame(maxWidth: .infinity)
+            
+            perCoreDetailMatrixCard
+                .frame(width: 196)
+        }
+    }
+    
+    // MARK: - Page 1 Left: Per-Core Bars + Frequency & Power Card
     
     private var cpuCoresAndTelemetryCard: some View {
         let total = min(max(store.cpuLoad.totalUsage, 0), 1)
@@ -271,13 +324,11 @@ struct CPUDetail: View {
         let perCore = store.cpuLoad.usagePerCore
         let descriptors = activeCoreDescriptors(for: perCore)
         
-        return VStack(spacing: 4) {
-            // Header: total CPU / hovered core / hovered P·E frequency
+        return VStack(spacing: 3.5) {
             leftCardHeader(total: total, perCore: perCore, descriptors: descriptors)
                 .padding(.horizontal, 8)
                 .padding(.top, 5)
             
-            // Per-Core vertical bar chart
             CPUPerCoreBarChart(
                 descriptors: descriptors,
                 usagePerCore: perCore,
@@ -286,7 +337,6 @@ struct CPUDetail: View {
             .padding(.horizontal, 7)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             
-            // Real-time Frequency & Power mini tiles
             HStack(spacing: 4) {
                 telemetryTile(
                     title: "頻率",
@@ -303,7 +353,6 @@ struct CPUDetail: View {
             }
             .padding(.horizontal, 6)
             
-            // Bottom micro row: System/User breakdown + Temperature
             HStack(spacing: 4) {
                 HStack(spacing: 2.5) {
                     Circle().fill(.red).frame(width: 4.5, height: 4.5)
@@ -327,10 +376,7 @@ struct CPUDetail: View {
             .padding(.bottom, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            Color.gray.opacity(0.2)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        )
+        .background(HardwareVectorStyle.cardBackground(cornerRadius: 10))
         .onTapGesture {
             if NSEvent.modifierFlags.contains(.command) {
                 PowerMonitor.openActivityMonitor()
@@ -407,7 +453,7 @@ struct CPUDetail: View {
                 .font(.system(size: 7.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.55))
             Text(value)
-                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(accent)
                 .lineLimit(1)
@@ -415,46 +461,14 @@ struct CPUDetail: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 6)
-        .padding(.vertical, 3.5)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(.vertical, 3)
+        .background(
+            HardwareVectorRoundedRect(cornerRadius: 6)
+                .fill(HardwareVectorStyle.fill(.white, opacity: 0.06))
+        )
     }
     
-    private func activeCoreDescriptors(for perCore: [Double]) -> [CPUDetailStore.CoreDescriptor] {
-        guard !perCore.isEmpty else { return store.coreDescriptors }
-        let matched = store.coreDescriptors.filter { perCore.indices.contains($0.id) }
-        if matched.count == perCore.count {
-            return matched
-        }
-        return perCore.indices.map { CPUDetailStore.CoreDescriptor(id: $0, type: .unknown, label: "C\($0 + 1)") }
-    }
-    
-    private func formattedFrequency(_ freq: CPU_Frequency?) -> String {
-        guard let freq, freq.value > 0 else { return "-- GHz" }
-        return String(format: "%.2f GHz", freq.value / 1000.0)
-    }
-    
-    private func formattedPower(_ watts: Double?) -> String {
-        guard let watts, watts.isFinite else { return "-- W" }
-        if watts >= 100 {
-            return String(format: "%.0f W", watts)
-        }
-        return String(format: "%.1f W", watts)
-    }
-    
-    private func powerColor(_ watts: Double?) -> Color {
-        guard let watts else { return .white.opacity(0.6) }
-        if watts >= 25 { return .red }
-        if watts >= 12 { return .orange }
-        return Color(red: 0.45, green: 0.92, blue: 0.65)
-    }
-    
-    private func tempColor(_ temp: Double) -> Color {
-        if temp > 85 { return .red }
-        if temp > 65 { return .orange }
-        return .white
-    }
-    
-    // MARK: - Middle: CPU Usage History Line Chart Card
+    // MARK: - Page 1 Middle: 60s Pure-Vector CPU History Line Chart
     
     private var cpuHistoryChartCard: some View {
         let samples = store.history
@@ -510,41 +524,129 @@ struct CPUDetail: View {
             .padding(.bottom, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(HardwareVectorStyle.cardBackground(cornerRadius: 10))
+    }
+    
+    // MARK: - Page 1 Right: Load Average, Thermals & Chip Info
+    
+    private var loadAndSystemCard: some View {
+        let cores = max(1.0, Double(store.coreDescriptors.count))
+        let tempText: String = {
+            if let avg = store.cpuTemperature, avg > 0 {
+                if let hot = store.hottestTemperature, hot > avg + 0.5 {
+                    return String(format: "%.0fº / 峰 %.0fº", avg, hot)
+                }
+                return String(format: "%.0fºC", avg)
+            }
+            return "--"
+        }()
+        
+        return VStack(spacing: 4) {
+            HStack {
+                Text("負載與晶片")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                Spacer()
+                Text(store.clusterSummary)
+                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Self.pCoreColor)
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 5)
+            
+            // 1m / 5m / 15m Load Average tiles
+            HStack(spacing: 4) {
+                loadAvgTile(label: "1分", value: store.loadAverage.one, cores: cores)
+                loadAvgTile(label: "5分", value: store.loadAverage.five, cores: cores)
+                loadAvgTile(label: "15分", value: store.loadAverage.fifteen, cores: cores)
+            }
+            .padding(.horizontal, 6)
+            
+            VStack(spacing: 3) {
+                compactInfoRow(dot: .orange, title: "溫度", value: tempText, valueColor: .white.opacity(0.92))
+                compactInfoRow(dot: Self.pCoreColor, title: "晶片", value: store.chipDisplayName, valueColor: .white.opacity(0.85))
+                compactInfoRow(dot: .white.opacity(0.45), title: "已開機", value: formattedUptime(store.uptimeSeconds), valueColor: .white.opacity(0.8))
+            }
+            .padding(.horizontal, 8)
+            
+            Spacer(minLength: 0)
+            
+            Button {
+                pager.selectPage(1)
+            } label: {
+                HStack(spacing: 3) {
+                    Text("左滑看程式與核心")
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 7.5, weight: .semibold))
+                }
+                .font(.system(size: 7.5))
+                .foregroundStyle(.white.opacity(0.45))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 4)
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(HardwareVectorStyle.cardBackground(cornerRadius: 10))
+    }
+    
+    private func loadAvgTile(label: String, value: Double, cores: Double) -> some View {
+        let ratio = value / cores
+        let accent: Color = ratio >= 1.2 ? .red : (ratio >= 0.75 ? .orange : Self.eCoreColor)
+        return VStack(spacing: 1) {
+            Text(label)
+                .font(.system(size: 7.5))
+                .foregroundStyle(.white.opacity(0.5))
+            Text(String(format: "%.2f", value))
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 3)
         .background(
-            Color.gray.opacity(0.2)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            HardwareVectorRoundedRect(cornerRadius: 5)
+                .fill(HardwareVectorStyle.fill(.white, opacity: 0.06))
         )
     }
     
-    private func legendDot(color: Color, text: String) -> some View {
-        HStack(spacing: 3) {
-            Circle()
-                .fill(color)
-                .frame(width: 5, height: 5)
-            Text(text)
-                .font(.system(size: 8))
-                .foregroundStyle(.white.opacity(0.65))
-        }
-    }
+    // MARK: - Page 2 Left: Top 8 CPU Processes (2x4 Grid, Zero ScrollView)
     
-    // MARK: - Right: Top CPU Processes Card
-    
-    private var topProcessesCard: some View {
-        VStack(spacing: 3) {
+    private var topProcessesGridCard: some View {
+        let leftCol = Array(store.topProcesses.prefix(4))
+        let rightCol = Array(store.topProcesses.dropFirst(4).prefix(4))
+        
+        return VStack(spacing: 4) {
             HStack {
+                Button {
+                    pager.selectPage(0)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(width: 16, height: 15)
+                        .background(
+                            HardwareVectorRoundedRect(cornerRadius: 4)
+                                .fill(HardwareVectorStyle.fill(.white, opacity: 0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                
                 Text("高耗能程式")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(0.92))
+                
                 Spacer()
+                
                 if copiedPIDFeedback {
                     Text("已複製 PID")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(.green)
-                        .transition(.opacity)
                 } else {
-                    Text("%CPU")
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.5))
+                    Text("%CPU · 右鍵操作")
+                        .font(.system(size: 8))
+                        .foregroundStyle(.white.opacity(0.48))
                 }
             }
             .padding(.horizontal, 8)
@@ -552,27 +654,32 @@ struct CPUDetail: View {
             
             if store.topProcesses.isEmpty {
                 Spacer()
-                Text("讀取中...")
+                Text("讀取中…")
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.5))
                 Spacer()
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 2.5) {
-                        ForEach(store.topProcesses) { proc in
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(spacing: 3) {
+                        ForEach(leftCol) { proc in
                             processRow(proc)
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 4)
+                    .frame(maxWidth: .infinity)
+                    
+                    VStack(spacing: 3) {
+                        ForEach(rightCol) { proc in
+                            processRow(proc)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
                 }
+                .padding(.horizontal, 7)
+                .padding(.bottom, 4)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            Color.gray.opacity(0.2)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(HardwareVectorStyle.cardBackground(cornerRadius: 10))
     }
     
     private func processRow(_ proc: CPUDetailStore.ProcessItem) -> some View {
@@ -582,8 +689,8 @@ struct CPUDetail: View {
         
         return ZStack(alignment: .leading) {
             GeometryReader { geo in
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(accentColor.opacity(isHovered ? 0.30 : 0.22))
+                HardwareVectorRoundedRect(cornerRadius: 4)
+                    .fill(HardwareVectorStyle.fill(accentColor, opacity: isHovered ? 0.30 : 0.22))
                     .frame(width: geo.size.width * ratio)
             }
             
@@ -594,7 +701,7 @@ struct CPUDetail: View {
                     .frame(width: 13, height: 13)
                 
                 Text(proc.name)
-                    .font(.system(size: 10))
+                    .font(.system(size: 9.5))
                     .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -602,17 +709,17 @@ struct CPUDetail: View {
                 Spacer(minLength: 4)
                 
                 Text(String(format: "%.1f%%", proc.usage))
-                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(proc.usage >= 80 ? .red : (proc.usage >= 30 ? .orange : .white.opacity(0.9)))
             }
             .padding(.horizontal, 5)
-            .padding(.vertical, 2.5)
+            .padding(.vertical, 2)
         }
-        .frame(height: 19)
+        .frame(height: 19.5)
         .background(
-            Color.white.opacity(isHovered ? 0.12 : 0.05),
-            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+            HardwareVectorRoundedRect(cornerRadius: 4)
+                .fill(HardwareVectorStyle.fill(.white, opacity: isHovered ? 0.12 : 0.05))
         )
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -630,7 +737,7 @@ struct CPUDetail: View {
         }
         .contextMenu {
             Button {
-                revealProcessInFinder(proc)
+                HardwareProcessActions.revealInFinder(proc.revealURL)
             } label: {
                 Label("在 Finder 中顯示", systemImage: "folder")
             }
@@ -651,7 +758,9 @@ struct CPUDetail: View {
             Divider()
             
             Button(role: .destructive) {
-                confirmAndForceQuit(proc)
+                HardwareProcessActions.confirmAndForceQuit(pid: proc.pid, name: proc.name, icon: proc.icon) {
+                    store.refreshProcessesNow()
+                }
             } label: {
                 Label("強制結束「\(proc.name)」…", systemImage: "xmark.octagon")
             }
@@ -659,18 +768,141 @@ struct CPUDetail: View {
         }
     }
     
-    // MARK: - Process Context Menu Actions
+    // MARK: - Page 2 Right: Per-Core Detail Matrix + P/E Cluster Clock Speeds
     
-    private func revealProcessInFinder(_ proc: CPUDetailStore.ProcessItem) {
-        guard let url = proc.revealURL else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+    private var perCoreDetailMatrixCard: some View {
+        let perCore = store.cpuLoad.usagePerCore
+        let descriptors = activeCoreDescriptors(for: perCore)
+        let freqText: String = {
+            if let f = store.cpuFrequency, f.pCore > 0, f.eCore > 0 {
+                return String(format: "P %.2f · E %.2f GHz", f.pCore / 1000.0, f.eCore / 1000.0)
+            }
+            return store.clusterSummary
+        }()
+        let columnCount: Int = descriptors.count <= 12 ? 2 : 3
+        let rowsPerCol = max(1, Int(ceil(Double(descriptors.count) / Double(columnCount))))
+        let rowSpacing: CGFloat = rowsPerCol <= 4 ? 3 : 2
+        let rowHeight: CGFloat? = rowsPerCol <= 4 ? 19.5 : nil
+        
+        return VStack(spacing: 4) {
+            HStack(spacing: 4) {
+                Text("各核心負載")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                
+                Spacer(minLength: 2)
+                
+                Text(freqText)
+                    .font(.system(size: 8, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(Color(red: 0.44, green: 0.82, blue: 1.0))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 5)
+            
+            HStack(alignment: .top, spacing: 5) {
+                ForEach(0..<columnCount, id: \.self) { col in
+                    let start = col * rowsPerCol
+                    let end = min(descriptors.count, start + rowsPerCol)
+                    if start < end {
+                        VStack(spacing: rowSpacing) {
+                            ForEach(descriptors[start..<end]) { desc in
+                                let val = perCore.indices.contains(desc.id) ? min(max(perCore[desc.id], 0), 1) : 0
+                                coreDetailRow(descriptor: desc, usage: val, fixedHeight: rowHeight)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.bottom, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(HardwareVectorStyle.cardBackground(cornerRadius: 10))
+    }
+    
+    private func coreDetailRow(
+        descriptor: CPUDetailStore.CoreDescriptor,
+        usage: Double,
+        fixedHeight: CGFloat?
+    ) -> some View {
+        let baseColor: Color = descriptor.type == .efficiency ? Self.eCoreColor : Self.pCoreColor
+        let textColor: Color = usage >= 0.90 ? .red : (usage >= 0.75 ? .orange : .white.opacity(0.9))
+        
+        return HStack(spacing: 3) {
+            Text(descriptor.label)
+                .font(.system(size: 8, weight: .bold, design: .rounded))
+                .foregroundStyle(baseColor)
+                .frame(width: 17, alignment: .leading)
+            
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    HardwareVectorRoundedRect(cornerRadius: 2)
+                        .fill(HardwareVectorStyle.fill(.white, opacity: 0.08))
+                    HardwareVectorRoundedRect(cornerRadius: 2)
+                        .fill(
+                            LinearGradient(
+                                colors: [baseColor.opacity(0.75), baseColor],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(usage > 0.005 ? 2.5 : 1.5, geo.size.width * usage))
+                }
+            }
+            .frame(height: 5)
+            
+            Text(String(format: "%2.0f%%", usage * 100))
+                .font(.system(size: 8, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(textColor)
+                .frame(width: 22, alignment: .trailing)
+        }
+        .frame(height: fixedHeight)
+        .frame(maxHeight: fixedHeight == nil ? .infinity : nil)
+        .padding(.horizontal, 4)
+        .background(
+            HardwareVectorRoundedRect(cornerRadius: 4)
+                .fill(HardwareVectorStyle.fill(.white, opacity: 0.04))
+        )
+    }
+    
+    // MARK: - Shared Helpers
+    
+    private func legendDot(color: Color, text: String) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 5, height: 5)
+            Text(text)
+                .font(.system(size: 8))
+                .foregroundStyle(.white.opacity(0.65))
+        }
+    }
+    
+    private func compactInfoRow(dot: Color?, title: String, value: String, valueColor: Color) -> some View {
+        HStack(spacing: 4) {
+            if let dot {
+                Circle().fill(dot).frame(width: 5, height: 5)
+            }
+            Text(title)
+                .font(.system(size: 8.5))
+                .foregroundStyle(.white.opacity(0.65))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
     }
     
     private func copyProcessPID(_ pid: Int) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString("\(pid)", forType: .string)
-        
+        HardwareProcessActions.copyToPasteboard("\(pid)")
         copyFeedbackWorkItem?.cancel()
         withAnimation(.easeInOut(duration: 0.15)) {
             copiedPIDFeedback = true
@@ -684,65 +916,48 @@ struct CPUDetail: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
     
-    private func confirmAndForceQuit(_ proc: CPUDetailStore.ProcessItem) {
-        guard proc.canForceQuit else { return }
-        // Delay slightly so the context menu dismisses cleanly before showing confirmation alert
-        DispatchQueue.main.async {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.icon = proc.icon
-            alert.messageText = "強制結束「\(proc.name)」？"
-            alert.informativeText = "PID: \(proc.pid)\n強制結束程式可能會導致尚未儲存的資料遺失。"
-            
-            let cancelBtn = alert.addButton(withTitle: "取消")
-            cancelBtn.keyEquivalent = "\u{1b}"
-            let forceBtn = alert.addButton(withTitle: "強制結束")
-            forceBtn.hasDestructiveAction = true
-            
-            alert.window.level = .floating
-            NSApp.activate(ignoringOtherApps: true)
-            
-            guard alert.runModal() == .alertSecondButtonReturn else { return }
-            self.executeForceQuit(proc)
-        }
+    private func activeCoreDescriptors(for perCore: [Double]) -> [CPUDetailStore.CoreDescriptor] {
+        guard !perCore.isEmpty else { return store.coreDescriptors }
+        let matched = store.coreDescriptors.filter { perCore.indices.contains($0.id) }
+        if matched.count == perCore.count { return matched }
+        return perCore.indices.map { CPUDetailStore.CoreDescriptor(id: $0, type: .unknown, label: "C\($0 + 1)") }
     }
     
-    private func executeForceQuit(_ proc: CPUDetailStore.ProcessItem) {
-        var terminated = false
-        if let app = NSRunningApplication(processIdentifier: pid_t(proc.pid)) {
-            terminated = app.forceTerminate()
-        }
-        
-        if !terminated {
-            let result = Darwin.kill(pid_t(proc.pid), SIGKILL)
-            if result == 0 || errno == ESRCH {
-                terminated = true
-            } else if errno == EPERM {
-                let errAlert = NSAlert()
-                errAlert.alertStyle = .informational
-                errAlert.icon = proc.icon
-                errAlert.messageText = "無法強制結束「\(proc.name)」"
-                errAlert.informativeText = "此行程（PID: \(proc.pid)）需要系統管理員權限，請改用「活動監視器」處理。"
-                errAlert.addButton(withTitle: "好")
-                errAlert.addButton(withTitle: "開啟活動監視器")
-                errAlert.window.level = .floating
-                NSApp.activate(ignoringOtherApps: true)
-                if errAlert.runModal() == .alertSecondButtonReturn {
-                    PowerMonitor.openActivityMonitor()
-                }
-                return
-            }
-        }
-        
-        if terminated {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                store.refreshProcessesNow()
-            }
-        }
+    private func formattedFrequency(_ freq: CPU_Frequency?) -> String {
+        guard let freq, freq.value > 0 else { return "-- GHz" }
+        return String(format: "%.2f GHz", freq.value / 1000.0)
+    }
+    
+    private func formattedPower(_ watts: Double?) -> String {
+        guard let watts, watts.isFinite else { return "-- W" }
+        return watts >= 100 ? String(format: "%.0f W", watts) : String(format: "%.1f W", watts)
+    }
+    
+    private func formattedUptime(_ seconds: TimeInterval) -> String {
+        let totalMins = Int(max(0, seconds) / 60)
+        let days = totalMins / 1440
+        let hours = (totalMins % 1440) / 60
+        let mins = totalMins % 60
+        if days > 0 { return "\(days)天 \(hours)時" }
+        if hours > 0 { return "\(hours)時 \(mins)分" }
+        return "\(mins)分"
+    }
+    
+    private func powerColor(_ watts: Double?) -> Color {
+        guard let watts else { return .white.opacity(0.6) }
+        if watts >= 25 { return .red }
+        if watts >= 12 { return .orange }
+        return Color(red: 0.45, green: 0.92, blue: 0.65)
+    }
+    
+    private func tempColor(_ temp: Double) -> Color {
+        if temp > 85 { return .red }
+        if temp > 65 { return .orange }
+        return .white
     }
 }
 
-// MARK: - Lightweight Canvas Per-Core Bar Chart
+// MARK: - Pure Vector Per-Core Vertical Bar Chart (No Offscreen Canvas)
 
 private struct CPUPerCoreBarChart: View {
     let descriptors: [CPUDetailStore.CoreDescriptor]
@@ -755,62 +970,47 @@ private struct CPUPerCoreBarChart: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
+            let h = geo.size.height
             let count = descriptors.count
+            let boundary = clusterBoundaryIndex()
+            let spacing: CGFloat = count <= 10 ? 3.5 : (count <= 16 ? 2.5 : 1.5)
             
-            Canvas { context, size in
-                guard count > 0, size.width > 1, size.height > 4 else { return }
-                
-                // Subtle 50% reference line
-                var midLine = Path()
-                midLine.move(to: CGPoint(x: 0, y: size.height * 0.5))
-                midLine.addLine(to: CGPoint(x: size.width, y: size.height * 0.5))
-                context.stroke(
-                    midLine,
-                    with: .color(.white.opacity(0.10)),
-                    style: StrokeStyle(lineWidth: 0.6, dash: [2.5, 2.5])
-                )
-                
-                let layout = computeBarLayout(width: size.width)
-                let cornerRadius = min(3.0, layout.barWidth * 0.4)
-                
-                // Optional subtle separator between E-core and P-core clusters
-                if let sepX = layout.clusterSeparatorX {
-                    var sep = Path()
-                    sep.move(to: CGPoint(x: sepX, y: 2))
-                    sep.addLine(to: CGPoint(x: sepX, y: size.height - 2))
-                    context.stroke(sep, with: .color(.white.opacity(0.14)), lineWidth: 0.7)
+            ZStack(alignment: .bottomLeading) {
+                // 50% dashed reference line
+                Path { p in
+                    p.move(to: CGPoint(x: 0, y: h * 0.5))
+                    p.addLine(to: CGPoint(x: w, y: h * 0.5))
                 }
+                .stroke(Color.white.opacity(0.10), style: StrokeStyle(lineWidth: 0.6, dash: [2.5, 2.5]))
                 
-                for (slot, desc) in descriptors.enumerated() {
-                    let x = layout.xPositions[slot]
-                    let isHovered = (hoveredSlot == slot)
-                    let trackRect = CGRect(x: x, y: 0, width: layout.barWidth, height: size.height)
-                    let trackPath = Path(roundedRect: trackRect, cornerRadius: cornerRadius)
-                    context.fill(trackPath, with: .color(.white.opacity(isHovered ? 0.16 : 0.07)))
-                    
-                    let rawUsage = usagePerCore.indices.contains(desc.id) ? usagePerCore[desc.id] : 0
-                    let clamped = min(max(rawUsage, 0), 1)
-                    let barHeight = max(clamped > 0.005 ? 2.5 : 1.5, size.height * CGFloat(clamped))
-                    let barRect = CGRect(
-                        x: x,
-                        y: size.height - barHeight,
-                        width: layout.barWidth,
-                        height: barHeight
-                    )
-                    let barPath = Path(roundedRect: barRect, cornerRadius: cornerRadius)
-                    
-                    let baseColor: Color = barColor(for: desc.type, usage: clamped)
-                    context.fill(
-                        barPath,
-                        with: .linearGradient(
-                            Gradient(colors: [baseColor, baseColor.opacity(0.55)]),
-                            startPoint: CGPoint(x: x, y: barRect.minY),
-                            endPoint: CGPoint(x: x, y: size.height)
-                        )
-                    )
-                    
-                    if isHovered {
-                        context.stroke(trackPath, with: .color(.white.opacity(0.45)), lineWidth: 0.8)
+                HStack(alignment: .bottom, spacing: spacing) {
+                    ForEach(Array(descriptors.enumerated()), id: \.offset) { slot, desc in
+                        if slot == boundary {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.14))
+                                .frame(width: 0.8, height: max(4, h - 4))
+                                .padding(.horizontal, 0.5)
+                        }
+                        let rawUsage = usagePerCore.indices.contains(desc.id) ? usagePerCore[desc.id] : 0
+                        let clamped = min(max(rawUsage, 0), 1)
+                        let isHovered = (hoveredSlot == slot)
+                        let barCol = barColor(for: desc.type, usage: clamped)
+                        let barH = max(clamped > 0.005 ? 2.5 : 1.5, h * CGFloat(clamped))
+                        
+                        ZStack(alignment: .bottom) {
+                            HardwareVectorRoundedRect(cornerRadius: 2.5)
+                                .fill(HardwareVectorStyle.fill(.white, opacity: isHovered ? 0.18 : 0.07))
+                            HardwareVectorRoundedRect(cornerRadius: 2.5)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [barCol, barCol.opacity(0.55)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .frame(height: barH)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
@@ -822,20 +1022,8 @@ private struct CPUPerCoreBarChart: View {
                         hoveredSlot = nil
                         return
                     }
-                    let layout = computeBarLayout(width: w)
-                    var bestSlot: Int? = nil
-                    var bestDist = CGFloat.greatestFiniteMagnitude
-                    for (slot, x) in layout.xPositions.enumerated() {
-                        let center = x + layout.barWidth * 0.5
-                        let dist = abs(location.x - center)
-                        if dist < bestDist {
-                            bestDist = dist
-                            bestSlot = slot
-                        }
-                    }
-                    if hoveredSlot != bestSlot {
-                        hoveredSlot = bestSlot
-                    }
+                    let slot = min(max(0, Int((location.x / w) * CGFloat(count))), count - 1)
+                    if hoveredSlot != slot { hoveredSlot = slot }
                 case .ended:
                     hoveredSlot = nil
                 }
@@ -843,59 +1031,35 @@ private struct CPUPerCoreBarChart: View {
         }
     }
     
-    private struct BarLayout {
-        let barWidth: CGFloat
-        let xPositions: [CGFloat]
-        let clusterSeparatorX: CGFloat?
-    }
-    
-    private func computeBarLayout(width: CGFloat) -> BarLayout {
-        let count = descriptors.count
-        guard count > 0 else { return BarLayout(barWidth: 0, xPositions: [], clusterSeparatorX: nil) }
-        
-        // Check if there is a clean E -> P cluster boundary
-        var boundaryIndex: Int? = nil
-        for i in 1..<count {
+    private func clusterBoundaryIndex() -> Int? {
+        for i in 1..<descriptors.count {
             if descriptors[i - 1].type == .efficiency && descriptors[i].type == .performance {
-                boundaryIndex = i
-                break
+                return i
             }
         }
-        
-        let spacing: CGFloat = count <= 10 ? 3.5 : (count <= 16 ? 2.5 : 1.5)
-        let extraClusterGap: CGFloat = boundaryIndex != nil ? 4.0 : 0
-        let totalSpacing = spacing * CGFloat(max(0, count - 1)) + extraClusterGap
-        let barWidth = max(2.0, (width - totalSpacing) / CGFloat(count))
-        
-        var positions: [CGFloat] = []
-        positions.reserveCapacity(count)
-        var cursor: CGFloat = 0
-        var separatorX: CGFloat? = nil
-        
-        for i in 0..<count {
-            if i == boundaryIndex {
-                separatorX = cursor + extraClusterGap * 0.5 - spacing * 0.5
-                cursor += extraClusterGap
-            }
-            positions.append(cursor)
-            cursor += barWidth + spacing
-        }
-        
-        return BarLayout(barWidth: barWidth, xPositions: positions, clusterSeparatorX: separatorX)
+        return nil
     }
     
     private func barColor(for type: coreType, usage: Double) -> Color {
         if usage >= 0.90 { return .red }
         if usage >= 0.75 { return .orange }
-        switch type {
-        case .efficiency: return eCoreColor
-        case .performance: return pCoreColor
-        case .unknown: return pCoreColor
-        }
+        return type == .efficiency ? eCoreColor : pCoreColor
     }
 }
 
-// MARK: - Lightweight Canvas Line Chart
+// MARK: - Pure Vector CPU History Line Chart (No Offscreen Canvas)
+
+private enum CPUChartSeries: Sendable {
+    case total
+    case system
+    
+    func value(in sample: CPUDetailStore.Sample) -> Double {
+        switch self {
+        case .total: return sample.total
+        case .system: return sample.system
+        }
+    }
+}
 
 private struct CPULineChart: View {
     let samples: [CPUDetailStore.Sample]
@@ -908,15 +1072,69 @@ private struct CPULineChart: View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
+            let stepX = w / CGFloat(max(1, maxPoints - 1))
+            let startOffset = maxPoints - samples.count
             
             ZStack(alignment: .topLeading) {
-                Canvas { context, size in
-                    drawGrid(in: &context, size: size)
-                    drawSeries(in: &context, size: size)
-                    drawHoverOverlay(in: &context, size: size)
+                Path { path in
+                    for level in [0.0, 0.5, 1.0] {
+                        let y = h * (1.0 - level)
+                        path.move(to: CGPoint(x: 0, y: y))
+                        path.addLine(to: CGPoint(x: w, y: y))
+                    }
+                }
+                .stroke(Color.white.opacity(0.12), style: StrokeStyle(lineWidth: 0.6, dash: [3, 3]))
+                
+                if !samples.isEmpty, w > 1, h > 1 {
+                    CPUSeriesAreaPath(samples: samples, maxPoints: maxPoints, series: .total)
+                        .fill(
+                            LinearGradient(
+                                colors: [totalLineColor.opacity(0.35), totalLineColor.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    CPUSeriesLinePath(samples: samples, maxPoints: maxPoints, series: .total)
+                        .stroke(totalLineColor, style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round))
+                    
+                    CPUSeriesAreaPath(samples: samples, maxPoints: maxPoints, series: .system)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.red.opacity(0.32), Color.red.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    CPUSeriesLinePath(samples: samples, maxPoints: maxPoints, series: .system)
+                        .stroke(Color.red.opacity(0.9), style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
+                    
+                    if let latest = samples.last {
+                        let lastX = CGFloat(startOffset + samples.count - 1) * stepX
+                        let lastY = h * (1.0 - CGFloat(min(max(latest.total, 0), 1)))
+                        Circle()
+                            .fill(totalLineColor.opacity(0.35))
+                            .frame(width: 9, height: 9)
+                            .position(x: lastX, y: lastY)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 4.4, height: 4.4)
+                            .position(x: lastX, y: lastY)
+                    }
+                    
+                    if let idx = hoveredIndex, samples.indices.contains(idx) {
+                        let x = CGFloat(startOffset + idx) * stepX
+                        let y = h * (1.0 - CGFloat(min(max(samples[idx].total, 0), 1)))
+                        Rectangle()
+                            .fill(Color.white.opacity(0.35))
+                            .frame(width: 0.8, height: h)
+                            .position(x: x, y: h * 0.5)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 5.2, height: 5.2)
+                            .position(x: x, y: y)
+                    }
                 }
                 
-                // 極簡刻度標示
                 Text("100%")
                     .font(.system(size: 7, design: .rounded))
                     .foregroundStyle(.white.opacity(0.38))
@@ -935,8 +1153,6 @@ private struct CPULineChart: View {
                         hoveredIndex = nil
                         return
                     }
-                    let stepX = w / CGFloat(max(1, maxPoints - 1))
-                    let startOffset = maxPoints - samples.count
                     let slot = Int((location.x / stepX).rounded())
                     let idx = slot - startOffset
                     if samples.indices.contains(idx) {
@@ -950,118 +1166,53 @@ private struct CPULineChart: View {
             }
         }
     }
+}
+
+private struct CPUSeriesLinePath: Shape {
+    let samples: [CPUDetailStore.Sample]
+    let maxPoints: Int
+    let series: CPUChartSeries
     
-    private func drawGrid(in context: inout GraphicsContext, size: CGSize) {
-        let dashStyle = StrokeStyle(lineWidth: 0.6, dash: [3, 3])
-        for level in [0.0, 0.5, 1.0] {
-            let y = size.height * (1.0 - level)
-            var line = Path()
-            line.move(to: CGPoint(x: 0, y: y))
-            line.addLine(to: CGPoint(x: size.width, y: y))
-            context.stroke(line, with: .color(.white.opacity(level == 0 ? 0.18 : 0.11)), style: dashStyle)
-        }
-    }
-    
-    private func drawSeries(in context: inout GraphicsContext, size: CGSize) {
-        guard !samples.isEmpty, size.width > 1, size.height > 1 else { return }
-        
-        let stepX = size.width / CGFloat(max(1, maxPoints - 1))
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard !samples.isEmpty, rect.width > 1, rect.height > 1 else { return path }
+        let stepX = rect.width / CGFloat(max(1, maxPoints - 1))
         let startOffset = maxPoints - samples.count
-        
-        func pointX(_ i: Int) -> CGFloat {
-            CGFloat(startOffset + i) * stepX
-        }
-        func pointY(_ v: Double) -> CGFloat {
-            let clamped = min(max(v, 0), 1)
-            return size.height * (1.0 - CGFloat(clamped))
-        }
-        
-        var totalLine = Path()
-        var totalArea = Path()
-        var sysLine = Path()
-        var sysArea = Path()
-        
         for (i, s) in samples.enumerated() {
-            let x = pointX(i)
-            let yTotal = pointY(s.total)
-            let ySys = pointY(s.system)
-            
+            let x = CGFloat(startOffset + i) * stepX
+            let v = min(max(series.value(in: s), 0), 1)
+            let y = rect.height * (1.0 - CGFloat(v))
+            if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
+            else { path.addLine(to: CGPoint(x: x, y: y)) }
+        }
+        return path
+    }
+}
+
+private struct CPUSeriesAreaPath: Shape {
+    let samples: [CPUDetailStore.Sample]
+    let maxPoints: Int
+    let series: CPUChartSeries
+    
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard !samples.isEmpty, rect.width > 1, rect.height > 1 else { return path }
+        let stepX = rect.width / CGFloat(max(1, maxPoints - 1))
+        let startOffset = maxPoints - samples.count
+        for (i, s) in samples.enumerated() {
+            let x = CGFloat(startOffset + i) * stepX
+            let v = min(max(series.value(in: s), 0), 1)
+            let y = rect.height * (1.0 - CGFloat(v))
             if i == 0 {
-                totalLine.move(to: CGPoint(x: x, y: yTotal))
-                totalArea.move(to: CGPoint(x: x, y: size.height))
-                totalArea.addLine(to: CGPoint(x: x, y: yTotal))
-                
-                sysLine.move(to: CGPoint(x: x, y: ySys))
-                sysArea.move(to: CGPoint(x: x, y: size.height))
-                sysArea.addLine(to: CGPoint(x: x, y: ySys))
+                path.move(to: CGPoint(x: x, y: rect.height))
+                path.addLine(to: CGPoint(x: x, y: y))
             } else {
-                totalLine.addLine(to: CGPoint(x: x, y: yTotal))
-                totalArea.addLine(to: CGPoint(x: x, y: yTotal))
-                
-                sysLine.addLine(to: CGPoint(x: x, y: ySys))
-                sysArea.addLine(to: CGPoint(x: x, y: ySys))
+                path.addLine(to: CGPoint(x: x, y: y))
             }
         }
-        
-        let lastX = pointX(samples.count - 1)
-        totalArea.addLine(to: CGPoint(x: lastX, y: size.height))
-        totalArea.closeSubpath()
-        sysArea.addLine(to: CGPoint(x: lastX, y: size.height))
-        sysArea.closeSubpath()
-        
-        // 總計面積與折線
-        context.fill(
-            totalArea,
-            with: .linearGradient(
-                Gradient(colors: [totalLineColor.opacity(0.35), totalLineColor.opacity(0.02)]),
-                startPoint: .zero,
-                endPoint: CGPoint(x: 0, y: size.height)
-            )
-        )
-        context.stroke(
-            totalLine,
-            with: .color(totalLineColor),
-            style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round)
-        )
-        
-        // 系統面積與折線
-        context.fill(
-            sysArea,
-            with: .linearGradient(
-                Gradient(colors: [Color.red.opacity(0.32), Color.red.opacity(0.02)]),
-                startPoint: .zero,
-                endPoint: CGPoint(x: 0, y: size.height)
-            )
-        )
-        context.stroke(
-            sysLine,
-            with: .color(.red.opacity(0.9)),
-            style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round)
-        )
-        
-        // 最新點光點
-        if let latest = samples.last {
-            let dotCenter = CGPoint(x: lastX, y: pointY(latest.total))
-            let glowRect = CGRect(x: dotCenter.x - 4.5, y: dotCenter.y - 4.5, width: 9, height: 9)
-            context.fill(Path(ellipseIn: glowRect), with: .color(totalLineColor.opacity(0.35)))
-            let dotRect = CGRect(x: dotCenter.x - 2.2, y: dotCenter.y - 2.2, width: 4.4, height: 4.4)
-            context.fill(Path(ellipseIn: dotRect), with: .color(.white))
-        }
-    }
-    
-    private func drawHoverOverlay(in context: inout GraphicsContext, size: CGSize) {
-        guard let idx = hoveredIndex, samples.indices.contains(idx) else { return }
-        let stepX = size.width / CGFloat(max(1, maxPoints - 1))
-        let startOffset = maxPoints - samples.count
-        let x = CGFloat(startOffset + idx) * stepX
-        let y = size.height * (1.0 - CGFloat(min(max(samples[idx].total, 0), 1)))
-        
-        var vLine = Path()
-        vLine.move(to: CGPoint(x: x, y: 0))
-        vLine.addLine(to: CGPoint(x: x, y: size.height))
-        context.stroke(vLine, with: .color(.white.opacity(0.35)), lineWidth: 0.8)
-        
-        let dotRect = CGRect(x: x - 2.6, y: y - 2.6, width: 5.2, height: 5.2)
-        context.fill(Path(ellipseIn: dotRect), with: .color(.white))
+        let lastX = CGFloat(startOffset + samples.count - 1) * stepX
+        path.addLine(to: CGPoint(x: lastX, y: rect.height))
+        path.closeSubpath()
+        return path
     }
 }

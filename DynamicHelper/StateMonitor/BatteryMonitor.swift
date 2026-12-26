@@ -85,10 +85,7 @@ class BatteryMonitor {
                 
                 self.usage.currentCapacity = self.getIntValue("AppleRawCurrentCapacity" as CFString) ?? 0
                 self.usage.designedCapacity = self.getIntValue("DesignCapacity" as CFString) ?? 1
-                self.usage.maxCapacity = self.getIntValue((isARM ? "AppleRawMaxCapacity" : "MaxCapacity") as CFString) ?? 1
-                if !isARM {
-                    self.usage.state = list[kIOPSBatteryHealthKey] as? String
-                }
+                self.usage.maxCapacity = self.getIntValue("AppleRawMaxCapacity" as CFString) ?? 1
                 if self.usage.designedCapacity > 0 {
                     self.usage.health = Int((Double(100 * self.usage.maxCapacity) / Double(self.usage.designedCapacity)).rounded(.toNearestOrEven))
                 }

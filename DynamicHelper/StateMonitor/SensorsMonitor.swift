@@ -154,12 +154,10 @@ class SensorsReader{
             return true
         })
         
-        #if arch(arm64)
         if self.HIDState {
             results += self.initHIDSensors()
         }
         results += self.initIOSensors()
-        #endif
         results += self.initCalculatedSensors(results)
         
         return results
@@ -200,7 +198,6 @@ class SensorsReader{
             gpuCount += 1
         }
         
-        #if arch(arm64)
         if self.HIDState {
             for typ in SensorsReader.HIDtypes {
                 let (page, usage, type) = self.m1Preset(type: typ)
@@ -251,7 +248,6 @@ class SensorsReader{
             if let idx = self.sensorIndexByKey["RAM Power"], idx < sensors.count { sensors[idx].value = ram }
             if let idx = self.sensorIndexByKey["PCI Power"], idx < sensors.count { sensors[idx].value = pci }
         }
-        #endif
         
         if cpuCount > 0 {
             if let idx = self.sensorIndexByKey["Average CPU"], idx < sensors.count {
@@ -304,12 +300,10 @@ class SensorsReader{
         var cpuSensors = sensors.filter({ $0.group == .CPU && $0.type == .temperature && $0.average }).map{ $0.value }
         var gpuSensors = sensors.filter({ $0.group == .GPU && $0.type == .temperature && $0.average }).map{ $0.value }
         
-        #if arch(arm64)
         if self.HIDState {
             cpuSensors += sensors.filter({ $0.key.hasPrefix("pACC MTR Temp") || $0.key.hasPrefix("eACC MTR Temp") }).map{ $0.value }
             gpuSensors += sensors.filter({ $0.key.hasPrefix("GPU MTR Temp") }).map{ $0.value }
         }
-        #endif
         
         
         if !cpuSensors.isEmpty {

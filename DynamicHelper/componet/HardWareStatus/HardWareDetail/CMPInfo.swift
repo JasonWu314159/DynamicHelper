@@ -69,9 +69,17 @@ struct CMPInfo: View {
                 .foregroundStyle(.white.opacity(0.9))
             Spacer()
             let info = SystemInfo.info
+            let coreBreakdown: String = {
+                if let s = info.cpu?.sCores, s > 0 {
+                    let p = info.cpu?.pCores ?? 0
+                    let e = info.cpu?.eCores ?? 0
+                    return p > 0 ? "\(s)超級,\(p)效能,\(e)節能" : "\(s)超級,\(e)節能"
+                }
+                return "\(info.cpu?.pCores ?? 0)效能,\(info.cpu?.eCores ?? 0)節能"
+            }()
             MetricTile(
                 title: "處理器",
-                value: "\(info.cpu?.name ?? "")\n\(info.cpu?.physicalCores ?? 0)核心,\(info.cpu?.logicalCores ?? 0)執行緒\n\(info.cpu?.pCores ?? 0)效能,\(info.cpu?.eCores ?? 0)節能",
+                value: "\(info.cpu?.name ?? "")\n\(info.cpu?.physicalCores ?? 0)核心,\(info.cpu?.logicalCores ?? 0)執行緒\n\(coreBreakdown)",
                 color: .white
             )
             .frame(minHeight: 45)

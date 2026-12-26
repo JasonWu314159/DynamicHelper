@@ -159,19 +159,19 @@ class RAMStateMonitor {
     }
 }
 
-public class RAMProcessReader{
+public class RAMProcessReader {
     static let shared = RAMProcessReader()
     
     private let title: String = "RAM"
+    private let lock = NSLock()
     
     private var numberOfProcesses: Int {
-        get {
-            return 8
-        }
+        get { 8 }
     }
     
-    
     public func read() -> [TopProcess] {
+        lock.lock()
+        defer { lock.unlock() }
         if self.numberOfProcesses == 0 {
             return []
         }
@@ -203,61 +203,54 @@ public class RAMProcessReader{
         task.waitUntilExit()
         let output = String(data: outputData, encoding: .utf8)
         _ = String(data: errorData, encoding: .utf8)
-        guard let output, !output.isEmpty else { return []}
+        guard let output, !output.isEmpty else { return [] }
         
         var processes: [TopProcess] = []
+        processes.reserveCapacity(self.numberOfProcesses)
         output.enumerateLines { (line, _) in
             if line.matches("^\\d+\\** +.* +\\d+[A-Z]*\\+?\\-? *$") {
                 processes.append(RAMProcessReader.parseProcess(line))
             }
         }
         
-        print(processes)
         return processes
     }
     
     static public func parseProcess(_ raw: String) -> TopProcess {
-        var str = raw.trimmingCharacters(in: .whitespaces)
-        let pidString = str.find(pattern: "^\\d+")
-        
-        if let range = str.range(of: pidString) {
-            str = str.replacingCharacters(in: range, with: "")
+        let str = raw.trimmingCharacters(in: .whitespaces)
+        var parts = str.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard parts.count >= 3 else {
+            return TopProcess(pid: 0, name: str, usage: 0)
         }
         
-        var arr = str.split(separator: " ")
-        if arr.first == "*" {
-            arr.removeFirst()
+        let pidToken = parts.removeFirst()
+        let pid = Int(pidToken.filter("0123456789".contains)) ?? 0
+        if parts.first == "*" {
+            parts.removeFirst()
         }
+        let memToken = parts.removeLast()
+        let command = parts.joined(separator: " ").trimmingCharacters(in: .whitespaces)
         
-        var usageString = str.suffix(6)
-        if let lastElement = arr.last {
-            usageString = lastElement
-            arr.removeLast()
-        }
-        
-        var command = arr.joined(separator: " ")
-            .replacingOccurrences(of: pidString, with: "")
-            .trimmingCharacters(in: .whitespaces)
-        
-        command = command.removedRegexMatches(pattern: " (\\+|\\-)*$", replaceWith: "")
-        
-        let pid = Int(pidString.filter("01234567890.".contains)) ?? 0
-        var usage = Double(usageString.filter("01234567890.".contains)) ?? 0
-        if usageString.last == "G" {
-            usage *= 1024 // apply gigabyte multiplier
-        } else if usageString.last == "K" {
-            usage /= 1024 // apply kilobyte divider
-        } else if usageString.last == "M" && usageString.count == 5 {
-            usage /= 1024
-            usage *= 1000
+        // Strip trailing +/- delta markers from top mem column (e.g. "1420M+", "2G-")
+        let cleanedMem = memToken.trimmingCharacters(in: CharacterSet(charactersIn: "+-"))
+        let numericVal = Double(cleanedMem.filter("0123456789.".contains)) ?? 0
+        let bytes: Double
+        if cleanedMem.hasSuffix("G") {
+            bytes = numericVal * 1_073_741_824.0
+        } else if cleanedMem.hasSuffix("M") {
+            bytes = numericVal * 1_048_576.0
+        } else if cleanedMem.hasSuffix("K") {
+            bytes = numericVal * 1_024.0
+        } else {
+            bytes = numericVal
         }
         
         var name: String = command
-        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName {
+        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let n = app.localizedName, !n.isEmpty {
             name = n
         }
         
-        return TopProcess(pid: pid, name: name, usage: usage * Double(1000 * 1000))
+        return TopProcess(pid: pid, name: name, usage: bytes)
     }
 }
 

@@ -17,6 +17,7 @@ class IslandTypeManager: ObservableObject {
     static let StandardSizeLevel:Int = 10
     enum IslandType:String, Codable{
         case hide
+        case onCountdown
         case onLogin
         case onMusicPlaying
         case onMusicChanging
@@ -39,13 +40,15 @@ class IslandTypeManager: ObservableObject {
             case .onCharge, .onCopy: return IslandTypeManager.StandardSizeLevel - 1
             case .exten, .Drop, .Clock, .Hardware, .Music: return IslandTypeManager.StandardSizeLevel
             case .ForceFocus: return IslandTypeManager.StandardSizeLevel + 1
-            default: return IslandTypeManager.StandardSizeLevel - 5
+            case .onCountdown: return IslandTypeManager.StandardSizeLevel - 5
+            case .hide: return IslandTypeManager.StandardSizeLevel - 6
             }
         }
     }
     
     static private let WindowSize:[IslandType:(width:CGFloat,height:CGFloat,downRadius:CGFloat,upRadius:CGFloat)] = [
         .hide:(width:0,height:0,downRadius:11,upRadius:6),
+        .onCountdown:(width:156,height:1,downRadius:13,upRadius:8),
         .onMusicPlaying:(width:70,height:2,downRadius:13,upRadius:8),
         .onMusicChanging:(width:70,height:20,downRadius:13,upRadius:8),
         .onLogin:(width:70,height:1,downRadius:13,upRadius:8),
@@ -78,6 +81,7 @@ class IslandTypeManager: ObservableObject {
     private var islandViewChangeQueue:[outsideChangeInfo] = []
     
     static var NotchHeight:CGFloat {
+        if usesFloatingCapsule { return 32 }
         let screen = ScreenMonitor.getNowScreen()
         let safeAreaInsets = screen.safeAreaInsets
         return hasNotch ? safeAreaInsets.top : 32
@@ -93,6 +97,21 @@ class IslandTypeManager: ObservableObject {
         return safeAreaInsets.top > 0
     }
 
+    // Hardware detection stays independent of the user-selected appearance.
+    static var usesFloatingCapsule: Bool {
+        IslandAppearance.isFloating(hasNotch: hasNotch)
+    }
+
+    static var hasObstructedCenter: Bool {
+        hasNotch && !usesFloatingCapsule
+    }
+
+    // On an actual notched display a detached shape must sit below the cutout.
+    static var windowTopInset: CGFloat {
+        guard usesFloatingCapsule else { return 0 }
+        return ScreenMonitor.getNowScreen().safeAreaInsets.top + 4
+    }
+
     static let EdgeToTop:CGFloat = 0
     
     static func isIslandTypeToSmall(from:IslandType,to:IslandType) -> Bool{
@@ -104,6 +123,7 @@ class IslandTypeManager: ObservableObject {
     }
     
     static func getWindowSize(_ windowType:IslandType) -> CGSize {
+        if usesFloatingCapsule { return IslandAppearance.floatingSize(for: windowType) }
         var w:CGFloat = self.WindowSize[windowType]?.width ?? 0
         var h:CGFloat = WindowSize[windowType]?.height ?? 0
         if(!hasNotch && windowType == .hide){h=1;w=ScreenMonitor.getNowScreen().frame.width}
@@ -123,6 +143,12 @@ class IslandTypeManager: ObservableObject {
     }
     
     static func getWindowRadius(_ windowType:IslandType) -> (down:CGFloat, up:CGFloat) {
+        if usesFloatingCapsule {
+            let size = IslandAppearance.floatingSize(for: windowType)
+            let expanded = windowType.level >= StandardSizeLevel
+            return (down: min(size.height / 2, expanded ? 24 : 20),
+                    up: expanded ? 20 : 8)
+        }
         var down:CGFloat = WindowSize[windowType]?.downRadius ?? 0
         var up:CGFloat = WindowSize[windowType]?.upRadius ?? 0
         if(!hasNotch && windowType == .hide){down=1;up=0}

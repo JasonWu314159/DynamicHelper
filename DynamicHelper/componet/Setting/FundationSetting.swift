@@ -10,6 +10,7 @@ import LaunchAtLogin
 
 
 struct FundationSetting: View {
+    @AppStorage(IslandAppearance.storageKey) private var appearance = IslandAppearance.defaultStyle.rawValue
     @State private var homeViewType: IslandTypeManager.IslandType = IslandTypeManager.shared.defaultWindowType
     @State private var SelectWindowPos: Int = defaultWindowPos
     @State private var screens: [ScreenInfo] = getAllScreenInfo()
@@ -24,6 +25,7 @@ struct FundationSetting: View {
                     Text("檔案").tag(IslandTypeManager.IslandType.Drop)
                     Text("硬體狀態").tag(IslandTypeManager.IslandType.Hardware)
                     Text("音樂播放器").tag(IslandTypeManager.IslandType.Music)
+                    Text("時鐘與行事曆").tag(IslandTypeManager.IslandType.Clock)
                 }.onAppear {
                     homeViewType = IslandTypeManager.shared.defaultWindowType
                 }
@@ -35,6 +37,19 @@ struct FundationSetting: View {
                     saveSettings()
                 }
                 .frame(width: 150)
+            }
+            HStack {
+                Text("瀏海外觀")
+                Spacer()
+                Picker("", selection: $appearance) {
+                    ForEach(IslandAppearance.allCases) { style in
+                        Text(style.title).tag(style.rawValue)
+                    }
+                }
+                .frame(width: 150)
+                .onChange(of: appearance) { _, _ in
+                    IslandTypeManager.shared.OutsideChangeIslandType(to: .hide, Animate: false, EnforceChange: true)
+                }
             }
             HStack {
                 Text("視窗位置")

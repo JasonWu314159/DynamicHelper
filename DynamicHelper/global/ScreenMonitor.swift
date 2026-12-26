@@ -58,7 +58,7 @@ class ScreenMonitor {
         let frame = NSRect(
             origin: NSPoint(
                 x: screen.frame.origin.x + screen.frame.size.width / 2 - size.width / 2,
-                y: screen.frame.origin.y + screen.frame.size.height - size.height + IslandTypeManager.EdgeToTop
+                y: screen.frame.origin.y + screen.frame.size.height - size.height + IslandTypeManager.EdgeToTop - IslandTypeManager.windowTopInset
             ),
             size: size
         )

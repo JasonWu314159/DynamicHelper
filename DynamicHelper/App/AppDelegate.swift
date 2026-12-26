@@ -53,7 +53,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let windowHeight: CGFloat = contentSize.height
         
         let rect = NSRect(x: targetScreen.frame.origin.x + (screenWidth - windowWidth) / 2,
-                          y: targetScreen.frame.origin.y + targetScreen.frame.height - windowHeight + IslandTypeManager.EdgeToTop,
+                          y: targetScreen.frame.origin.y + targetScreen.frame.height - windowHeight + IslandTypeManager.EdgeToTop - IslandTypeManager.windowTopInset,
                           width: windowWidth,
                           height: windowHeight)
         

@@ -7,11 +7,13 @@
 
 import SwiftUI
 import AppKit
+import Combine
 
 struct IslandView: View {
     @ObservedObject var island = IslandTypeManager.shared
     @ObservedObject private var musicMonitor = MusicPlaybackMonitor.shared
     @ObservedObject private var frontAppMonitor = FrontAppMonitor.shared
+    private let countdown = ClockCountdownStore.shared
     @State private var dummyState = false
     @ObservedObject var hoverState: HoverState
     var appDelegate: AppDelegate
@@ -35,6 +37,7 @@ struct IslandView: View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
                 let effectiveShadowHidden = (pendingTargetType ?? island.getNowIslandType()) == .hide
+                let floating = IslandTypeManager.usesFloatingCapsule
                 RoundedRectangle(cornerRadius: windowDownRadius)
                     .fill(Color.black.opacity(effectiveShadowHidden ? 0.3 : 0.7))
                     .blur(radius: windowUpRadius/2) // 模糊模擬陰影散射
@@ -45,7 +48,16 @@ struct IslandView: View {
                     HStack{
                         switch island.getNowIslandType() {
                         case .hide:
-                            EmptyView()
+                            if floating {
+                                Capsule()
+                                    .fill(.white.opacity(0.28))
+                                    .frame(width: 16, height: 2.5)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                EmptyView()
+                            }
+                        case .onCountdown:
+                            ClockCountdownCompactView()
                         case .onLogin:
                             LoginAnimation()
                         case .onMusicPlaying,.onMusicChanging:
@@ -55,15 +67,13 @@ struct IslandView: View {
                                 MenuView(appDelegate: appDelegate).id(island.NowType)
                                 HStack{
                                     MusicView()
-                                    VStack{
-#if DEBUG
-                                        Spacer()
-                                        Text("In Debug mode\nLaunch by Xcode")
-                                            .foregroundStyle(.white)
-#endif
-                                        Spacer()
+                                    VStack(spacing: 6) {
+                                        SmartAssistantCard()
                                         CopyBookScroller()
                                     }
+                                    .frame(maxHeight: .infinity, alignment: .bottom)
+                                    .padding(.top, -4)
+                                    .padding(.bottom, 8)
                                     ClockView()
                                 }.frame(maxHeight:.infinity)
                             }.padding(.vertical,5)
@@ -103,10 +113,8 @@ struct IslandView: View {
                         case .Clock:
                             VStack{
                                 MenuView(appDelegate: appDelegate)
-                                HStack{
-                                    ClockView()
-                                    Spacer()
-                                }.padding(.horizontal).frame(maxHeight:.infinity)
+                                ClockDashboardView()
+                                    .frame(maxHeight: .infinity)
                             }.padding(.vertical,5)
                         case .Hardware:
                             VStack(spacing:0){
@@ -127,7 +135,8 @@ struct IslandView: View {
                 .padding(.horizontal, windowUpRadius)
                 .frame(width: windowWidth, height: windowHeight+IslandTypeManager.EdgeToTop)
                 .background(.black)
-                .clipShape(TopRounded(Radius: (down:windowDownRadius, up:windowUpRadius)))
+                .clipShape(IslandSurfaceShape(downRadius: windowDownRadius, upRadius: windowUpRadius,
+                                              floating: floating))
                 .onAppear(){
                     island.refreshIsland()
                     evaluateBackgroundModes()
@@ -161,6 +170,12 @@ struct IslandView: View {
                 }
                 .onChange(of: musicMonitor.isPlaying) { _, _ in
                     evaluateBackgroundModes()
+                }
+                .onReceive(countdown.$phase.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
+                    evaluateBackgroundModes()
+                }
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                    countdown.reconcileDeadline()
                 }
                 .onChange(of: island.isTypeChanging) { _, changing in
                     if !changing {
@@ -230,10 +245,11 @@ struct IslandView: View {
     }
     
     private func resolveEffectiveType(_ rawType: IslandTypeManager.IslandType) -> IslandTypeManager.IslandType {
-        var resolved = rawType
+        var resolved = rawType == .onCountdown ? .hide : rawType
         if resolved == .hide && RemoteInputInterceptor.shared.isControling { resolved = .RemoteControl }
         if resolved == .hide && frontAppMonitor.isFrontAppGame { resolved = .gameMode }
         if resolved == .hide && musicMonitor.isPlaying { resolved = .onMusicPlaying }
+        if resolved == .hide && countdown.isRunning { resolved = .onCountdown }
         return resolved
     }
     
@@ -256,7 +272,8 @@ struct IslandView: View {
         let LastTypeSize = IslandTypeManager.getWindowSize(effectiveCurrentType)
         let NewTypeSize = IslandTypeManager.getWindowSize(type)
         let NewTypeRadius = IslandTypeManager.getWindowRadius(type)
-        if !hasnotch && effectiveCurrentType == .hide { windowWidth = 190; windowHeight = 1 }
+        let floating = IslandTypeManager.usesFloatingCapsule
+        if !floating && !hasnotch && effectiveCurrentType == .hide { windowWidth = 190; windowHeight = 1 }
         
         let isToSmall = IslandTypeManager.isIslandTypeToSmall(from: effectiveCurrentType, to: type)
         let isToBig = IslandTypeManager.isIslandTypeToBig(from: effectiveCurrentType, to: type)
@@ -274,7 +291,7 @@ struct IslandView: View {
         }
         
         withAnimation(.spring(response: animateTime, dampingFraction: isToBig ? 0.5 : 0.75)) {
-            if !hasnotch && type == .hide { windowWidth = 10 }
+            if !floating && !hasnotch && type == .hide { windowWidth = 10 }
             else { windowWidth = NewTypeSize.width }
             windowHeight = NewTypeSize.height
             windowUpRadius = NewTypeRadius.up
@@ -310,6 +327,11 @@ struct IslandView: View {
             withTransaction(tx) {
                 windowPosX = finalSize.width / 2
                 windowWidth = finalSize.width
+                windowHeight = finalSize.height
+                let radius = IslandTypeManager.getWindowRadius(finalType)
+                windowUpRadius = radius.up
+                windowDownRadius = radius.down
+                windowPosY = finalSize.height / 2 + radius.up / 2
             }
             if isToSmall && isAnimated && finalType != .hide {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -328,12 +350,7 @@ struct IslandView: View {
     }
     
     func onHoverEvent(_ hovering: Bool? = nil) {
-        let mouseLocation = NSEvent.mouseLocation
-        let screen = ScreenMonitor.getNowScreen()
-        let localPoint = CGPoint(
-            x: mouseLocation.x - screen.frame.origin.x - screen.frame.width / 2 + windowWidth / 2,
-            y: screen.frame.height - mouseLocation.y + screen.frame.origin.y
-        )
+        let localPoint = pointerInIsland()
         let WindowRect = NSRect(
             origin: NSPoint(x: -1, y: -1),
             size: CGSize(width: windowWidth, height: windowHeight + 1)
@@ -353,12 +370,21 @@ struct IslandView: View {
         }
     }
     
+    private func pointerInIsland() -> CGPoint {
+        let mouse = NSEvent.mouseLocation
+        let screen = ScreenMonitor.getNowScreen()
+        let top = IslandTypeManager.usesFloatingCapsule
+            ? IslandTypeManager.windowTopInset + windowUpRadius / 2 : 0
+        return CGPoint(x: mouse.x - screen.frame.midX + windowWidth / 2,
+                       y: screen.frame.maxY - mouse.y - top)
+    }
+
     func onDraggerEvent(_ hovering:Bool? = nil){
         let WindowRect = NSRect(
             origin: NSPoint(x: -1,y: -1),
             size: CGSize(width: windowWidth, height: windowHeight)
         )        
-        let h = WindowRect.contains(getMousePoint())
+        let h = WindowRect.contains(pointerInIsland())
         island.OutsideChangeIslandType(to: h ? .Drop : .hide)
     }
     
@@ -366,6 +392,18 @@ struct IslandView: View {
         if island.isTypeChanging { return }
         MonitorIsPlayingGame()
         MonitorIsMusicPlaying()
+        MonitorCountdown()
+    }
+
+    // Only transition between ordinary hidden and countdown modes here.
+    // Higher-priority modes keep their existing lifetimes and return through .hide.
+    private func MonitorCountdown() {
+        let current = island.getNowIslandType()
+        if current == .hide && countdown.isRunning {
+            island.OutsideChangeIslandType(to: .hide)
+        } else if current == .onCountdown && !countdown.isRunning {
+            island.OutsideChangeIslandType(to: .hide)
+        }
     }
     
     func MonitorIsPlayingGame() {

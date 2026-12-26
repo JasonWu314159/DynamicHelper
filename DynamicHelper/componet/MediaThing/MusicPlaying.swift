@@ -31,7 +31,7 @@ struct MusicPlaying: View {
                 .scaledToFit()
                 .cornerRadius(5)
                 .padding(5)
-                if !IslandTypeManager.hasNotch{
+                if !IslandTypeManager.hasObstructedCenter{
                     MarqueeText(text: monitor.trackName, speed: 20, font: .system(size: TextSize), shouldMask: true)
                     .padding(.vertical,1)
                     .padding(.horizontal,1)

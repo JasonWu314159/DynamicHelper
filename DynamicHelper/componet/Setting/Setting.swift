@@ -47,6 +47,9 @@ struct SettingsView: View {
                 NavigationLink(value: "CopyBook"){
                     Label("剪貼簿", systemImage: "document.on.clipboard")
                 }
+                NavigationLink(value: "SmartAssistant") {
+                    Label("Smart Assistant", systemImage: "sparkles")
+                }
             }
             .listStyle(SidebarListStyle())
             .toolbar(removing: .sidebarToggle)
@@ -58,6 +61,8 @@ struct SettingsView: View {
                     FundationSetting()
                 case "CopyBook":
                     CopyBookSetting()
+                case "SmartAssistant":
+                    SmartAssistantSettings()
                 default:
                     FundationSetting()
                 }

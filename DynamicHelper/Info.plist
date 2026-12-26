@@ -4,5 +4,13 @@
 <dict>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>用於即時分析系統音訊頻譜並顯示於動態劉海</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>在時鐘分頁顯示你的行事曆與即將到來的行程；本功能不修改行事曆資料。</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>在時鐘分頁顯示未完成的提醒事項；本功能不修改提醒事項。</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>用於在時鐘分頁顯示行事曆。</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>用於在時鐘分頁顯示提醒事項。</string>
 </dict>
 </plist>

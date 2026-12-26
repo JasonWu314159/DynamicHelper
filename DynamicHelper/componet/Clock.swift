@@ -64,6 +64,9 @@ struct ClockView: View {
                     openClockApp()
                     return
                 }
+                if IslandTypeManager.shared.checkNowIslandTypeIs(.exten) {
+                    IslandTypeManager.shared.OutsideChangeIslandType(to: .Clock, Animate: true)
+                }
             }
             
         }

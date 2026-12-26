@@ -42,7 +42,7 @@ class ViewSpace: ObservableObject {
 func getMousePoint() -> CGPoint {
     var mousePosition = NSEvent.mouseLocation
     let screen = ScreenMonitor.getNowScreen()
-    mousePosition.y = screen.frame.height - mousePosition.y + screen.frame.origin.y
+    mousePosition.y = screen.frame.height - mousePosition.y + screen.frame.origin.y - IslandTypeManager.windowTopInset
     mousePosition.x = mousePosition.x - screen.frame.width/2 + IslandTypeManager.shared.getNowWindowSize().width/2 - screen.frame.origin.x
 //    print(mousePosition)
     return mousePosition

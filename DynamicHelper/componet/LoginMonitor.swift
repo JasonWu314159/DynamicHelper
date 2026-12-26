@@ -69,7 +69,8 @@ extension AppDelegate {
             object: nil,
             queue: .main
         ) { _ in
-            if IslandTypeManager.shared.getNowIslandType() == .hide {
+            if InteractionPreferences.enabled(InteractionPreferences.unlockAnimation),
+               IslandTypeManager.shared.getNowIslandType() == .hide {
                 IslandTypeManager.shared.OutsideChangeIslandType(to: .onLogin)
             }
         }

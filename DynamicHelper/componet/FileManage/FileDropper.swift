@@ -135,8 +135,13 @@ struct FileInfoView: View  {
                 if NSEvent.modifierFlags.contains(.command) {
                     let targetStorageURL = f.storageURL
                     storedFiles.Files.removeAll { $0 == file }
-                    DispatchQueue.global(qos: .utility).async {
-                        try? FileManager.default.removeItem(at: targetStorageURL)
+                    // An imported remote file is itself the provider source.
+                    // Keep its bytes until the shelf is cleaned, since the
+                    // destination can request its representation asynchronously.
+                    if f.RealUrl.standardizedFileURL != targetStorageURL.standardizedFileURL {
+                        DispatchQueue.global(qos: .utility).async {
+                            try? FileManager.default.removeItem(at: targetStorageURL)
+                        }
                     }
                 }
                 return provider

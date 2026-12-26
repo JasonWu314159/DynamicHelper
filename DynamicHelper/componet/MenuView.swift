@@ -10,6 +10,10 @@ import SwiftUI
 struct MenuView: View {
     @ObservedObject private var island = IslandTypeManager.shared
     
+    @AppStorage(InteractionPreferences.volumeButton) private var showVolume = true
+    @AppStorage(InteractionPreferences.remoteButton) private var showRemote = true
+    @AppStorage(InteractionPreferences.batteryIndicator) private var showBattery = true
+
     var appDelegate: AppDelegate
     
     var body: some View {
@@ -23,19 +27,23 @@ struct MenuView: View {
                     onTap: {FolderItemButtonAction()}
                 )
                 .frame(width: IslandTypeManager.NotchHeight , height: IslandTypeManager.NotchHeight)
-                SoundController()
-                    .frame(minWidth: IslandTypeManager.NotchHeight , maxHeight: IslandTypeManager.NotchHeight)
+                if showVolume {
+                    SoundController()
+                        .frame(minWidth: IslandTypeManager.NotchHeight, maxHeight: IslandTypeManager.NotchHeight)
+                }
                 
                 Spacer()
-                MenuItemButton(systemName: "desktopcomputer.and.macbook",onTap: {appDelegate.showRemoteControlChooseWindow()}, width: 35)
-                    .frame(width: IslandTypeManager.NotchHeight*1.1 , height: IslandTypeManager.NotchHeight)
+                if showRemote {
+                    MenuItemButton(systemName: "desktopcomputer.and.macbook",onTap: {appDelegate.showRemoteControlChooseWindow()}, width: 35)
+                        .frame(width: IslandTypeManager.NotchHeight*1.1, height: IslandTypeManager.NotchHeight)
+                }
                 
                 MenuItemButton(
                     systemName: island.isLock ? "lock.fill" : "lock.open.fill",
                     onTap: {island.isLock = !island.isLock}
                 )
                 .frame(width: IslandTypeManager.NotchHeight , height: IslandTypeManager.NotchHeight)
-                BatteryView()
+                if showBattery { BatteryView() }
                     
             }.frame(height: IslandTypeManager.NotchHeight*1.2,alignment: .center)
 

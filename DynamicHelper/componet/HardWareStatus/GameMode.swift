@@ -9,6 +9,7 @@ import SwiftUI
 
 
 struct GameModeHardwareInfoView: View {
+    @AppStorage(InteractionPreferences.gameInterval) private var refreshInterval = 1.0
     @State private var timer: Timer?
     @State private var cpuLoad: CPU_Load = CPU_Load()
     @State private var ramLoad: RAM_Usage?
@@ -39,6 +40,9 @@ struct GameModeHardwareInfoView: View {
         .onAppear{
             startMonitoring()
         }
+        .onChange(of: refreshInterval) { _, _ in
+            if timer != nil { startMonitoring() }
+        }
         .onDisappear(){
             stopMonitoring()
         }
@@ -55,7 +59,7 @@ struct GameModeHardwareInfoView: View {
     func startMonitoring() {
         stopMonitoring()
         UpdateHardwareInfo()
-        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        let t = Timer.scheduledTimer(withTimeInterval: InteractionPreferences.refreshInterval, repeats: true) { _ in
             if !IslandTypeManager.shared.checkNowIslandTypeIs(.gameMode) {
                 stopMonitoring()
                 return

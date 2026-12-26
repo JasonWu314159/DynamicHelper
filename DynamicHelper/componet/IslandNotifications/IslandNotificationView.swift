@@ -1,0 +1,205 @@
+// A compact notification preview that avoids the physical camera cutout.
+import SwiftUI
+import AppKit
+
+struct IslandNotificationView: View {
+    let notification: IslandNotification
+
+    private func symbol(for url: URL?) -> some View {
+        Group {
+            if let url {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                // A remote-only app may have no local bundle/icon.
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(Color.white.opacity(0.13))
+                    .overlay {
+                        Image(systemName: "bell.fill")
+                            .font(.system(size: 25, weight: .medium))
+                            .foregroundStyle(.white)
+                    }
+            }
+        }
+        .frame(width: 60, height: 60)
+        .accessibilityHidden(true)
+    }
+
+    private func source(for identity: IslandNotificationAppIdentity) -> some View {
+        VStack(spacing: 0) {
+            symbol(for: identity.url)
+            Text(identity.name)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white.opacity(0.70))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(width: 80)
+    }
+
+    private var preview: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(notification.title ?? "新通知")
+                .font(.system(size: 18, weight: .semibold))
+                .lineLimit(1)
+            if let body = notification.body {
+                Text(body)
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        let identity = IslandNotificationAppIdentity.resolve(notification)
+        let obstructed = IslandTypeManager.hasObstructedCenter
+        let notchHeight = IslandTypeManager.NotchHeight
+        HStack(alignment: obstructed ? .top : .center, spacing: 11) {
+            // The icon is always in the unobstructed left wing, so it can
+            // extend upward while the text begins underneath the camera.
+            source(for: identity)
+                .padding(.top, obstructed ? max(0, notchHeight - 25) : 0)
+            preview
+                .frame(maxHeight: .infinity, alignment: .leading)
+                .padding(.top, obstructed ? notchHeight : 0)
+                .padding(.bottom, 5)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, obstructed ? 0 : 5)
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: obstructed ? .topLeading : .leading)
+    }
+}
+
+struct IslandNotificationSettings: View {
+    @ObservedObject private var monitor = IslandNotificationMonitor.shared
+    @AppStorage(IslandNotificationMonitor.enabledKey) private var enabled = false
+    @AppStorage(IslandNotificationMonitor.previewKey) private var preview = false
+    @AppStorage(IslandNotificationMonitor.durationKey) private var duration = 4
+    @AppStorage(IslandNotificationPreferences.capacityKey) private var capacity = 32
+    @AppStorage(IslandNotificationPreferences.maximumAgeKey) private var maximumAge = 300
+    @AppStorage(IslandNotificationPreferences.duringMusicKey) private var duringMusic = true
+    @AppStorage(IslandNotificationPreferences.duringGameKey) private var duringGame = true
+    @AppStorage(IslandNotificationPreferences.newAppsEnabledKey) private var newAppsEnabled = true
+    @AppStorage(IslandNotificationPreferences.sourceKey) private var source = IslandNotificationPreferences.Source.all.rawValue
+    @State private var appSearch = ""
+
+    private var visibleApps: [IslandNotificationApp] {
+        monitor.knownApps.filter {
+            appSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(appSearch)
+                || $0.id.localizedCaseInsensitiveContains(appSearch)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        Form {
+            Section("通知") {
+                Toggle("在動態島顯示系統通知", isOn: $enabled)
+                Toggle("顯示標題與訊息內容", isOn: $preview)
+                    .disabled(!enabled)
+                Picker("顯示時間", selection: $duration) {
+                    ForEach([3, 4, 5, 7, 10], id: \.self) { seconds in
+                        Text("\(seconds) 秒").tag(seconds)
+                    }
+                }
+                Picker("通知來源", selection: $source) {
+                    ForEach(IslandNotificationPreferences.Source.allCases) { item in
+                        Text(item.title).tag(item.rawValue)
+                    }
+                }
+                LabeledContent("狀態", value: monitor.status)
+            }
+            Section("播放與優先級") {
+                Toggle("播放音樂時顯示通知", isOn: $duringMusic)
+                Toggle("遊戲模式時顯示通知", isOn: $duringGame)
+                Text("關閉後，後續通知會等待該情境結束；已展開的主畫面與遠端控制仍優先。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("通知佇列") {
+                Picker("最大等待數量", selection: $capacity) {
+                    ForEach([8, 16, 32, 64], id: \.self) { count in
+                        Text("\(count) 則").tag(count)
+                    }
+                }
+                Picker("等待超時", selection: $maximumAge) {
+                    Text("30 秒").tag(30)
+                    Text("1 分鐘").tag(60)
+                    Text("2 分鐘").tag(120)
+                    Text("5 分鐘").tag(300)
+                }
+                Button("清除等待中的通知") { monitor.clearQueueRequested.send(()) }
+                Button("測試通知佇列（3 則）") { monitor.testQueue() }
+                Button("測試單則通知") { monitor.test() }
+            }
+            Section("個別 App 通知") {
+                Toggle("新 App 預設允許通知", isOn: $newAppsEnabled)
+                if monitor.knownApps.isEmpty {
+                    Text("收到來自 App 的通知後，會自動加入這個列表。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    if monitor.knownApps.count > 6 {
+                        TextField("搜尋 App", text: $appSearch)
+                    }
+                    ForEach(visibleApps) { app in
+                        VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: Binding(
+                            get: { monitor.knownApps.first(where: { $0.id == app.id })?.enabled ?? app.enabled },
+                            set: { monitor.setAppEnabled($0, id: app.id) }
+                        )) {
+                            HStack(spacing: 10) {
+                                if let url = IslandNotificationAppIdentity.applicationURL(for: app.identifiers) {
+                                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                                        .resizable().scaledToFit().frame(width: 28, height: 28)
+                                } else {
+                                    Image(systemName: "bell.fill")
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name)
+                                    Text(app.id)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        Toggle("隱藏標題與訊息內容", isOn: Binding(
+                            get: { monitor.knownApps.first(where: { $0.id == app.id })?.hidesPreview ?? app.hidesPreview },
+                            set: { monitor.setAppPreviewHidden($0, id: app.id) }
+                        ))
+                        .font(.caption)
+                        .disabled(!app.enabled)
+                        .padding(.leading, 38)
+                        }
+                    }
+                    if visibleApps.isEmpty {
+                        Text("找不到符合的 App").foregroundStyle(.secondary)
+                    }
+                }
+                Text("僅控制動態島通知，不會修改 macOS 系統通知設定。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("權限與隱私") {
+                Text("僅在本機保存來源 App 的名稱、識別碼與顯示設定，不會保存或傳送通知標題與訊息內容。預設不顯示通知內容。若需讀取系統通知，請手動允許完整磁碟取用；系統更新可能影響相容性。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("開啟完整磁碟取用設定") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: enabled) { _, _ in monitor.reload() }
+        .onChange(of: preview) { _, _ in monitor.reload() }
+        .onChange(of: source) { _, _ in monitor.reload() }
+        .onChange(of: capacity) { _, _ in monitor.playbackSettingsChanged.send(()) }
+        .onChange(of: maximumAge) { _, _ in monitor.playbackSettingsChanged.send(()) }
+        .onChange(of: duringMusic) { _, _ in monitor.playbackSettingsChanged.send(()) }
+        .onChange(of: duringGame) { _, _ in monitor.playbackSettingsChanged.send(()) }
+    }
+}

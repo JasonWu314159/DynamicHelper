@@ -183,6 +183,27 @@ final class ClipboardManager: ObservableObject {
         baseDirectory.appendingPathComponent("media", isDirectory: true)
     }
 
+    /// File entries normally reference external paths; remotely received
+    /// clipboard files instead need actual owned bytes. Keep them outside
+    /// media/ because its existing image/RTF pruner does not track file URLs.
+    static var receivedFilesDirectory: URL {
+        baseDirectory.appendingPathComponent("ReceivedFiles", isDirectory: true)
+    }
+
+    /// Called on main when a remotely copied batch completes. Respect the
+    /// existing recording settings even if the pasteboard has changed since
+    /// the transfer began.
+    func recordReceivedFiles(_ urls: [URL], sourceName: String, pasteboardUpdated: Bool) {
+        if pasteboardUpdated { lastChangeCount = NSPasteboard.general.changeCount }
+        guard isAutoRecordEnabled else { return }
+        let paths = urls.map { $0.standardizedFileURL.path }
+        guard !paths.isEmpty else { return }
+        let hash = Self.sha256Hex("files:" + paths.joined(separator: "\0"))
+        insertOrPromote(ClipboardEntry(content: .files(paths: paths),
+                                       sourceAppName: sourceName,
+                                       contentHash: hash))
+    }
+
     static var historyFileURL: URL {
         baseDirectory.appendingPathComponent("history.json")
     }

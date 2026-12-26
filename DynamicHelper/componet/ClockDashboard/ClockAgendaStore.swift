@@ -65,7 +65,7 @@ final class ClockAgendaStore: ObservableObject {
             return
         }
         let now = Date()
-        let end = Calendar.current.date(byAdding: .day, value: 30, to: now) ?? now
+        let end = Calendar.current.date(byAdding: .day, value: InteractionPreferences.calendarDays, to: now) ?? now
         let predicate = store.predicateForEvents(withStart: now, end: end, calendars: nil)
         events = store.events(matching: predicate)
             .filter { $0.endDate > now }

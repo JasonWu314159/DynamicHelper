@@ -31,6 +31,7 @@ class FileStorage: ObservableObject {
         let id: UUID = UUID()
         let RealUrl: URL
         let fileName: String
+        private let importedStorageURL: URL?
         
         var isClicked: Bool = false
         
@@ -38,7 +39,7 @@ class FileStorage: ObservableObject {
         
 
         var storageURL: URL {
-            return FileStorage.storageFolder.appendingPathComponent(fileName)
+            importedStorageURL ?? FileStorage.storageFolder.appendingPathComponent(fileName)
         }
         
         init(url: URL) {
@@ -46,6 +47,7 @@ class FileStorage: ObservableObject {
             
             self.RealUrl = url
             self.fileName = url.lastPathComponent
+            self.importedStorageURL = nil
             do {
                 try FileManager.default.createDirectory(
                 at: storageURL.deletingLastPathComponent(),
@@ -62,6 +64,15 @@ class FileStorage: ObservableObject {
             icon = FileStorage.FileEntry.getIcon(url: storageURL)
         }
         
+        /// The remote receiver has already atomically stored this file in a
+        /// unique batch directory inside CopiedItems. Do not copy it again.
+        fileprivate init(alreadyStored url: URL) {
+            RealUrl = url
+            fileName = url.lastPathComponent
+            importedStorageURL = url
+            icon = NSImage(systemSymbolName: "doc", accessibilityDescription: nil) ?? NSImage()
+        }
+
         static func getIcon(url u: URL) -> NSImage {
             let ext = u.pathExtension.lowercased()
             let isImage = ["png", "jpg", "jpeg", "heic", "bmp", "gif", "tiff"].contains(ext)
@@ -194,6 +205,28 @@ class FileStorage: ObservableObject {
     }
     
     
+    /// Register completed remote drag files on main immediately, then create
+    /// thumbnails off the main thread as in the regular drag workflow.
+    func appendReceivedFiles(_ urls: [URL]) {
+        let root = Self.storageFolder.resolvingSymlinksInPath().path + "/"
+        let newEntries = urls.filter {
+            $0.resolvingSymlinksInPath().path.hasPrefix(root) &&
+                FileManager.default.fileExists(atPath: $0.path) && !FileisExist(url: $0)
+        }.map { FileEntry(alreadyStored: $0) }
+        Files.append(contentsOf: newEntries)
+        if let last = newEntries.last { lastScrollFileID = last.id }
+        DispatchQueue.global(qos: .utility).async {
+            for entry in newEntries {
+                let icon = FileEntry.getIcon(url: entry.RealUrl)
+                DispatchQueue.main.async {
+                    if let index = self.Files.firstIndex(where: { $0.id == entry.id }) {
+                        self.Files[index].icon = icon
+                    }
+                }
+            }
+        }
+    }
+
     func FileisExist(url: URL) -> Bool {
         return self.Files.contains(where: { $0.RealUrl == url })
     }

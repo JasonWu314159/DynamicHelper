@@ -74,6 +74,7 @@ final class PowerMonitor: ObservableObject {
     }
     
     func monitorChargeEvent() {
+        guard InteractionPreferences.enabled(InteractionPreferences.powerToast) else { return }
         let showTime = 3.0
         hideChargeWorkItem?.cancel()
         if IslandTypeManager.shared.getNowIslandType().level < IslandTypeManager.StandardSizeLevel {

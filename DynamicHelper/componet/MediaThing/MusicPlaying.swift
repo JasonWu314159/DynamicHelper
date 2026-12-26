@@ -83,7 +83,8 @@ struct MusicPlaying: View {
         .onChange(of: monitor.trackName) { _, newTrack in
             guard !newTrack.isEmpty, newTrack != lastTrackName else { return }
             lastTrackName = newTrack
-            monitor.triggerTrackNameBanner(duration: 7.0)
+            let seconds = InteractionPreferences.trackBannerSeconds
+            if seconds > 0 { monitor.triggerTrackNameBanner(duration: TimeInterval(seconds)) }
         }
     }
     

@@ -44,8 +44,20 @@ struct SettingsView: View {
                 NavigationLink(value: "home"){
                     Label("基本", systemImage: "gear")
                 }
+                NavigationLink(value: "IslandInteraction") {
+                    Label("外觀與操作", systemImage: "slider.horizontal.3")
+                }
+                NavigationLink(value: "Activity") {
+                    Label("音樂與遊戲", systemImage: "music.note")
+                }
+                NavigationLink(value: "ClockPreferences") {
+                    Label("時鐘與行事曆", systemImage: "clock")
+                }
                 NavigationLink(value: "CopyBook"){
                     Label("剪貼簿", systemImage: "document.on.clipboard")
+                }
+                NavigationLink(value: "Notifications") {
+                    Label("通知", systemImage: "bell.badge")
                 }
                 NavigationLink(value: "SmartAssistant") {
                     Label("Smart Assistant", systemImage: "sparkles")
@@ -59,8 +71,16 @@ struct SettingsView: View {
                 switch selectedItem{
                 case "home":
                     FundationSetting()
+                case "IslandInteraction":
+                    IslandInteractionSettings()
+                case "Activity":
+                    IslandActivitySettings()
+                case "ClockPreferences":
+                    ClockPreferenceSettings()
                 case "CopyBook":
                     CopyBookSetting()
+                case "Notifications":
+                    IslandNotificationSettings()
                 case "SmartAssistant":
                     SmartAssistantSettings()
                 default:
@@ -88,7 +108,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 700)
+        .frame(minWidth: 700, minHeight: 420)
         .background(Color(NSColor.windowBackgroundColor))
         
     }
@@ -118,16 +138,21 @@ var copyBookMaxItems: Int = 20
 var defaultWindowPos: Int = 0
 
 
-func saveSettings() {
+func saveBasicSettings() {
     let defaults = UserDefaults.standard
     defaults.set(IslandTypeManager.shared.defaultWindowType.rawValue, forKey: "defaultWindowType")
     defaults.set(IslandTypeManager.shared.lastWindowType.rawValue, forKey: "lastWindowType")
+    defaults.set(defaultWindowPos, forKey: "defaultWindowPos")
+}
+
+func saveSettings() {
+    saveBasicSettings()
+    let defaults = UserDefaults.standard
     defaults.set(shouldSaveCopyBook, forKey: "shouldSaveCopyBook")
     defaults.set(autoRecordCopyBook, forKey: "autoRecordCopyBook")
     defaults.set(ignoreConcealedCopyBook, forKey: "ignoreConcealedCopyBook")
     defaults.set(showCopyToastWhenHidden, forKey: "showCopyToastWhenHidden")
     defaults.set(copyBookMaxItems, forKey: "copyBookMaxItems")
-    defaults.set(defaultWindowPos, forKey: "defaultWindowPos")
 
     let manager = ClipboardManager.shared
     if manager.isAutoRecordEnabled != autoRecordCopyBook {
@@ -201,17 +226,18 @@ func getSettings() {
 extension AppDelegate {
     func showSettingsWindow() {
         if settingsWindow == nil {
-            let size: CGSize = .init(width: 700, height: 400)
+            let size: CGSize = .init(width: 760, height: 520)
             let origin: CGPoint = .init(x: (NSScreen.main?.frame.width ?? 0) / 2 - size.width / 2,
                                         y: (NSScreen.main?.frame.height ?? 0) / 2 - size.height / 2)
             
             let window = NSWindow(
                 contentRect: NSRect(origin: origin, size: size),
-                styleMask: [.titled,.closable,.fullSizeContentView],
+                styleMask: [.titled,.closable,.resizable,.fullSizeContentView],
                 backing: .buffered,
                 defer: false)
             
             window.title = "設定"
+            window.minSize = NSSize(width: 700, height: 450)
             window.level = NSWindow.Level(rawValue: 200)//min:102 max:500
             window.isReleasedWhenClosed = false
 //            window.styleMask.remove(.resizable) 

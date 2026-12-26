@@ -2,37 +2,46 @@
 import SwiftUI
 
 enum IslandAppearance: String, CaseIterable, Identifiable {
-    case attached, floating, automatic
+    case attached, floating
 
     static let storageKey = "IslandAppearance.style"
     static let defaultStyle: Self = .attached
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .attached: return "原本瀏海"
+        case .attached: return "頂部隱藏長條"
         case .floating: return "懸浮膠囊"
-        case .automatic: return "自動"
         }
+    }
+
+    // Preserve previous "automatic" users' behavior on non-notched displays.
+    static func storedStyle(_ raw: String?) -> Self {
+        if raw == "automatic" { return .floating }
+        return raw.flatMap(Self.init(rawValue:)) ?? defaultStyle
     }
 
     static var selected: Self {
-        Self(rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? defaultStyle
+        storedStyle(UserDefaults.standard.string(forKey: storageKey))
     }
 
+    // Physical notches always use the attached shape, regardless of preference.
     static func isFloating(hasNotch: Bool) -> Bool {
-        switch selected {
-        case .attached: return false
-        case .floating: return true
-        case .automatic: return !hasNotch
-        }
+        isFloating(hasNotch: hasNotch, preference: selected)
+    }
+
+    static func isFloating(hasNotch: Bool, preference: Self) -> Bool {
+        !hasNotch && preference == .floating
     }
 
     // Every compact state receives only the space its content needs; expanded
     // content keeps the prior layout width and height.
     static func floatingSize(for type: IslandTypeManager.IslandType) -> CGSize {
         switch type {
-        case .hide: return CGSize(width: 72, height: 22)
+        case .hide:
+            let width = InteractionPreferences.capsuleWidth
+            return CGSize(width: CGFloat(width), height: width == 56 ? 18 : width == 96 ? 26 : 22)
         case .onCountdown: return CGSize(width: 126, height: 30)
+        case .onNotification: return CGSize(width: 320, height: 78)
         case .onLogin: return CGSize(width: 100, height: 34)
         case .onMusicPlaying: return CGSize(width: 210, height: 36)
         case .onMusicChanging: return CGSize(width: 210, height: 56)

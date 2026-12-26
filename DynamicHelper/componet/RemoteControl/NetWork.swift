@@ -6,8 +6,112 @@
 //
 
 import Foundation
-import SystemConfiguration
-import AppKit
+import Darwin
+
+/// A usable IPv4 endpoint on a physical LAN interface. Keep the address in
+/// network byte order so bind(), getsockname(), and broadcast arithmetic agree.
+struct RemoteLANInterface: Hashable {
+    let name: String
+    let index: UInt32
+    let address: UInt32
+    let netmask: UInt32
+
+    var ip: String { Self.string(for: address) }
+    var directedBroadcast: UInt32 { (address & netmask) | ~netmask }
+
+    static func string(for address: UInt32) -> String {
+        var value = in_addr(s_addr: address)
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &value, &buffer, socklen_t(buffer.count)) != nil else { return "" }
+        return String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    static func active() -> [Self] {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return [] }
+        defer { freeifaddrs(first) }
+        var results = Set<Self>()
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            let value = entry.pointee
+            cursor = value.ifa_next
+            guard let addr = value.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+                  let mask = value.ifa_netmask, mask.pointee.sa_family == UInt8(AF_INET),
+                  let ifName = value.ifa_name else { continue }
+            let flags = value.ifa_flags
+            let required = UInt32(IFF_UP | IFF_RUNNING | IFF_BROADCAST)
+            guard flags & required == required,
+                  flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0 else { continue }
+            let name = String(cString: ifName)
+            // Mac Wi-Fi/Ethernet and LAN bridges/bonds/VLANs. Exclude
+            // utun, awdl, llw, ipsec, ppp, tap/tun and other virtual transports.
+            guard ["en", "bridge", "bond", "vlan"].contains(where: {
+                name.hasPrefix($0)
+            }) else { continue }
+            let index = if_nametoindex(ifName)
+            guard index > 0 else { continue }
+            let address = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                $0.pointee.sin_addr.s_addr
+            }
+            let netmask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                $0.pointee.sin_addr.s_addr
+            }
+            let host = UInt32(bigEndian: address)
+            guard host != 0, host >> 24 != 127, host >> 16 != 0xA9FE, host >> 28 < 14,
+                  netmask != 0 else { continue }
+            results.insert(Self(name: name, index: index, address: address, netmask: netmask))
+        }
+        // Prefer en0/en1 for display, without omitting additional valid IPs.
+        return results.sorted {
+            let left = $0.name.hasPrefix("en") ? 0 : 1
+            let right = $1.name.hasPrefix("en") ? 0 : 1
+            if left != right { return left < right }
+            if $0.name != $1.name { return $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            return UInt32(bigEndian: $0.address) < UInt32(bigEndian: $1.address)
+        }
+    }
+
+    static func endpoint(of fd: Int32) -> Self? {
+        var addr = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        guard result == 0, addr.sin_family == UInt8(AF_INET) else { return nil }
+        return active().first { $0.address == addr.sin_addr.s_addr }
+    }
+
+    /// Bind BOTH interface and exact source IPv4 (an interface may own several
+    /// addresses). Windows accepts UDP only from the address used by its TCP peer.
+    func makeUDPSocket(broadcast: Bool = false) -> Int32 {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return -1 }
+        var keep = false
+        defer { if !keep { close(fd) } }
+        var interfaceIndex = index
+        guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &interfaceIndex,
+                         socklen_t(MemoryLayout<UInt32>.size)) == 0 else { return -1 }
+        var source = sockaddr_in()
+        source.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        source.sin_family = UInt8(AF_INET)
+        source.sin_addr.s_addr = address
+        let result = withUnsafePointer(to: &source) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0 else { return -1 }
+        if broadcast {
+            var one: Int32 = 1
+            guard setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one,
+                             socklen_t(MemoryLayout<Int32>.size)) == 0 else { return -1 }
+        }
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return -1 }
+        keep = true
+        return fd
+    }
+}
 
 class UDPBroadcaster: NSObject {
     private var timer: Timer?
@@ -42,25 +146,29 @@ class UDPBroadcaster: NSObject {
 
     func sendBroadcast(message: String, port: UInt16) {
         guard let data = message.data(using: .utf8) else { return }
-        let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard sock >= 0 else {
-            return
-        }
-        defer { close(sock) }
-
-        var opt: Int32 = 1
-        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &opt, socklen_t(MemoryLayout.size(ofValue: opt)))
-
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("255.255.255.255")
-
-        data.withUnsafeBytes { rawBufferPointer in
-            guard let baseAddress = rawBufferPointer.baseAddress else { return }
-            withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
-                    _ = sendto(sock, baseAddress, data.count, 0, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+        for iface in RemoteLANInterface.active() {
+            let sock = iface.makeUDPSocket(broadcast: true)
+            guard sock >= 0 else { continue }
+            defer { close(sock) }
+            // /31 and /32 have no useful directed broadcast. Still send the
+            // limited broadcast, bound to this interface.
+            let hostMask = ~UInt32(bigEndian: iface.netmask)
+            let limited = UInt32.max
+            let destinations = hostMask > 1 && iface.directedBroadcast != limited
+                ? [iface.directedBroadcast, limited] : [limited]
+            for destination in destinations {
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = UInt8(AF_INET)
+                addr.sin_port = port.bigEndian
+                addr.sin_addr.s_addr = destination
+                data.withUnsafeBytes { raw in
+                    withUnsafePointer(to: &addr) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            _ = sendto(sock, raw.baseAddress, raw.count, MSG_DONTWAIT,
+                                       $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
                 }
             }
         }
@@ -68,304 +176,615 @@ class UDPBroadcaster: NSObject {
 }
 
 
+/// Windows fast-input wire format. All multibyte fields use network byte order.
+struct RemoteUDPInputPacket {
+    enum Kind: UInt8 { case mouseMove = 1, scroll = 2 }
+
+    let kind: Kind
+    let dx: Int64
+    let dy: Int64
+    var scrollX: Double = 0
+    var scrollY: Double = 0
+    var continuous = false
+
+    private static func scaledScroll(_ value: Double) -> Int16 {
+        guard value.isFinite else { return 0 }
+        return Int16(max(Double(Int16.min), min(Double(Int16.max), (value * 10).rounded())))
+    }
+
+    func encode(sequence: UInt32) -> Data {
+        var bytes = Data()
+        bytes.reserveCapacity(18)
+        func appendU32(_ value: UInt32) {
+            bytes.append(UInt8(truncatingIfNeeded: value >> 24))
+            bytes.append(UInt8(truncatingIfNeeded: value >> 16))
+            bytes.append(UInt8(truncatingIfNeeded: value >> 8))
+            bytes.append(UInt8(truncatingIfNeeded: value))
+        }
+        func appendI16(_ value: Int16) {
+            let bits = UInt16(bitPattern: value)
+            bytes.append(UInt8(truncatingIfNeeded: bits >> 8))
+            bytes.append(UInt8(truncatingIfNeeded: bits))
+        }
+        appendU32(0x44484D56)
+        appendU32(sequence)
+        bytes.append(kind.rawValue)
+        bytes.append(kind == .scroll && continuous ? 1 : 0)
+        appendI16(Int16(clamping: dx))
+        appendI16(Int16(clamping: dy))
+        appendI16(kind == .scroll ? Self.scaledScroll(scrollX) : 0)
+        appendI16(kind == .scroll ? Self.scaledScroll(scrollY) : 0)
+        return bytes
+    }
+}
+
+/// One pipe per listener generation. The queue retains this object until its
+/// blocking poll exits; stop() never closes a descriptor being polled.
+private final class ListenerWakeup {
+    let readFD: Int32
+    private let writeFD: Int32
+
+    init?() {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return nil }
+        let flags = fcntl(fds[1], F_GETFL, 0)
+        guard flags >= 0, fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) == 0 else {
+            close(fds[0])
+            close(fds[1])
+            return nil
+        }
+        readFD = fds[0]
+        writeFD = fds[1]
+    }
+
+    func signal() {
+        var byte: UInt8 = 1
+        while write(writeFD, &byte, 1) < 0 && errno == EINTR {}
+    }
+
+    deinit {
+        close(readFD)
+        close(writeFD)
+    }
+}
+
+/// The new edge command has newline framing, unlike the legacy clipboard
+/// message. Drain complete commands before waiting for a clipboard burst.
+enum RemoteEdgeStream {
+    struct Return: Decodable, Equatable {
+        let edge: String
+        let pos: Double
+
+        var isValid: Bool {
+            ["left", "right", "top", "bottom"].contains(edge) && pos.isFinite && (0...1).contains(pos)
+        }
+    }
+
+    private static let prefix = Data("edgeReturn:".utf8)
+    private static let clipboardPrefix = Data("clipboard:".utf8)
+    private static let maxLineBytes = 512
+
+    /// Returns true when the remaining data is a fragmented edge command.
+    /// A clipboard may share a TCP read with an edge line; a complete, valid
+    /// command is recognized even after its unframed text. The legacy wire
+    /// format cannot distinguish literal command-shaped clipboard content.
+    static func drain(_ pending: inout Data, onClipboard: (Data) -> Void,
+                      onReturn: (Return) -> Void) -> Bool {
+        while !pending.isEmpty {
+            while pending.first == 10 || pending.first == 13 { pending.removeFirst() }
+            guard !pending.isEmpty else { return false }
+            if prefix.starts(with: pending), pending.count < prefix.count { return true }
+            if pending.starts(with: prefix) {
+                guard let newline = pending.firstIndex(of: 10) else {
+                    if pending.count <= maxLineBytes { return true }
+                    pending.removeAll()
+                    return false
+                }
+                let line = pending.subdata(in: pending.startIndex..<newline)
+                pending.removeSubrange(pending.startIndex...newline)
+                if let value = parse(line) { onReturn(value) }
+                continue
+            }
+            guard pending.starts(with: clipboardPrefix) else { return false }
+            var search = pending.index(pending.startIndex, offsetBy: clipboardPrefix.count)
+            var foundCommand = false
+            while search < pending.endIndex,
+                  let marker = pending.range(of: prefix, in: search..<pending.endIndex) {
+                let body = marker.upperBound
+                if let newline = pending[body...].firstIndex(of: 10) {
+                    let line = pending.subdata(in: marker.lowerBound..<newline)
+                    if let value = parse(line) {
+                        onClipboard(pending.subdata(in: pending.startIndex..<marker.lowerBound))
+                        pending.removeSubrange(pending.startIndex...newline)
+                        onReturn(value)
+                        foundCommand = true
+                        break
+                    }
+                } else if pending.distance(from: marker.lowerBound, to: pending.endIndex) <= maxLineBytes {
+                    // A distinct command prefix is present, but the newline
+                    // has not arrived yet. Do not consume it as clipboard.
+                    return true
+                }
+                search = body
+            }
+            if !foundCommand { return false }
+        }
+        return false
+    }
+
+    private static func parse(_ line: Data) -> Return? {
+        guard line.count <= maxLineBytes, line.starts(with: prefix),
+              let value = try? JSONDecoder().decode(Return.self, from: Data(line.dropFirst(prefix.count))),
+              value.isValid else { return nil }
+        return value
+    }
+}
+
 class SocketServer {
-    
     struct ClientInfo: Hashable {
         let ip: String
         let port: Int
         var name: String = ""
         var os: String = ""
+        var udpPort: UInt16 = 0
+        var supportsEdgeReturn = false
+        var supportsFileTransfer = false
+        // The peer may advertise UDP even when no safe local source bind exists.
+        var fastInputAvailable = false
         let fd: Int32
-        
-        init(ip: String, port: Int, fd: Int32) {
+        let localInterface: RemoteLANInterface?
+        var localInterfaceIndex: UInt32 { localInterface?.index ?? 0 }
+        // File descriptors may be reused after disconnect. Identify the session too.
+        let connectionID = UUID()
+
+        init(ip: String, port: Int, fd: Int32, localInterface: RemoteLANInterface? = nil) {
             self.ip = ip
             self.port = port
-            self.name = ""
-            self.os = ""
             self.fd = fd
+            self.localInterface = localInterface
         }
-        
-        mutating func setName(_ name: String) {
-            self.name = name
-        }
-        
-        mutating func setOS(_ os: String) {
-            self.os = os
-        }
-    }
-    
-    private let port: UInt16
-    private var socketFD: Int32 = -1
-    private var isRunning = false
 
-    public private(set) var connectedClients: [Int32 : ClientInfo] = [:]
+        var handshakeComplete: Bool { !name.isEmpty && !os.isEmpty }
+    }
+
+    private let port: UInt16
+    private var generation: UUID?
+    private var listenerCompletion: DispatchGroup?
+    private var listenerWakeup: ListenerWakeup?
+    private let listenerQueueKey = DispatchSpecificKey<UInt8>()
+    private var connectedClients: [Int32: ClientInfo] = [:]
     private let lock = NSLock()
+    private let listenerQueue = DispatchQueue(label: "com.jason.DynamicHelper.remote.listener", qos: .utility)
+    private let sendQueue = DispatchQueue(label: "com.jason.DynamicHelper.remote.tcp", qos: .userInteractive)
+    // Per-connection cache, rather than sharing an unbound socket across NICs.
+    // Access/close only under lock, including sendFastInput().
+    private var udpSockets: [UUID: Int32] = [:]
+    private var udpSequence: UInt32 = 0
+    private var pendingWrites: [UUID: Int] = [:]
+    private let maxPendingWrites = 2048
+
+    // Installed before start(); callbacks always execute on the main queue.
+    var onDisconnect: ((ClientInfo) -> Void)?
+    var onClipboard: ((ClientInfo, String) -> Void)?
+    var onEdgeReturn: ((ClientInfo, String, Double) -> Void)?
 
     init(port: UInt16 = 59620) {
         self.port = port
+        listenerQueue.setSpecific(key: listenerQueueKey, value: 1)
     }
-    
+
     deinit {
         stop()
     }
 
     func start() {
-        DispatchQueue.global(qos: .background).async {
-            self.run()
+        lock.lock()
+        guard generation == nil else { lock.unlock(); return }
+        guard let wakeup = ListenerWakeup() else {
+            lock.unlock()
+            print("❌ 遠端控制：無法建立 listener wakeup pipe")
+            return
+        }
+        let token = UUID()
+        let completion = DispatchGroup()
+        completion.enter()
+        generation = token
+        listenerCompletion = completion
+        listenerWakeup = wakeup
+        lock.unlock()
+        listenerQueue.async { [weak self] in
+            defer { completion.leave() }
+            guard let self else { return }
+            self.run(token: token, wakeup: wakeup)
+            self.lock.lock()
+            if self.generation == token {
+                self.generation = nil
+                self.listenerWakeup = nil
+                self.listenerCompletion = nil
+            }
+            self.lock.unlock()
         }
     }
-    
-    func getConnectedClientsAmout() -> Int {
+
+    func getConnectedClientsAmout() -> Int { getConnectedClients().count }
+
+    func isAlive(info: ClientInfo) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return connectedClients.count
-    }
-    
-    func isAlive(info: ClientInfo) -> Bool {
-        guard info.fd >= 0 else { return false }
-        var buf = [UInt8](repeating: 0, count: 1)
-        let result = recv(info.fd, &buf, 1, MSG_PEEK | MSG_DONTWAIT)
-
-        if result == 0 {
-            return false
-        } else if result < 0 {
-            return errno == EWOULDBLOCK || errno == EAGAIN
-        }
-
-        return true
+        guard connectedClients[info.fd]?.connectionID == info.connectionID else { return false }
+        var byte: UInt8 = 0
+        let result = recv(info.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        if result > 0 { return true }
+        if result == 0 { return false }
+        return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR
     }
 
-    private func run() {
+    private func run(token: UUID, wakeup: ListenerWakeup) {
         lock.lock()
-        if isRunning {
-            lock.unlock()
-            return
-        }
+        guard generation == token else { lock.unlock(); return }
         let serverFD = socket(AF_INET, SOCK_STREAM, 0)
         guard serverFD >= 0 else {
+            let error = errno
             lock.unlock()
-            perror("socket")
+            print("❌ 遠端控制：TCP socket 建立失敗 (errno \(error))")
             return
         }
-
         var opt: Int32 = 1
-        setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &opt, socklen_t(MemoryLayout.size(ofValue: opt)))
-
+        setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &opt, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = self.port.bigEndian
+        addr.sin_port = port.bigEndian
         addr.sin_addr.s_addr = inet_addr("0.0.0.0")
-
-        let bindResult: Int32 = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
-                bind(serverFD, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        if bindResult < 0 {
+        guard bound == 0, listen(serverFD, 5) == 0 else {
+            let error = errno
             close(serverFD)
             lock.unlock()
-            perror("bind")
+            print("❌ 遠端控制：TCP \(port) 監聽失敗 (errno \(error))")
             return
         }
-
-        if listen(serverFD, 5) < 0 {
+        let listenerFlags = fcntl(serverFD, F_GETFL, 0)
+        guard listenerFlags >= 0, fcntl(serverFD, F_SETFL, listenerFlags | O_NONBLOCK) == 0 else {
             close(serverFD)
             lock.unlock()
-            perror("listen")
             return
         }
-
-        self.socketFD = serverFD
-        self.isRunning = true
         lock.unlock()
 
+        // Wait indefinitely for a connection or an explicit stop signal.
+        // No periodic wakeups when the background listener is idle.
+        defer { close(serverFD) }
+        var descriptors = [
+            pollfd(fd: serverFD, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: wakeup.readFD, events: Int16(POLLIN), revents: 0)
+        ]
+        let descriptorCount = nfds_t(descriptors.count)
         while true {
             lock.lock()
-            let running = self.isRunning
-            let listenFD = self.socketFD
+            let running = generation == token
             lock.unlock()
-            guard running, listenFD >= 0 else { break }
-            
+            guard running else { break }
+            let ready = poll(&descriptors, descriptorCount, -1)
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0, descriptors[1].revents == 0,
+                  (descriptors[0].revents & Int16(POLLIN)) != 0 else { break }
+
             var clientAddr = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    accept(listenFD, $0, &len)
-                }
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(serverFD, $0, &len) }
             }
-
-            if clientFD >= 0 {
-                var noSigPipe: Int32 = 1
-                setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-                
-                let ip = String(cString: inet_ntoa(clientAddr.sin_addr))
-                let port = Int(UInt16(bigEndian: clientAddr.sin_port))
-                let client = ClientInfo(ip: ip, port: port, fd: clientFD)
-
-                lock.lock()
-                let stillRunning = self.isRunning
-                if stillRunning {
-                    connectedClients[clientFD] = client
-                }
-                lock.unlock()
-
-                if stillRunning {
-                    DispatchQueue.global(qos: .utility).async { [weak self] in
-                        self?.handleClient(fd: clientFD, info: client)
-                    }
-                } else {
-                    shutdown(clientFD, SHUT_RDWR)
-                    close(clientFD)
-                    break
-                }
-            } else {
+            guard clientFD >= 0 else {
                 let err = errno
                 lock.lock()
-                let stillRunning = self.isRunning
+                let stillRunning = generation == token
                 lock.unlock()
-                if !stillRunning || err == EBADF || err == EINVAL || err == ENOTSOCK {
-                    break
-                }
-                if err == EINTR {
-                    continue
-                }
-                // Brief backoff prevents 100% CPU spin on transient accept() errors (e.g. EMFILE/ENOBUFS)
-                Thread.sleep(forTimeInterval: 0.05)
+                if !stillRunning || err == EBADF || err == EINVAL || err == ENOTSOCK { break }
+                if err != EINTR && err != EAGAIN && err != EWOULDBLOCK { Thread.sleep(forTimeInterval: 0.05) }
+                continue
             }
-        }
-    }
 
-    private func handleClient(fd: Int32, info: ClientInfo) {
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        while true {
-            let count = read(fd, &buffer, buffer.count)
-            if count > 0 {
-                guard var msg = String(bytes: buffer[0..<count], encoding: .utf8) else { continue }
-                if msg.starts(with: "computerInfo:") {
-                    msg.replace("computerInfo:", with: "")
-                    if let jsonData = msg.data(using: .utf8),
-                       let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
-                       let name = dict["name"] as? String,
-                       let os = dict["os"] as? String {
-                        lock.lock()
-                        connectedClients[fd]?.setName(name)
-                        connectedClients[fd]?.setOS(os)
-                        lock.unlock()
-                    }
-                } else if msg.starts(with: "clipboard:") {
-                    msg.replace("clipboard:", with: "")
-                    let clipboardText = msg
-                    DispatchQueue.main.async {
-                        let pasteboard = NSPasteboard.general
-                        pasteboard.clearContents()
-                        pasteboard.setString(clipboardText, forType: .string)
-                    }
+            // Keep the per-client reader blocking and writes bounded by SO_SNDTIMEO.
+            let clientFlags = fcntl(clientFD, F_GETFL, 0)
+            guard clientFlags >= 0, fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK) == 0 else {
+                close(clientFD)
+                continue
+            }
+            var one: Int32 = 1
+            let intSize = socklen_t(MemoryLayout<Int32>.size)
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, intSize)
+            setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &one, intSize)
+            setsockopt(clientFD, SOL_SOCKET, SO_KEEPALIVE, &one, intSize)
+            var idle: Int32 = 5
+            var interval: Int32 = 1
+            var count: Int32 = 3
+            setsockopt(clientFD, IPPROTO_TCP, TCP_KEEPALIVE, &idle, intSize)
+            setsockopt(clientFD, IPPROTO_TCP, TCP_KEEPINTVL, &interval, intSize)
+            setsockopt(clientFD, IPPROTO_TCP, TCP_KEEPCNT, &count, intSize)
+            var timeout = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+            var ip = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let address = withUnsafePointer(to: &clientAddr.sin_addr) { inet_ntop(AF_INET, $0, &ip, socklen_t(ip.count)) }
+            guard address != nil else { close(clientFD); continue }
+            let endpoint = RemoteLANInterface.endpoint(of: clientFD)
+            let client = ClientInfo(ip: String(cString: ip), port: Int(UInt16(bigEndian: clientAddr.sin_port)),
+                                    fd: clientFD, localInterface: endpoint)
+            lock.lock()
+            let stillRunning = generation == token
+            if stillRunning { connectedClients[clientFD] = client }
+            lock.unlock()
+            if stillRunning {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self else { close(clientFD); return }
+                    self.handleClient(info: client)
                 }
             } else {
+                close(clientFD)
                 break
             }
         }
-
-        lock.lock()
-        let removed = connectedClients.removeValue(forKey: fd)
-        lock.unlock()
-
-        if removed != nil {
-            close(fd)
-        }
     }
 
-    @discardableResult
-    func sendResponse(_ message: String, to info: ClientInfo) -> Bool {
-        guard info.fd >= 0 else { return false }
-        let msg = message + "\n"
-        return msg.withCString { cstr in
-            let len = strlen(cstr)
-            return write(info.fd, cstr, len) >= 0
-        }
-    }
-    
-    func broadcast(_ message: String) {
-        lock.lock()
-        let fds = Array(connectedClients.keys)
-        lock.unlock()
-        message.withCString { cstr in
-            let len = strlen(cstr)
-            for fd in fds {
-                _ = write(fd, cstr, len)
+    /// A handshake is a JSON object, optionally followed by a newline (older peers
+    /// omit it). Scan the actual object boundary rather than assuming one TCP read.
+    static func handshakeBoundary(_ data: Data) -> Int? {
+        let prefix = Array("computerInfo:".utf8)
+        let bytes = Array(data)
+        guard bytes.count > prefix.count, bytes.starts(with: prefix) else { return nil }
+        var depth = 0
+        var quoted = false
+        var escaped = false
+        var started = false
+        for index in prefix.count..<bytes.count {
+            let byte = bytes[index]
+            if quoted {
+                if escaped { escaped = false }
+                else if byte == 92 { escaped = true }
+                else if byte == 34 { quoted = false }
+                continue
+            }
+            if byte == 34 { quoted = true }
+            else if byte == 123 { depth += 1; started = true }
+            else if byte == 125 {
+                depth -= 1
+                if started && depth == 0 { return index + 1 }
             }
         }
+        return nil
     }
-    
-    func getConnectedClients() -> [Int32 : ClientInfo] {
+
+    private func handleClient(info: ClientInfo) {
+        let fd = info.fd
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var pending = Data()
+        var client = info
+        var hasHandshake = false
+        let handshakePrefix = Data("computerInfo:".utf8)
+        let filePrefix = Data("fileChannel:".utf8)
+        let clipboardPrefix = Data("clipboard:".utf8)
+
+        func deliverClipboard(_ data: Data) {
+            guard hasHandshake, let msg = String(data: data, encoding: .utf8),
+                  msg.hasPrefix("clipboard:") else { return }
+            let clipboardText = String(msg.dropFirst("clipboard:".count))
+            let sender = client
+            DispatchQueue.main.async { [weak self] in self?.onClipboard?(sender, clipboardText) }
+        }
+
+        defer {
+            lock.lock()
+            let removed = connectedClients[fd]?.connectionID == info.connectionID
+                ? connectedClients.removeValue(forKey: fd) : nil
+            if let udpFD = udpSockets.removeValue(forKey: info.connectionID) { close(udpFD) }
+            close(fd) // read loop owns this descriptor
+            lock.unlock()
+            if let removed {
+                DispatchQueue.main.async { [weak self] in self?.onDisconnect?(removed) }
+            }
+        }
+
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else {
+                if n == 0 { deliverClipboard(pending) }
+                break
+            }
+            pending.append(contentsOf: buffer.prefix(n))
+            // Prevent a malformed or unframed peer from accumulating unlimited data.
+            if pending.count > 4 * 1024 * 1024 { break }
+
+            if !hasHandshake {
+                // A file channel is a second TCP connection, not a computer.
+                // The first line is bounded JSON; the rest is binary file data.
+                let fileMatch = min(pending.count, filePrefix.count)
+                if pending.prefix(fileMatch) == filePrefix.prefix(fileMatch) {
+                    guard pending.count <= 65536 else { break }
+                    guard let newline = pending.firstIndex(of: 10) else { continue }
+                    guard pending.starts(with: filePrefix),
+                          let request = try? JSONDecoder().decode(RemoteFileTransfer.Request.self,
+                              from: Data(pending.dropFirst(filePrefix.count).prefix(newline - pending.startIndex - filePrefix.count))) else { break }
+                    pending.removeSubrange(pending.startIndex...newline)
+                    RemoteFileTransfer.shared.handle(fd: fd, ip: info.ip, request: request, buffered: pending)
+                    break
+                }
+                let matchCount = min(pending.count, handshakePrefix.count)
+                guard pending.prefix(matchCount) == handshakePrefix.prefix(matchCount),
+                      pending.count <= 65536 else { break }
+                guard let end = Self.handshakeBoundary(pending) else { continue }
+                let prefixCount = handshakePrefix.count
+                guard let dict = (try? JSONSerialization.jsonObject(with: pending.subdata(in: prefixCount..<end))) as? [String: Any],
+                      let name = dict["name"] as? String, !name.isEmpty,
+                      let os = dict["os"] as? String, !os.isEmpty else { break }
+                client.name = name
+                client.os = os
+                client.supportsEdgeReturn = dict["edgeReturn"] as? Bool ?? false
+                client.supportsFileTransfer = (dict["fileTransfer"] as? Int) == 1
+                if let value = dict["udpPort"] as? Int, (1...65535).contains(value) {
+                    client.udpPort = UInt16(value)
+                }
+                // Set up once, off the input callback thread. No matching physical
+                // interface or failed bind means TCP fallback, not unbound UDP.
+                let udpFD = client.udpPort > 0 ? (client.localInterface?.makeUDPSocket() ?? -1) : -1
+                client.fastInputAvailable = udpFD >= 0
+                lock.lock()
+                let current = connectedClients[fd]?.connectionID == info.connectionID
+                if current {
+                    connectedClients[fd] = client
+                    if udpFD >= 0 { udpSockets[client.connectionID] = udpFD }
+                } else if udpFD >= 0 {
+                    close(udpFD)
+                }
+                lock.unlock()
+                guard current else { break }
+                pending.removeFirst(end)
+                hasHandshake = true
+            }
+
+            if client.supportsEdgeReturn {
+                let sender = client
+                let fragmentedControl = RemoteEdgeStream.drain(&pending, onClipboard: deliverClipboard) { value in
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onEdgeReturn?(sender, value.edge, value.pos)
+                    }
+                }
+                if fragmentedControl || pending.isEmpty { continue }
+            }
+
+            // The Windows-to-Mac clipboard protocol has no delimiter or length.
+            // Collect a short receive burst so fragmented UTF-8 and multi-line
+            // clipboard content retain the legacy behavior as closely as possible.
+            while pending.first == 10 || pending.first == 13 { pending.removeFirst() }
+            guard !pending.isEmpty else { continue }
+            if pending.count < clipboardPrefix.count && clipboardPrefix.starts(with: pending) { continue }
+            var pollInfo = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let available = poll(&pollInfo, 1, 20)
+            if available > 0 && (pollInfo.revents & Int16(POLLIN)) != 0 { continue }
+            deliverClipboard(pending)
+            pending.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Enqueue complete TCP lines in order; never block the HID callback in write().
+    /// A full queue or failed/partial send shuts down the connection instead of
+    /// silently dropping a key-up event. The receiver releases keys on disconnect.
+    @discardableResult
+    func sendResponseAsync(_ message: String, to info: ClientInfo) -> Bool {
+        let bytes = Data((message + "\n").utf8)
         lock.lock()
-        let clients = connectedClients
+        guard connectedClients[info.fd]?.connectionID == info.connectionID else {
+            lock.unlock()
+            return false
+        }
+        let pending = pendingWrites[info.connectionID, default: 0]
+        guard pending < maxPendingWrites else {
+            shutdown(info.fd, SHUT_RDWR)
+            lock.unlock()
+            return false
+        }
+        pendingWrites[info.connectionID] = pending + 1
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.finishWrite(info) }
+            // Duplicate only a currently-owned FD; stop/read-close can never
+            // redirect a queued write to a later connection with a reused FD.
+            self.lock.lock()
+            let writeFD = self.connectedClients[info.fd]?.connectionID == info.connectionID ? dup(info.fd) : -1
+            self.lock.unlock()
+            guard writeFD >= 0 else { self.disconnect(info); return }
+            defer { close(writeFD) }
+            let success = bytes.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return true }
+                var offset = 0
+                while offset < raw.count {
+                    let sent = write(writeFD, base.advanced(by: offset), raw.count - offset)
+                    if sent < 0 && errno == EINTR { continue }
+                    guard sent > 0 else { return false }
+                    offset += sent
+                }
+                return true
+            }
+            if !success { self.disconnect(info) }
+        }
         lock.unlock()
-        return clients
+        return true
+    }
+
+    private func finishWrite(_ info: ClientInfo) {
+        lock.lock()
+        let remaining = pendingWrites[info.connectionID, default: 1] - 1
+        if remaining > 0 { pendingWrites[info.connectionID] = remaining }
+        else { pendingWrites.removeValue(forKey: info.connectionID) }
+        lock.unlock()
+    }
+
+    private func disconnect(_ info: ClientInfo) {
+        lock.lock()
+        if connectedClients[info.fd]?.connectionID == info.connectionID {
+            shutdown(info.fd, SHUT_RDWR)
+        }
+        lock.unlock()
+    }
+
+    /// Return false only when the UDP path is unavailable, allowing TCP fallback.
+    /// UDP congestion may drop movement; do not accumulate stale movement in TCP.
+    @discardableResult
+    func sendFastInput(_ packet: RemoteUDPInputPacket, to info: ClientInfo) -> Bool {
+        guard info.udpPort > 0, info.localInterfaceIndex > 0 else { return false }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = info.udpPort.bigEndian
+        guard inet_pton(AF_INET, info.ip, &addr.sin_addr) == 1 else { return false }
+        lock.lock()
+        guard connectedClients[info.fd]?.connectionID == info.connectionID,
+              let udpFD = udpSockets[info.connectionID] else {
+            lock.unlock()
+            return false
+        }
+        udpSequence &+= 1
+        let data = packet.encode(sequence: udpSequence)
+        let sent = data.withUnsafeBytes { raw in
+            withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(udpFD, raw.baseAddress, raw.count, MSG_DONTWAIT, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        let err = errno
+        lock.unlock()
+        return sent == data.count || (sent < 0 && (err == EWOULDBLOCK || err == EAGAIN || err == ENOBUFS))
+    }
+
+    func getConnectedClients() -> [Int32: ClientInfo] {
+        lock.lock()
+        defer { lock.unlock() }
+        return connectedClients.filter { $0.value.handshakeComplete }
     }
 
     func stop() {
         lock.lock()
-        isRunning = false
-        let serverFD = socketFD
-        socketFD = -1
-        let clients = connectedClients
+        generation = nil
+        let completion = listenerCompletion
+        listenerCompletion = nil
+        listenerWakeup?.signal()
+        listenerWakeup = nil
+        for udpFD in udpSockets.values { close(udpFD) }
+        udpSockets.removeAll()
+        // Each reader closes its own FD after shutdown wakes read().
+        for fd in connectedClients.keys { shutdown(fd, SHUT_RDWR) }
         connectedClients.removeAll()
         lock.unlock()
-        
-        if serverFD >= 0 {
-            shutdown(serverFD, SHUT_RDWR)
-            close(serverFD)
-        }
-        for (fd, _) in clients {
-            shutdown(fd, SHUT_RDWR)
-            close(fd)
+        // Explicit stop/refresh must not return while the old listener is still
+        // accepting connections. Avoid waiting on the listener from itself.
+        if DispatchQueue.getSpecific(key: listenerQueueKey) == nil {
+            _ = completion?.wait(timeout: .now() + 1)
         }
     }
-}
-
-
-private func getLocalIPv4Address() -> String? {
-    var address: String?
-
-    var ifaddr: UnsafeMutablePointer<ifaddrs>?
-    if getifaddrs(&ifaddr) == 0 {
-        var ptr = ifaddr
-        while ptr != nil {
-            let interface = ptr!.pointee
-            guard let ifaAddr = interface.ifa_addr else {
-                ptr = interface.ifa_next
-                continue
-            }
-
-            let addrFamily = ifaAddr.pointee.sa_family
-            if addrFamily == UInt8(AF_INET) { // 只找 IPv4
-                let name = String(cString: interface.ifa_name)
-                
-                // 忽略 lo0（loopback）、awdl（AirDrop/Watch）、utun（VPN）
-                if name != "lo0" && !name.hasPrefix("awdl") && !name.hasPrefix("utun") {
-                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    let result = getnameinfo(
-                        ifaAddr,
-                        socklen_t(ifaAddr.pointee.sa_len),
-                        &hostname,
-                        socklen_t(hostname.count),
-                        nil,
-                        0,
-                        NI_NUMERICHOST
-                    )
-                    if result == 0 {
-                        address = String(cString: hostname)
-                        break
-                    }
-                }
-            }
-
-            ptr = interface.ifa_next
-        }
-        freeifaddrs(ifaddr)
-    }
-
-    return address
 }

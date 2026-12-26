@@ -18,6 +18,7 @@ class IslandTypeManager: ObservableObject {
     enum IslandType:String, Codable{
         case hide
         case onCountdown
+        case onNotification
         case onLogin
         case onMusicPlaying
         case onMusicChanging
@@ -36,7 +37,7 @@ class IslandTypeManager: ObservableObject {
             switch self {
             case .onMusicPlaying, .onLogin, .onMusicChanging: return IslandTypeManager.StandardSizeLevel - 4
             case .gameMode: return IslandTypeManager.StandardSizeLevel - 3
-            case .RemoteControl: return IslandTypeManager.StandardSizeLevel - 2
+            case .RemoteControl, .onNotification: return IslandTypeManager.StandardSizeLevel - 2
             case .onCharge, .onCopy: return IslandTypeManager.StandardSizeLevel - 1
             case .exten, .Drop, .Clock, .Hardware, .Music: return IslandTypeManager.StandardSizeLevel
             case .ForceFocus: return IslandTypeManager.StandardSizeLevel + 1
@@ -49,6 +50,7 @@ class IslandTypeManager: ObservableObject {
     static private let WindowSize:[IslandType:(width:CGFloat,height:CGFloat,downRadius:CGFloat,upRadius:CGFloat)] = [
         .hide:(width:0,height:0,downRadius:11,upRadius:6),
         .onCountdown:(width:156,height:1,downRadius:13,upRadius:8),
+        .onNotification:(width:230,height:58,downRadius:19,upRadius:8),
         .onMusicPlaying:(width:70,height:2,downRadius:13,upRadius:8),
         .onMusicChanging:(width:70,height:20,downRadius:13,upRadius:8),
         .onLogin:(width:70,height:1,downRadius:13,upRadius:8),
@@ -106,10 +108,10 @@ class IslandTypeManager: ObservableObject {
         hasNotch && !usesFloatingCapsule
     }
 
-    // On an actual notched display a detached shape must sit below the cutout.
+    // Floating capsules are available only on non-notched displays.
     static var windowTopInset: CGFloat {
         guard usesFloatingCapsule else { return 0 }
-        return ScreenMonitor.getNowScreen().safeAreaInsets.top + 4
+        return ScreenMonitor.getNowScreen().safeAreaInsets.top + CGFloat(InteractionPreferences.gap)
     }
 
     static let EdgeToTop:CGFloat = 0
@@ -222,8 +224,10 @@ class IslandTypeManager: ObservableObject {
             return
         }
         
-        if(defaultWindowType == .hide && typeReal.level >= IslandTypeManager.StandardSizeLevel){
+        if defaultWindowType == .hide, typeReal.level == IslandTypeManager.StandardSizeLevel,
+           typeReal != lastWindowType {
             lastWindowType = typeReal
+            UserDefaults.standard.set(typeReal.rawValue, forKey: "lastWindowType")
         }
     }
 }

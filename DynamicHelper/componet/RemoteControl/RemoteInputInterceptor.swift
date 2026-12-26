@@ -28,39 +28,74 @@ class RemoteInputInterceptor {
     private var stopReconnectWorkItem: DispatchWorkItem?
     private var CurrentInputSource: TISInputSource?
     private var cachedABCInputSource: TISInputSource?
-    private var lastAliveCheckTime: TimeInterval = 0
+    private var hiddenCursorDisplay: CGDirectDisplayID?
+    private var mouseDisassociated = false
+    private var localCursorOrigin: CGPoint?
+    private var localCursorAnchor: CGPoint?
+    private var lastCursorCorrection: TimeInterval = 0
+    private var cursorDriftLogged = false
+    private var pressedModifiers: Set<UInt16> = []
+    private var exitWatchdog: Timer?
+    private var exitRequested = false
+    private var isStarting = false
+    fileprivate var isAcquiringInput: Bool { isStarting && eventTap != nil }
+    private var toggleShortcutArmed = false
+    // TCP and UDP are independently ordered. Keep initial input behind the
+    // TCP enter/boundary commands during the Windows entry cooldown.
+    private var initialTCPOnlyUntil: TimeInterval = 0
     
     public private(set) var isControling: Bool = false
+    private(set) var lastStartError: String?
     
     
     private let selfEventTag: Int64 = 0xD1A01A17
-    private let selfPID: pid_t = getpid()
     
-    private var lastMousePosition: CGPoint = .zero
     
     
     func setClientInfo(_ clientInfo: SocketServer.ClientInfo?) {
+        guard !isControling else { return }
         self.clientInfo = clientInfo ?? self.clientInfo
     }
 
-    func startContorl() -> Bool{
-        guard let ConnectSocket = self.ConnectSocket else { return false }
-        var hasThisClient: Bool = false
-        for (_, info) in ConnectSocket.getConnectedClients() {
-            if info.ip == self.clientInfo.ip {
-                self.clientInfo = info
-                hasThisClient = true
-                break
-            }
+    @discardableResult
+    private func failStart(_ message: String) -> Bool {
+        if lastStartError != message {
+            print("❌ 遠端控制：\(message)")
         }
-        if !hasThisClient { return false }
-        
-        if !ConnectSocket.isAlive(info: self.clientInfo) { return false }
-        
-        if isControling { return false }
-        
-        guard eventTap == nil else { return false }
-        
+        lastStartError = message
+        return false
+    }
+
+    func startContorl(edgeEntry: RemoteBoundaryEntry? = nil) -> Bool{
+        guard !isControling, !isStarting, eventTap == nil else {
+            return failStart("已有遠端控制工作階段。")
+        }
+        isStarting = true
+        defer { isStarting = false }
+        guard let ConnectSocket = self.ConnectSocket else {
+            return failStart("尚未建立連線。")
+        }
+        let clients = ConnectSocket.getConnectedClients().values
+        // Do not unexpectedly control the previous computer when a different
+        // target was selected in the arrangement but is currently offline.
+        let candidate: SocketServer.ClientInfo?
+        if let target = RemoteBoundaryController.shared.configuration.target {
+            candidate = clients.first(where: target.matches)
+        } else {
+            candidate = clients.first(where: { $0.connectionID == clientInfo.connectionID })
+                ?? clients.first(where: { $0.ip == clientInfo.ip && $0.name == clientInfo.name && $0.os == clientInfo.os })
+        }
+        guard let info = candidate, ConnectSocket.isAlive(info: info) else {
+            return failStart("目標電腦已離線，請重新連線。")
+        }
+        // Input Monitoring alone only permits observation, not consuming taps.
+        // Never prompt during automatic edge switching or reconnect attempts.
+        let permissions = RemoteControlPermissions.current()
+        guard permissions.canPost else {
+            return failStart("缺少全域輸入控制（PostEvent）權限，請檢查「\(RemoteControlPermissions.controlPermissionName)」。")
+        }
+        clientInfo = info
+
         let eventTypes: [CGEventType] = [
             .keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .leftMouseUp,
@@ -72,152 +107,334 @@ class RemoteInputInterceptor {
         ]
         let mask: CGEventMask = eventTypes.reduce(0) { $0 | (UInt64(1) << $1.rawValue) }
 
-        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-
-        eventTap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: CGEventMask(mask),
-            callback: eventTapCallback,
-            userInfo: refcon
-        )
-
-        guard let eventTap = eventTap else {
-            print("❌ 無法建立 event tap")
-            return false
+        // Acquire the complete local filter before sending the remote handoff.
+        guard installInputTap(mask: mask, permissions: permissions) else {
+            return failStart("無法完整攔截本機鍵盤與滑鼠（PostEvent：\(permissions.canPost)，ListenEvent：\(permissions.canListen)）。請確認完整輸入權限並重新啟動 App。")
         }
-        
-
-        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        CGEvent.tapEnable(tap: eventTap, enable: true)
-        lastTimeIslandType = IslandTypeManager.shared.getNowIslandType()
-        IslandTypeManager.shared.OutsideChangeIslandType(to: .RemoteControl)
-        isControling = true
         rememberCurrentInputSource()
         _ = SwitchToABC()
-        
-        let pasteboard = NSPasteboard.general
-        if let copied = pasteboard.string(forType: .string) {
-            ConnectSocket.sendResponse("clipboard:\(copied)\n", to: clientInfo)
+        pressedModifiers.removeAll()
+        let associateResult = CGAssociateMouseAndMouseCursorPosition(0)
+        guard associateResult == .success else {
+            stopControl()
+            return failStart("無法分離本機游標（CGError \(associateResult.rawValue)）。")
         }
-        lastMousePosition = NSEvent.mouseLocation
-        CGAssociateMouseAndMouseCursorPosition(0)
+        mouseDisassociated = true
+        let origin = Self.localCursorPosition()
+        let display = edgeEntry?.displayID ?? NSScreen.screens.first(where: {
+            $0.frame.contains(NSEvent.mouseLocation)
+        }).flatMap(RemoteBoundaryController.displayID(for:)) ?? CGMainDisplayID()
+        let hideResult = CGDisplayHideCursor(display)
+        guard hideResult == .success else {
+            stopControl()
+            return failStart("無法隱藏本機游標（CGError \(hideResult.rawValue)）。")
+        }
+        hiddenCursorDisplay = display
+        // Park away from the screen edge so a hidden cursor cannot keep
+        // activating a hot corner, Dock, or the island. Keep the real return
+        // coordinate separate from this temporary anchor.
+        localCursorOrigin = origin
+        let bounds = CGDisplayBounds(display)
+        let anchor = Self.cursorAnchor(near: edgeEntry?.quartzPoint ?? origin, in: bounds)
+        guard CGWarpMouseCursorPosition(anchor) == .success else {
+            stopControl()
+            return failStart("無法固定本機游標位置，未切換至 Windows。")
+        }
+        localCursorAnchor = anchor
+        lastCursorCorrection = ProcessInfo.processInfo.systemUptime
+        cursorDriftLogged = false
+
+        guard let tap = eventTap, CGEvent.tapIsEnabled(tap: tap) else {
+            stopControl()
+            return failStart("本機輸入攔截未能啟用，未切換至 Windows。")
+        }
+        let currentType = IslandTypeManager.shared.getNowIslandType()
+        if currentType != .RemoteControl { lastTimeIslandType = currentType }
+        isControling = true
+        exitRequested = false
+        initialTCPOnlyUntil = info.supportsEdgeReturn ? ProcessInfo.processInfo.systemUptime + 0.35 : 0
+        guard RemoteBoundaryController.shared.beginRemoteSession(client: info, socket: ConnectSocket,
+                                                                  entry: edgeEntry) else {
+            showDisconnectedAlertAndStop()
+            return failStart("傳送跨界配置時連線中斷。")
+        }
+        startExitWatchdog()
+        IslandTypeManager.shared.OutsideChangeIslandType(to: .RemoteControl)
+        cancelReconnect()
+        stopBroadcastWorkItem?.cancel()
+        stopBroadcastWorkItem = nil
+        activeBroadcaster?.stopBroadcasting()
+        activeBroadcaster = nil
+
+        let fileClipboard = RemoteFileTransfer.shared.begin(peer: info, socket: ConnectSocket)
+        if !fileClipboard, let copied = NSPasteboard.general.string(forType: .string) {
+            // Windows uses a line-delimited parser. Embedded newlines would be
+            // interpreted as separate protocol commands, so send one text line.
+            let line = copied.replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+            if !ConnectSocket.sendResponseAsync("clipboard:\(line)", to: clientInfo) {
+                showDisconnectedAlertAndStop()
+                return failStart("傳送剪貼簿時連線中斷。")
+            }
+        }
+        lastStartError = nil
         return true
     }
 
-    func HandleInputEvent(_ event: CGEvent) {
-        if isSelfGenerated(event) { return }
-        
-        let isKeyboardEvent = (event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged)
-        if isKeyboardEvent && !SwitchToABC() { return }
-        
-        if isKeyboardEvent,
-           let nsEvent = NSEvent(cgEvent: event),
-           event.type == .keyDown || event.type == .flagsChanged {
-            let keyCode = nsEvent.keyCode
-            let flags = nsEvent.modifierFlags
+    /// Convert AppKit's bottom-up global cursor location to Quartz global coordinates.
+    private static func localCursorPosition() -> CGPoint {
+        let point = NSEvent.mouseLocation
+        return CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).maxY - point.y)
+    }
 
-            // ✅ 偵測中斷熱鍵：Command + Option + Escape（keyCode 53 是 Esc）
-            if (flags.contains(.command) && flags.contains(.option) && flags.contains(.control) && keyCode == kVK_ANSI_U)
-                || (flags.contains(.command) && flags.contains(.option) && keyCode == 53)
-            {
-                stopControl()
-                ConnectSocket?.stop()
-                return
-            }
+    private static func cursorAnchor(near point: CGPoint, in bounds: CGRect) -> CGPoint {
+        let insetX = min(48, bounds.width / 2)
+        let insetY = min(48, bounds.height / 2)
+        return CGPoint(x: max(bounds.minX + insetX, min(bounds.maxX - insetX, point.x)),
+                       y: max(bounds.minY + insetY, min(bounds.maxY - insetY, point.y)))
+    }
+
+    /// Cursor disassociation is documented for foreground apps. When running
+    /// as a background helper, the absolute cursor may drift even though the
+    /// event filter consumes input. Reassert the lock only when necessary.
+    private func checkLocalCursorLock() {
+        guard isControling, !exitRequested, let anchor = localCursorAnchor else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastCursorCorrection >= 0.1 else { return }
+        let point = Self.localCursorPosition()
+        guard hypot(point.x - anchor.x, point.y - anchor.y) > 2 else { return }
+        lastCursorCorrection = now
+        if !cursorDriftLogged {
+            print("遠端控制：偵測到本機游標漂移，重新固定游標（App active=\(NSApp.isActive)）")
+            cursorDriftLogged = true
         }
-        
-        var info: [String: Any] = [:]
-
-        switch event.type {
-        case .keyDown, .keyUp:
-            if let nsEvent = NSEvent(cgEvent: event) {
-                let hid = KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode)
-                info["eventType"] = "\(event.type.rawValue)"
-                info["keyCode"] = nsEvent.keyCode
-                info["hidpage"] = hid.page
-                info["hidusage"] = hid.usage
-                info["key"] = nsEvent.charactersIgnoringModifiers ?? "?"
-                let flags = nsEvent.modifierFlags
-                var ModifiersUsage: [UInt16] = []
-                var ModifiersPage: [UInt16] = []
-                
-                if flags.contains(.command) || flags.contains(.shift) || flags.contains(.control) || flags.contains(.option) {
-                    ModifiersUsage.append(hid.usage)
-                    ModifiersPage.append(hid.page)
-                }
-                
-                info["ModifiersUsage"] = ModifiersUsage
-                info["ModifiersPage"] = ModifiersPage
-            }
-            
-        case .flagsChanged:
-            if let nsEvent = NSEvent(cgEvent: event) {
-                let flags = nsEvent.modifierFlags
-                info["eventType"] = "\(event.type.rawValue)"
-                info["keyCode"] = nsEvent.keyCode
-                info["key"] = "modifier"
-                var ModifiersUsage: [UInt16] = []
-                var ModifiersPage: [UInt16] = []
-                
-                if flags.contains(.command) || flags.contains(.shift) || flags.contains(.control) || flags.contains(.option) {
-                    let hid = KeycodeTransfer.hidFromMacKeyCode(nsEvent.keyCode)
-                    ModifiersUsage.append(hid.usage)
-                    ModifiersPage.append(hid.page)
-                }
-                
-                info["ModifiersUsage"] = ModifiersUsage
-                info["ModifiersPage"] = ModifiersPage
-            }
-        case .mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-                .leftMouseDragged, .rightMouseDragged, .scrollWheel, .otherMouseDown, .otherMouseDragged, .otherMouseUp:
-            info["eventType"] = "\(event.type.rawValue)"
-            let x: CGFloat = CGFloat(event.getIntegerValueField(.mouseEventDeltaX))
-            let y: CGFloat = CGFloat(event.getIntegerValueField(.mouseEventDeltaY))
-
-            info["position"] = ["x": x, "y": y]
-            if event.type == .scrollWheel {
-                info["scrollDeltaY"] = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
-            }
-            postMouseMove(to: lastMousePosition)
-        default:
+        // Warp does not post a mouse input event. Correct outside the event
+        // callback so raw relative movement remains available to Windows.
+        let association = CGAssociateMouseAndMouseCursorPosition(0)
+        let warp = CGWarpMouseCursorPosition(anchor)
+        guard association == .success, warp == .success else {
+            print("遠端控制：無法維持本機游標鎖定（\(association.rawValue), \(warp.rawValue)）")
+            requestEmergencyExit()
             return
         }
+    }
 
-        if let json = try? JSONSerialization.data(withJSONObject: info),
-           let jsonString = String(data: json, encoding: .utf8) {
-            guard let ConnectSocket = self.ConnectSocket else {
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "連線失敗"
-                    alert.informativeText = "socket server還沒啟動"
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: "確定")
-                    alert.runModal()
-                }
-                stopControl()
-                return
+    /// Quartz may silently clear event bits for which access is unavailable.
+    private func ownEventTaps() -> [CGEventTapInformation]? {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success else { return nil }
+        var entries = [CGEventTapInformation](repeating: CGEventTapInformation(),
+                                              count: Int(count) + 16)
+        guard CGGetEventTapList(UInt32(entries.count), &entries, &count) == .success else { return nil }
+        return entries.prefix(Int(count)).filter { $0.tappingProcess == getpid() }
+    }
+
+    private func installInputTap(mask: CGEventMask, permissions: RemoteControlPermissions) -> Bool {
+        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        // Use the earliest active tap permitted by the OS; otherwise try the session.
+        for location in [CGEventTapLocation.cghidEventTap, .cgSessionEventTap] {
+            let before = ownEventTaps().map { Set($0.map(\.eventTapID)) }
+            guard let tap = CGEvent.tapCreate(tap: location, place: .headInsertEventTap,
+                                              options: .defaultTap, eventsOfInterest: mask,
+                                              callback: eventTapCallback, userInfo: refcon) else { continue }
+            guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+                CFMachPortInvalidate(tap)
+                continue
             }
-            
-            let now = CACurrentMediaTime()
-            let shouldProbeAlive = isKeyboardEvent || (now - lastAliveCheckTime > 0.5)
-            if shouldProbeAlive {
-                lastAliveCheckTime = now
-                if !ConnectSocket.isAlive(info: self.clientInfo) {
-                    showDisconnectedAlertAndStop()
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            let info = ownEventTaps()?.first(where: { entry in
+                entry.tapPoint == location && entry.processBeingTapped == 0 &&
+                    (before.map { !$0.contains(entry.eventTapID) } ?? true)
+            })
+            let complete: Bool
+            if let info {
+                complete = info.options == .defaultTap && info.enabled &&
+                    (info.eventsOfInterest & mask) == mask
+            } else {
+                // Enumeration may be unavailable. Do not accept a potential
+                // mouse-only filter unless both permission preflights pass.
+                complete = permissions.canPost && permissions.canListen
+            }
+            if complete && CGEvent.tapIsEnabled(tap: tap) {
+                eventTap = tap
+                runLoopSource = source
+                print("遠端控制：已啟用 \(location == .cghidEventTap ? "HID" : "Session") Event Tap（\(info == nil ? "權限預檢" : "完整事件遮罩")）")
+                return true
+            }
+            print("遠端控制：攔截不完整，拒絕 \(location) Event Tap")
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFMachPortInvalidate(tap)
+        }
+        return false
+    }
+
+    private static let modifierKeys: [UInt16: (flag: NSEvent.ModifierFlags, side: UInt, pair: UInt)] = [
+        56: (.shift, 0x02, 0x06), 60: (.shift, 0x04, 0x06),
+        59: (.control, 0x01, 0x2001), 62: (.control, 0x2000, 0x2001),
+        58: (.option, 0x20, 0x60), 61: (.option, 0x40, 0x60),
+        55: (.command, 0x08, 0x18), 54: (.command, 0x10, 0x18),
+        57: (.capsLock, 0, 0)
+    ]
+
+    private func modifierPressed(for key: UInt16, flags: NSEvent.ModifierFlags, rawFlags: UInt64) -> Bool {
+        guard let modifier = Self.modifierKeys[key], flags.contains(modifier.flag) else { return false }
+        // Quartz's device-dependent bits distinguish left/right even when the
+        // other side remains held. Aggregate flags remain the primary check.
+        if modifier.pair != 0 {
+            let raw = UInt(truncatingIfNeeded: rawFlags)
+            if raw & modifier.pair != 0 { return raw & modifier.side != 0 }
+            // Some synthesized events omit side bits; flagsChanged represents
+            // a transition, so a tracked key with its aggregate flag still on
+            // is being released while the other side remains pressed.
+            return !pressedModifiers.contains(key)
+        }
+        return true
+    }
+
+    private func addModifierFields(_ info: inout [String: Any], flags: NSEvent.ModifierFlags) {
+        let active = pressedModifiers.filter { key in
+            guard let modifier = Self.modifierKeys[key], key != 57 else { return false }
+            return flags.contains(modifier.flag)
+        }.sorted()
+        let usages = active.map { KeycodeTransfer.hidFromMacKeyCode($0) }
+        info["ModifiersUsage"] = usages.map { $0.usage }
+        info["ModifiersPage"] = usages.map { $0.page }
+        // Some legacy peers only test if this array is empty. Preserve that
+        // signal when a modifier was held before the remote session started.
+        if usages.isEmpty, let key = Self.modifierKeys.keys.sorted().first(where: {
+            $0 != 57 && flags.contains(Self.modifierKeys[$0]!.flag)
+        }) {
+            let hid = KeycodeTransfer.hidFromMacKeyCode(key)
+            info["ModifiersUsage"] = [hid.usage]
+            info["ModifiersPage"] = [hid.page]
+        }
+    }
+
+    // Check raw Quartz flags before NSEvent conversion or self-event filtering.
+    fileprivate func isExitShortcut(type: CGEventType, event: CGEvent) -> Bool {
+        guard type == .keyDown else { return false }
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        let flags = event.flags
+        guard flags.contains([.maskCommand, .maskAlternate]) else { return false }
+        return key == Int64(kVK_Escape) || (key == Int64(kVK_ANSI_U) && flags.contains(.maskControl))
+    }
+
+    fileprivate func requestEmergencyExit() {
+        guard isControling, !exitRequested else { return }
+        exitRequested = true
+        // Do not invalidate a Mach port from inside its own callback.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.exitRequested else { return }
+            self.stopControl()
+        }
+    }
+
+    private func startExitWatchdog() {
+        exitWatchdog?.invalidate()
+        toggleShortcutArmed = false // the start hotkey may still be held
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self, self.isControling else { return }
+            // Some system shortcuts never arrive at a session event tap.
+            // Poll only during an active session; no idle input monitoring.
+            for state in [CGEventSourceStateID.hidSystemState, .combinedSessionState] {
+                let flags = CGEventSource.flagsState(state)
+                if flags.contains([.maskCommand, .maskAlternate]),
+                   CGEventSource.keyState(state, key: CGKeyCode(kVK_Escape)) {
+                    self.requestEmergencyExit()
                     return
                 }
             }
-            
-            if !ConnectSocket.sendResponse(jsonString, to: clientInfo) {
-                showDisconnectedAlertAndStop()
+            let state = CGEventSourceStateID.hidSystemState
+            let flags = CGEventSource.flagsState(state)
+            let toggle = flags.contains([.maskCommand, .maskAlternate, .maskControl]) &&
+                CGEventSource.keyState(state, key: CGKeyCode(kVK_ANSI_U))
+            if !toggle { self.toggleShortcutArmed = true }
+            if toggle && self.toggleShortcutArmed { self.requestEmergencyExit(); return }
+            if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
+                self.requestEmergencyExit()
+                return
             }
+            self.checkLocalCursorLock()
+        }
+        exitWatchdog = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func HandleInputEvent(_ event: CGEvent) {
+        guard isControling, !exitRequested, !isSelfGenerated(event) else { return }
+        guard let ConnectSocket = self.ConnectSocket else {
+            showDisconnectedAlertAndStop()
+            return
+        }
+
+        let type = event.type
+        let canUseFastInput = ProcessInfo.processInfo.systemUptime >= initialTCPOnlyUntil
+        let isKeyboard = type == .keyDown || type == .keyUp || type == .flagsChanged
+        var info: [String: Any] = ["eventType": "\(type.rawValue)"]
+        if isKeyboard {
+            guard let nsEvent = NSEvent(cgEvent: event) else { return }
+            let key = nsEvent.keyCode
+            let flags = nsEvent.modifierFlags
+            let hid = KeycodeTransfer.hidFromMacKeyCode(key)
+            info["keyCode"] = key
+            info["hidpage"] = hid.page
+            info["hidusage"] = hid.usage
+            if type == .flagsChanged {
+                info["key"] = "modifier"
+                if Self.modifierKeys[key] != nil {
+                    let pressed = modifierPressed(for: key, flags: flags, rawFlags: event.flags.rawValue)
+                    info["modifierPressed"] = pressed
+                    if pressed { pressedModifiers.insert(key) }
+                    else { pressedModifiers.remove(key) }
+                }
+            } else {
+                info["key"] = nsEvent.charactersIgnoringModifiers ?? "?"
+            }
+            addModifierFields(&info, flags: flags)
+        } else {
+            let dx = event.getIntegerValueField(.mouseEventDeltaX)
+            let dy = event.getIntegerValueField(.mouseEventDeltaY)
+            switch type {
+            case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                let mayReturn = type == .mouseMoved && NSEvent.pressedMouseButtons == 0 &&
+                    event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift]).isEmpty
+                if RemoteBoundaryController.shared.shouldReturn(dx: dx, dy: dy, canReturn: mayReturn) {
+                    stopControl()
+                    return
+                }
+                if canUseFastInput && ConnectSocket.sendFastInput(.init(kind: .mouseMove, dx: dx, dy: dy), to: clientInfo) { return }
+            case .scrollWheel:
+                let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+                let x = event.getDoubleValueField(continuous ? .scrollWheelEventPointDeltaAxis2 : .scrollWheelEventDeltaAxis2)
+                let y = event.getDoubleValueField(continuous ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventDeltaAxis1)
+                if canUseFastInput && ConnectSocket.sendFastInput(.init(kind: .scroll, dx: dx, dy: dy,
+                                                      scrollX: x, scrollY: y, continuous: continuous), to: clientInfo) { return }
+                info["scrollDeltaX"] = x
+                info["scrollDeltaY"] = y
+                info["scrollContinuous"] = continuous
+            case .otherMouseDown, .otherMouseUp:
+                info["buttonNumber"] = event.getIntegerValueField(.mouseEventButtonNumber)
+            case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+                break
+            default:
+                return
+            }
+            info["position"] = ["x": dx, "y": dy]
+        }
+
+        if let json = try? JSONSerialization.data(withJSONObject: info),
+           let jsonString = String(data: json, encoding: .utf8),
+           !ConnectSocket.sendResponseAsync(jsonString, to: clientInfo) {
+            showDisconnectedAlertAndStop()
         }
     }
-    
+
     private func showDisconnectedAlertAndStop() {
+        guard isControling else { return }
+        stopControl()
         DispatchQueue.main.async {
             let alert = NSAlert()
             alert.messageText = "連線失敗"
@@ -226,22 +443,87 @@ class RemoteInputInterceptor {
             alert.addButton(withTitle: "確定")
             alert.runModal()
         }
-        stopControl()
     }
 
     func stopControl() {
-        CGAssociateMouseAndMouseCursorPosition(1)
-        IslandTypeManager.shared.OutsideChangeIslandType(to: lastTimeIslandType)
+        guard isControling || eventTap != nil || hiddenCursorDisplay != nil || mouseDisassociated else { return }
+        let wasControlling = isControling
+        if wasControlling { RemoteFileTransfer.shared.end(peer: clientInfo) }
+        isControling = false
+        exitRequested = false
+        exitWatchdog?.invalidate()
+        exitWatchdog = nil
+        if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         }
-        if let tap = eventTap {
-            CFMachPortInvalidate(tap)
-        }
+        if let tap = eventTap { CFMachPortInvalidate(tap) }
         runLoopSource = nil
         eventTap = nil
-        isControling = false
+        pressedModifiers.removeAll()
+        initialTCPOnlyUntil = 0
+
+        if wasControlling {
+            // Keep TCP alive: release is ordered after all prior reliable input.
+            // A later startContorl() can reuse this connection immediately.
+            ConnectSocket?.sendResponseAsync("release:", to: clientInfo)
+            if clientInfo.supportsEdgeReturn {
+                ConnectSocket?.sendResponseAsync("boundary:{\"enabled\":false}", to: clientInfo)
+            }
+            IslandTypeManager.shared.OutsideChangeIslandType(to: lastTimeIslandType)
+        }
+        let originalCursor = localCursorOrigin
+        localCursorAnchor = nil
+        localCursorOrigin = nil
+        if mouseDisassociated {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            mouseDisassociated = false
+        }
+        // Restore the precise remote edge (or original local point for a
+        // hotkey session) while the cursor is still hidden.
+        RemoteBoundaryController.shared.remoteSessionEnded(fallbackCursorPoint: originalCursor)
+        if let display = hiddenCursorDisplay {
+            CGDisplayShowCursor(display)
+            hiddenCursorDisplay = nil
+        }
         SwitchToCurrent()
+    }
+
+    private func cancelReconnect() {
+        stopReconnectWorkItem?.cancel()
+        stopReconnectWorkItem = nil
+        ReconnectTimer?.invalidate()
+        ReconnectTimer = nil
+    }
+
+    private func createSocketIfNeeded() {
+        guard ConnectSocket == nil else { return }
+        let socket = SocketServer()
+        socket.onDisconnect = { [weak self] info in
+            guard let self, self.isControling, self.clientInfo.connectionID == info.connectionID else { return }
+            self.showDisconnectedAlertAndStop()
+        }
+        socket.onClipboard = { [weak self] info, text in
+            // A retained idle connection must not overwrite the Mac clipboard
+            // when the user has switched back to local work.
+            guard let self, self.isControling, self.clientInfo.connectionID == info.connectionID else { return }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        }
+        socket.onEdgeReturn = { [weak self] info, edge, pos in
+            guard let self, self.isControling, info.supportsEdgeReturn,
+                  self.clientInfo.connectionID == info.connectionID else { return }
+            RemoteBoundaryController.shared.handleRemoteEdgeReturn(edge: edge, pos: pos)
+        }
+        ConnectSocket = socket
+    }
+
+    /// Passive TCP listener for Windows' remembered-IP/direct-connect mode.
+    /// Starting discovery is independent and never required for listening.
+    func ensureServerListening() {
+        createSocketIfNeeded()
+        ConnectSocket?.start()
     }
 
     func startFoundOtherComputer(DetectionTime: Double = RemoteInputInterceptor.DetectionTime, DetectionInterval: Double = RemoteInputInterceptor.DetectionInterval) {
@@ -249,11 +531,10 @@ class RemoteInputInterceptor {
         stopBroadcastWorkItem = nil
         activeBroadcaster?.stopBroadcasting()
         
+        ensureServerListening()
         let broadcaster = UDPBroadcaster(message: "Remote Control is finding other computer")
         activeBroadcaster = broadcaster
         broadcaster.startBroadcasting(interval: DetectionInterval)
-        ConnectSocket = ConnectSocket ?? SocketServer()
-        ConnectSocket?.start()
         
         let work = DispatchWorkItem { [weak self] in
             broadcaster.stopBroadcasting()
@@ -266,30 +547,35 @@ class RemoteInputInterceptor {
         DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime, execute: work)
     }
     
-    func ReconnectToLastComputer(DetectionTime: Double = 1, DetectionInterval: Double = 0.1) {
+    func stopFindingComputers() {
+        stopBroadcastWorkItem?.cancel()
+        stopBroadcastWorkItem = nil
+        activeBroadcaster?.stopBroadcasting()
+        activeBroadcaster = nil
+    }
+
+    func ReconnectToLastComputer(DetectionTime: Double = 1, DetectionInterval: Double = 0.1,
+                                 onFailure: (() -> Void)? = nil) {
+        guard !isControling else { return }
+        cancelReconnect()
+        if startContorl() { return }
+        guard CGPreflightPostEventAccess() else {
+            onFailure?()
+            return
+        }
         startFoundOtherComputer(DetectionTime: DetectionTime, DetectionInterval: DetectionInterval)
-        stopReconnectWorkItem?.cancel()
-        stopReconnectWorkItem = nil
-        ReconnectTimer?.invalidate()
-        ReconnectTimer = nil
         ReconnectTimer = Timer.scheduledTimer(withTimeInterval: DetectionInterval, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            if self.startContorl() {
-                self.stopReconnectWorkItem?.cancel()
-                self.stopReconnectWorkItem = nil
-                self.ReconnectTimer?.invalidate()
-                self.ReconnectTimer = nil
-            }
+            _ = self?.startContorl() // success cancels both timers
         }
         let stopWork = DispatchWorkItem { [weak self] in
-            self?.ReconnectTimer?.invalidate()
-            self?.ReconnectTimer = nil
-            self?.stopReconnectWorkItem = nil
+            guard let self else { return }
+            self.cancelReconnect()
+            if !self.isControling && !self.startContorl() { onFailure?() }
         }
         stopReconnectWorkItem = stopWork
         DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime, execute: stopWork)
     }
-    
+
     func rememberCurrentInputSource() {
         guard let currentInputSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
             return
@@ -328,44 +614,20 @@ class RemoteInputInterceptor {
     func SwitchToCurrent() {
         guard let source = CurrentInputSource else { return }
         _ = TISSelectInputSource(source)
-    }
-    
-    private func tagAsSelfEvent(_ event: CGEvent) {
-        event.setIntegerValueField(.eventSourceUserData, value: selfEventTag)
-    }
-    
-    func postMouseMove(to point: CGPoint) {
-        CGAssociateMouseAndMouseCursorPosition(1)
-        guard let src = CGEventSource(stateID: .hidSystemState),
-              let e = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
-            print("Move failed")
-            return
-        }
-        tagAsSelfEvent(e) // 標記為本程式事件
-        e.post(tap: .cghidEventTap)
-//        DispatchQueue.main.async {
-            CGWarpMouseCursorPosition(point)
-//            
-//        }
-        
+        CurrentInputSource = nil
     }
     
     fileprivate func handleTapDisabled() {
-        if let tap = eventTap, isControling {
-            CGEvent.tapEnable(tap: tap, enable: true)
-        }
+        // Fail open on a disabled tap. Re-enabling indefinitely can trap the
+        // user with a hidden and disassociated local cursor.
+        if isControling { print("遠端控制：Event Tap 已停用，結束接管並還原游標") }
+        requestEmergencyExit()
     }
     
     fileprivate func isSelfGenerated(_ event: CGEvent) -> Bool {
-        // 第一層：PID 比對（本程式產生的 Quartz 事件，通常會帶本 PID）
-        let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
-        if pid == selfPID { return true }
-
-        // 第二層：自訂 userData 標記
-        let tag = event.getIntegerValueField(.eventSourceUserData)
-        if tag == selfEventTag { return true }
-
-        return false
+        // Only skip explicitly tagged synthetic events. A source PID is not
+        // proof of synthetic input and must not bypass an active local filter.
+        event.getIntegerValueField(.eventSourceUserData) == selfEventTag
     }
     
 }
@@ -386,8 +648,17 @@ func eventTapCallback(
         interceptor.handleTapDisabled()
         return Unmanaged.passUnretained(event)
     }
+    if interceptor.isControling, interceptor.isExitShortcut(type: type, event: event) {
+        interceptor.requestEmergencyExit()
+        return nil
+    }
     if interceptor.isSelfGenerated(event) {
         return Unmanaged.passUnretained(event)
+    }
+    guard interceptor.isControling else {
+        // A nested run-loop dispatch during cursor/IME setup must not deliver
+        // local clicks after the local filter has acquired input.
+        return interceptor.isAcquiringInput ? nil : Unmanaged.passUnretained(event)
     }
     interceptor.HandleInputEvent(event)
     return nil // 阻止本地處理（可改為 return event 傳下去）
@@ -426,17 +697,25 @@ func getCurrentScreenMouseInfo() -> ScreenMouseInfo? {
 
 extension AppDelegate{
     func SetShortCutKey() {
+        let boundary = RemoteBoundaryController.shared
+        boundary.installMonitorsIfNeeded()
+        RemoteInputInterceptor.shared.ensureServerListening()
+        if boundary.configuration.enabled, boundary.configuration.target != nil {
+            RemoteInputInterceptor.shared.startFoundOtherComputer()
+        }
         HotKeyManager.shared.registerHotKey(
             keyCode: UInt32(kVK_ANSI_U),
             modifiers: UInt32(cmdKey | optionKey | controlKey)
         ) { [weak self] in
-            let t: Double = 1
-            let i: Double = 0.1
-            RemoteInputInterceptor.shared.ReconnectToLastComputer(DetectionTime: t, DetectionInterval: i)
-            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
-                if !RemoteInputInterceptor.shared.isControling {
-                    self?.showRemoteControlChooseWindow()
-                }
+            let interceptor = RemoteInputInterceptor.shared
+            if interceptor.isControling {
+                interceptor.stopControl()
+                return
+            }
+            // Warm TCP connection: no discovery delay or selection window.
+            if interceptor.startContorl() { return }
+            interceptor.ReconnectToLastComputer(DetectionTime: 1, DetectionInterval: 0.1) { [weak self] in
+                self?.showRemoteControlChooseWindow()
             }
         }
     }

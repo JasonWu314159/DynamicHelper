@@ -25,6 +25,8 @@ struct ClockDashboardView: View {
         }
     }
 
+    @AppStorage(InteractionPreferences.clockDefaultTab) private var defaultTab = "last"
+    @AppStorage(InteractionPreferences.agendaDays) private var agendaDays = 30
     @AppStorage("ClockDashboard.tab") private var selectedTab = Tab.calendar.rawValue
     @StateObject private var agenda = ClockAgendaStore()
     private let accent = Color(red: 0.72, green: 0.62, blue: 1.0)
@@ -58,7 +60,11 @@ struct ClockDashboardView: View {
             .padding(.horizontal, 12)
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .onAppear { agenda.refresh() }
+        .onAppear {
+            if Tab(rawValue: defaultTab) != nil { selectedTab = defaultTab }
+            agenda.refresh()
+        }
+        .onChange(of: agendaDays) { _, _ in agenda.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
             agenda.refresh()
         }
@@ -140,7 +146,7 @@ struct ClockDashboardView: View {
                         }
                     }
                 } else {
-                    secondaryText("未來 30 天沒有行程")
+                    secondaryText("未來 \(InteractionPreferences.calendarDays) 天沒有行程")
                 }
             } else {
                 permissionRow(title: "行事曆", status: agenda.eventAccess,

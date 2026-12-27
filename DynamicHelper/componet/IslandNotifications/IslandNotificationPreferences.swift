@@ -9,6 +9,20 @@ enum IslandNotificationPreferences {
     static let newAppsEnabledKey = "IslandNotifications.newAppsEnabled"
     static let hideNativeBannerKey = "IslandNotifications.hideNativeBanner"
     static var hideNativeBanner: Bool { UserDefaults.standard.bool(forKey: hideNativeBannerKey) }
+    static let nativeBannerModeKey = "IslandNotifications.nativeBannerMode"
+    enum NativeBannerMode: String, CaseIterable, Identifiable {
+        case all, matched
+        var id: String { rawValue }
+        var title: String { self == .all ? "全部隱藏" : "比對後隱藏" }
+    }
+    static var nativeBannerMode: NativeBannerMode {
+        NativeBannerMode(rawValue: UserDefaults.standard.string(forKey: nativeBannerModeKey) ?? "") ?? .all
+    }
+    static var hideAllNativeBanners: Bool { hideNativeBanner && nativeBannerMode == .all }
+    static func canArmUnconditionalHiding(requested: Bool, monitoring: Bool, locked: Bool,
+                                          islandVisible: Bool, sourceReadable: Bool) -> Bool {
+        requested && monitoring && !locked && islandVisible && sourceReadable
+    }
     static func watchdogInterval(watcherHealthy: Bool, nativeHiding: Bool) -> TimeInterval {
         nativeHiding ? 1 : (watcherHealthy ? 5 : 2)
     }

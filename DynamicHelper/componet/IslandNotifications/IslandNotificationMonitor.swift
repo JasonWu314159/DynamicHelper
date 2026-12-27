@@ -41,6 +41,9 @@ final class IslandNotificationMonitor: ObservableObject {
     private var reader = IslandNotificationReader()
     private var observers: [NSObjectProtocol] = []
     private var locked = false
+    private var islandViewAvailable = false
+    private var readableSourceAvailable = false
+    private var consecutiveReadFailures = 0
 
     private init() {
         knownApps = catalogue.apps
@@ -66,7 +69,9 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func start() {
+        islandViewAvailable = true
         if timer == nil { reload() }
+        else { configureNativeWake() }
     }
 
     func reload() {
@@ -75,6 +80,8 @@ final class IslandNotificationMonitor: ObservableObject {
         fileWatcher.stop()
         stopNativeWake()
         watcherHealthy = false
+        readableSourceAvailable = false
+        consecutiveReadFailures = 0
         readWork?.cancel()
         readWork = nil
         readPending = false
@@ -97,9 +104,19 @@ final class IslandNotificationMonitor: ObservableObject {
     private func configureNativeWake() {
         guard timer != nil, !locked, IslandNotificationPreferences.hideNativeBanner else {
             stopNativeWake()
+            bannerManager.setHideAll(false)
             return
         }
         nativeWakeObserver.ensureRunning { [weak self] in self?.nativeWindowCreated() }
+        configureUnconditionalHiding()
+    }
+
+    private func configureUnconditionalHiding() {
+        let enabled = IslandNotificationPreferences.canArmUnconditionalHiding(
+            requested: IslandNotificationPreferences.hideAllNativeBanners,
+            monitoring: timer != nil, locked: locked, islandVisible: islandViewAvailable,
+            sourceReadable: readableSourceAvailable)
+        bannerManager.setHideAll(enabled)
     }
 
     private func stopNativeWake() {
@@ -116,6 +133,9 @@ final class IslandNotificationMonitor: ObservableObject {
             print("[DH-NATIVE-BANNER] 收到 AX 原生視窗事件")
         }
         #endif
+        // In unconditional mode, hide the native window immediately, independently
+        // of how long the existing database reader takes to receive its contents.
+        if IslandNotificationPreferences.hideAllNativeBanners { bannerManager.wakeHideAll() }
         // AX is an urgent signal; replace any pending debounced file read.
         poll(trigger: "AX", urgent: true)
         // A native window can precede the database commit. One coalesced follow-up
@@ -177,7 +197,8 @@ final class IslandNotificationMonitor: ObservableObject {
             self.poll(trigger: "檔案事件／補讀")
         }
         readWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        let debounce = IslandNotificationPreferences.hideNativeBanner ? 0.025 : 0.15
+        DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
     }
 
     private func poll(trigger: String = "啟動／喚醒", urgent: Bool = false) {
@@ -219,6 +240,25 @@ final class IslandNotificationMonitor: ObservableObject {
                 let mode = self.watcherHealthy ? "事件優先" : self.fileWatcher.isRunning ? "部分事件＋輪詢" : "備援輪詢"
                 let status = dbOK || remoteOK ? "\(mode) · \(sourceStatus)" : "無法讀取，請確認完整磁碟取用權限"
                 if self.status != status { self.status = status }
+                // Do not globally hide banners if both data sources become unreadable.
+                // A single transient SQLite busy/read failure must not flash a parked banner.
+                if dbOK || remoteOK {
+                    self.consecutiveReadFailures = 0
+                    if !self.readableSourceAvailable {
+                        self.readableSourceAvailable = true
+                        self.configureUnconditionalHiding()
+                    }
+                } else {
+                    self.consecutiveReadFailures += 1
+                    if self.consecutiveReadFailures >= 3 && self.readableSourceAvailable {
+                        self.readableSourceAvailable = false
+                        self.configureUnconditionalHiding()
+                    }
+                    if !self.readableSourceAvailable && IslandNotificationPreferences.hideAllNativeBanners &&
+                        self.nativeBannerStatus != "通知讀取失敗，暫停全部隱藏" {
+                        self.nativeBannerStatus = "通知讀取失敗，暫停全部隱藏"
+                    }
+                }
                 let deliveries = self.deduplicator.newDeliveries(list, since: cutoff)
                 // Discover sources even when they are disabled. Only display allowed apps.
                 if self.catalogue.record(deliveries, defaultEnabled: IslandNotificationPreferences.newAppsEnabled) {
@@ -242,9 +282,24 @@ final class IslandNotificationMonitor: ObservableObject {
         }
     }
 
+    func didAccept(_ admitted: [IslandNotification]) {
+        guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
+              IslandNotificationPreferences.hideNativeBanner,
+              !IslandNotificationPreferences.hideAllNativeBanners else { return }
+        let eligible = admitted.filter { !$0.id.hasPrefix("test-") && allows($0) }.map { sanitized($0) }
+        bannerManager.present(eligible)
+    }
+
+    func didDiscard(_ discarded: [IslandNotification]) {
+        guard IslandNotificationPreferences.hideNativeBanner,
+              !IslandNotificationPreferences.hideAllNativeBanners, !discarded.isEmpty else { return }
+        bannerManager.cancel(ids: Set(discarded.map(\.id)))
+    }
+
     func didPresent(_ notification: IslandNotification) {
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
-              IslandNotificationPreferences.hideNativeBanner, allows(notification) else { return }
+              IslandNotificationPreferences.hideNativeBanner,
+              !IslandNotificationPreferences.hideAllNativeBanners, allows(notification) else { return }
         guard !notification.id.hasPrefix("test-") else {
             nativeBannerStatus = "內建測試不會建立原生通知，請使用真實通知"
             return
@@ -253,18 +308,23 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func nativeBannerPreferenceChanged(_ enabled: Bool) {
-        if !enabled { bannerManager.end(); stopNativeWake() }
+        // Release the old mode before changing ownership of native windows.
+        bannerManager.end()
+        if !enabled { stopNativeWake() }
         else { configureNativeWake() }
         if timer != nil { configureFallbackTimer() }
         nativeBannerStatus = enabled ? "等待真實系統通知" : "未啟用"
     }
 
     func didCompletePresentation(id: String) {
-        if IslandNotificationPreferences.hideNativeBanner { bannerManager.complete(id: id) }
+        if IslandNotificationPreferences.hideNativeBanner && !IslandNotificationPreferences.hideAllNativeBanners {
+            bannerManager.complete(id: id)
+        }
     }
 
     func didEndPresentation(id: String? = nil) {
-        bannerManager.end(id: id)
+        if id == nil { islandViewAvailable = false }
+        if id == nil || !IslandNotificationPreferences.hideAllNativeBanners { bannerManager.end(id: id) }
     }
 
     private func saveCatalogue() {

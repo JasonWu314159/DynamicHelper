@@ -12,25 +12,34 @@ struct IslandNotificationQueue {
     private var maximumAge: TimeInterval = 300
     private var pending: [Entry] = []
 
-    mutating func configure(capacity: Int, maximumAge: TimeInterval, now: Date = Date()) {
+    @discardableResult
+    mutating func configure(capacity: Int, maximumAge: TimeInterval, now: Date = Date()) -> [IslandNotification] {
+        let before = pending.map(\.notification)
         self.capacity = max(1, capacity)
         self.maximumAge = max(1, maximumAge)
         prune(now: now)
         if pending.count > self.capacity { pending.removeLast(pending.count - self.capacity) }
+        let retained = Set(pending.map { $0.notification.id })
+        return before.filter { !retained.contains($0.id) }
     }
 
     mutating func transform(_ transform: (IslandNotification) -> IslandNotification) {
         pending = pending.map { Entry(notification: transform($0.notification), queuedAt: $0.queuedAt) }
     }
 
-    mutating func enqueue(_ notifications: [IslandNotification], now: Date = Date()) {
+    // Only these newly admitted entries may request early native-banner hiding.
+    @discardableResult
+    mutating func enqueue(_ notifications: [IslandNotification], now: Date = Date()) -> [IslandNotification] {
         prune(now: now)
+        var admitted: [IslandNotification] = []
         var ids = Set(pending.map { $0.notification.id })
         for notification in notifications {
             guard pending.count < capacity else { break }
             guard ids.insert(notification.id).inserted else { continue }
             pending.append(Entry(notification: notification, queuedAt: now))
+            admitted.append(notification)
         }
+        return admitted
     }
 
     // Arbitration can compare arrival order without consuming the notification.
@@ -45,13 +54,25 @@ struct IslandNotificationQueue {
         return pending.removeFirst().notification
     }
 
-    mutating func clear() {
+    @discardableResult
+    mutating func clear() -> [IslandNotification] {
+        let removed = pending.map(\.notification)
         pending.removeAll()
+        return removed
     }
 
-    mutating func remove(where predicate: (IslandNotification) -> Bool) {
-        pending.removeAll { predicate($0.notification) }
+    @discardableResult
+    mutating func remove(where predicate: (IslandNotification) -> Bool) -> [IslandNotification] {
+        var removed: [IslandNotification] = []
+        pending.removeAll {
+            guard predicate($0.notification) else { return false }
+            removed.append($0.notification)
+            return true
+        }
+        return removed
     }
+
+    var notifications: [IslandNotification] { pending.map(\.notification) }
 
     private mutating func prune(now: Date) {
         pending.removeAll { now.timeIntervalSince($0.queuedAt) > maximumAge }

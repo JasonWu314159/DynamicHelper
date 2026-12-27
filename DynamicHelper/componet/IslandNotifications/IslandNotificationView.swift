@@ -79,6 +79,7 @@ struct IslandNotificationSettings: View {
     @AppStorage(IslandNotificationMonitor.enabledKey) private var enabled = false
     @AppStorage(IslandNotificationMonitor.previewKey) private var preview = false
     @AppStorage(IslandNotificationPreferences.hideNativeBannerKey) private var hideNativeBanner = false
+    @AppStorage(IslandNotificationPreferences.nativeBannerModeKey) private var nativeBannerMode = IslandNotificationPreferences.NativeBannerMode.all.rawValue
     @AppStorage(IslandNotificationMonitor.durationKey) private var duration = 4
     @AppStorage(IslandNotificationPreferences.capacityKey) private var capacity = 32
     @AppStorage(IslandNotificationPreferences.maximumAgeKey) private var maximumAge = 300
@@ -114,9 +115,19 @@ struct IslandNotificationSettings: View {
                 Toggle("取代系統通知橫幅", isOn: $hideNativeBanner)
                     .disabled(!enabled)
                 if hideNativeBanner {
+                    Picker("屏蔽方式", selection: $nativeBannerMode) {
+                        ForEach(IslandNotificationPreferences.NativeBannerMode.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
                     LabeledContent("原生橫幅診斷", value: monitor.nativeBannerStatus)
-                    Text("需要輔助使用權限，且必須允許顯示通知內文。只暫時隱藏已顯示且內容可確認匹配的原生橫幅，不會清除通知中心的通知。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if nativeBannerMode == IslandNotificationPreferences.NativeBannerMode.all.rawValue {
+                        Text("直接隱藏所有可辨識的系統通知橫幅，不比對來源或內文。不受動態島 App 過濾或播放限制約束；未顯示於動態島的通知可能只留在通知中心。需輔助使用權限。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("需要輔助使用權限與通知內文。只隱藏已加入小窗佇列且可確認來源與內容相符的橫幅，不會清除通知中心的通知。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Button("開啟輔助使用設定") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                             NSWorkspace.shared.open(url)
@@ -209,6 +220,7 @@ struct IslandNotificationSettings: View {
         .formStyle(.grouped)
         .onChange(of: enabled) { _, _ in monitor.reload() }
         .onChange(of: hideNativeBanner) { _, enabled in monitor.nativeBannerPreferenceChanged(enabled) }
+        .onChange(of: nativeBannerMode) { _, _ in monitor.nativeBannerPreferenceChanged(hideNativeBanner) }
         .onChange(of: preview) { _, _ in monitor.reload() }
         .onChange(of: source) { _, _ in monitor.reload() }
         .onChange(of: capacity) { _, _ in monitor.playbackSettingsChanged.send(()) }

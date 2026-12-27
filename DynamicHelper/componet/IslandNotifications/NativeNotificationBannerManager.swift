@@ -1,5 +1,5 @@
 // Optional, reversible native banner hiding. Never dismisses notifications or alters their database.
-// Accessibility queries run on a private serial queue, during a committed island preview.
+// Accessibility queries run on a private serial queue after the notification is admitted to the island FIFO.
 import AppKit
 import ApplicationServices
 
@@ -7,6 +7,8 @@ struct NativeBannerMatch {
     let appNames: Set<String>
     let title: String?
     let body: String?
+    let isRemote: Bool
+    let sourceIDs: Set<String>
 
     static func normalized(_ text: String) -> String {
         // Native AX strings may add bidi controls, a presentation selector, or a
@@ -27,21 +29,84 @@ struct NativeBannerMatch {
         // A hidden preview has no safely correlatable content.
         title = Self.nonempty(notification.title)
         body = Self.nonempty(notification.body)
+        let remote = notification.id.hasPrefix("remote-")
+        isRemote = remote
+        sourceIDs = Set(IslandNotificationAppIdentity.identifiers(for: notification).compactMap(Self.safeBundleID))
         guard title != nil || body != nil else { return nil }
-        self.appNames = Set(appNames.map { Self.normalized($0).lowercased() }.filter { !$0.isEmpty })
+        let names = appNames + (notification.sourceDisplayName.map { [$0] } ?? [])
+        let genericLabels: Set<String> = ["iphone", "ipad", "apple watch", "通知", "跨裝置通知", "notification", "unknown"]
+        self.appNames = Set(names.map { Self.normalized($0).lowercased() }.filter {
+            !$0.isEmpty && (!remote || !genericLabels.contains($0))
+        })
         if self.appNames.isEmpty { return nil }
     }
 
-    func matchesSource(_ value: String) -> Bool {
-        let normalized = Self.normalized(value).lowercased()
-        // AXAttributedDescription may contain the app name followed by localized punctuation.
-        // Do not accept arbitrary substrings (e.g. Mail in Gmail).
-        return appNames.contains { app in
-            if normalized == app { return true }
-            guard normalized.hasPrefix(app) else { return false }
-            let rest = normalized.dropFirst(app.count).drop(while: { $0.isWhitespace })
-            return rest.first.map { ",，、:：;；".contains($0) } ?? false
+    // Explicit bundle-ID aliases for localized companion-app labels, never a
+    // generic substring or content-only match.
+    static func sourceAliases(for identifiers: [String]) -> [String] {
+        let known = Set(identifiers.map { IslandNotificationAppIdentity.normalize($0).lowercased() })
+        if known.contains("com.duolingo.duolingomobile") {
+            return ["Duolingo", "多鄰國", "多邻国"]
         }
+        return []
+    }
+
+    static func safeBundleID(_ value: String) -> String? {
+        let normalized = IslandNotificationAppIdentity.normalize(Self.normalized(value)).lowercased()
+        guard normalized.count <= 150, normalized.contains("."),
+              normalized.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
+                  !$0.isEmpty && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+              }) else { return nil }
+        return normalized
+    }
+
+    // Companion banners may prepend or append a device-origin label. Only accept
+    // known wrappers directly adjacent to the complete app name (never a substring).
+    private static let phonePrefixes = [
+        "from iphone:", "from iphone,", "iphone:", "iphone：", "iphone，", "iphone · ",
+        "來自 iphone：", "來自 iphone，", "来自 iphone：", "来自 iphone，",
+        "iphone 上的 ", "iphone 上的", "來自 iphone 的 ", "来自 iphone 的 "
+    ]
+    private static let phoneSuffixes = [
+        "(iphone)", "（iphone）", "· iphone", "from iphone",
+        "來自 iphone", "来自 iphone", "iphone 上的通知"
+    ]
+    private static let sourceSeparators = ",，、:：;；·"
+
+    private func sourceRemainder(_ value: String) -> String? {
+        let text = Self.normalized(value)
+        var variants = [text]
+        if isRemote {
+            let lower = text.lowercased()
+            for prefix in Self.phonePrefixes where lower.hasPrefix(prefix) {
+                variants.append(String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces))
+            }
+        }
+        for candidate in variants {
+            let lower = candidate.lowercased()
+            for app in appNames.sorted(by: { $0.count > $1.count }) where lower.hasPrefix(app) {
+                let rest = String(candidate.dropFirst(app.count)).trimmingCharacters(in: .whitespaces)
+                if rest.isEmpty { return "" }
+                if let separator = rest.first, Self.sourceSeparators.contains(separator) {
+                    return Self.normalized(String(rest.dropFirst()))
+                }
+                if isRemote {
+                    for suffix in Self.phoneSuffixes where rest.lowercased().hasPrefix(suffix) {
+                        let remaining = String(rest.dropFirst(suffix.count)).trimmingCharacters(in: .whitespaces)
+                        if remaining.isEmpty { return "" }
+                        if let separator = remaining.first, Self.sourceSeparators.contains(separator) {
+                            return Self.normalized(String(remaining.dropFirst()))
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    func matchesSource(_ value: String) -> Bool {
+        if let bundleID = Self.safeBundleID(value), sourceIDs.contains(bundleID) { return true }
+        return sourceRemainder(value) != nil
     }
 
     struct Fields {
@@ -132,20 +197,25 @@ struct NativeBannerMatch {
         return false
     }
 
+    func hasConflictingVisibleContent(_ fields: Fields) -> Bool {
+        let visible = cleanContent(fields.identified).filter { !appNames.contains($0.lowercased()) }
+        let expected = [title, body].compactMap { $0 }
+        guard !visible.isEmpty else { return false }
+        // During native exit, AX may expose only part of the original text.
+        // Don't treat missing fields alone as proof that the host was recycled.
+        if visible.count < expected.count {
+            return !visible.contains { value in expected.contains { evidence($0, value) != .none } }
+        }
+        return !matchesContent(fields: fields)
+    }
+
     func matchesContent(title: String?, body: String?) -> Bool {
         matchesContent(fields: Fields(titles: [title].compactMap { $0 }, bodies: [body].compactMap { $0 }))
     }
 
     private func sourceDescriptionPayload(_ value: String) -> String? {
-        let text = Self.normalized(value)
-        let lower = text.lowercased()
-        // Prefer longer names in case aliases share a prefix.
-        for app in appNames.sorted(by: { $0.count > $1.count }) where lower.hasPrefix(app) {
-            let remainder = text.dropFirst(app.count).drop(while: { $0.isWhitespace })
-            guard let separator = remainder.first, ",，、:：;；".contains(separator) else { continue }
-            return Self.normalized(String(remainder.dropFirst()))
-        }
-        return nil
+        guard let remainder = sourceRemainder(value), !remainder.isEmpty else { return nil }
+        return remainder
     }
 
     private func delimitedRange(_ needle: String, in haystack: String) -> Range<String.Index>? {
@@ -194,16 +264,57 @@ struct NativeBannerMatch {
     }
 }
 
+// Structural AX classification only; unlike the matching policy, this never
+// inspects notification text. A stack marker alone does not establish that
+// the window is a banner; at least one actual banner/alert node is required.
+enum NativeBannerTreePolicy {
+    enum Marker { case banner, drawer, stack, other }
+
+    static func marker(subrole: String, identifier: String) -> Marker {
+        if subrole == "AXNotificationCenterBanner" || subrole == "AXNotificationCenterAlert" { return .banner }
+        let label = (subrole + " " + identifier).lowercased()
+        if label.contains("notificationcenterlist") || label.contains("notificationcenterpanel") ||
+            label.contains("notificationcenterhistory") || label.contains("notificationcenternotificationlist") {
+            return .drawer
+        }
+        if label.contains("alertstack") { return .stack }
+        return .other
+    }
+
+    static func canHideAll(bannerCount: Int, containsDrawer: Bool, complete: Bool) -> Bool {
+        complete && !containsDrawer && bannerCount > 0
+    }
+}
+
 final class NativeNotificationBannerManager {
-    private let queue = DispatchQueue(label: "DynamicHelper.NativeNotificationBanner", qos: .utility)
+    private let queue = DispatchQueue(label: "DynamicHelper.NativeNotificationBanner", qos: .userInitiated)
     private let onStatus: (String) -> Void
-    private struct Session {
+
+    // Each admitted notification owns its own short-lived search and parking lease.
+    // Finishing one compact preview must never restore another native banner.
+    private final class Session {
         let id: String
         let match: NativeBannerMatch
         let searchDeadline: Date
-        let restoreDeadline: Date
         let displays: [CGRect]
+        var parked: Parked?
+        var restoreDeadline: Date
+        var misses = 0
+        var completed = false
+        var lastContentCheck = Date.distantPast
+        var lastReason = "尚未找到原生橫幅"
+        var lastReasonRank = 0
+        var sourceDiagnostics = Set<String>()
+
+        init(id: String, match: NativeBannerMatch, displays: [CGRect], now: Date) {
+            self.id = id
+            self.match = match
+            self.displays = displays
+            self.searchDeadline = now.addingTimeInterval(4)
+            self.restoreDeadline = now.addingTimeInterval(22)
+        }
     }
+
     private struct Parked {
         let window: AXUIElement
         let banner: AXUIElement
@@ -243,14 +354,30 @@ final class NativeNotificationBannerManager {
         case unknown
     }
 
-    private var session: Session?
-    private var parked: Parked?
+    private final class AllLease {
+        let window: AXUIElement
+        let pid: pid_t
+        var origin: CGPoint
+        var hiddenOrigin: CGPoint
+        var lastBannerSeen: Date
+        var misses = 0
+        init(window: AXUIElement, pid: pid_t, origin: CGPoint, hiddenOrigin: CGPoint, lastBannerSeen: Date) {
+            self.window = window
+            self.pid = pid
+            self.origin = origin
+            self.hiddenOrigin = hiddenOrigin
+            self.lastBannerSeen = lastBannerSeen
+        }
+    }
+
+    private var allLeases: [AllLease] = []
+    private var allDisplays: [CGRect] = []
+    private var allTimer: DispatchSourceTimer?
+    private var allFast = false
+    private var allBurstUntil = Date.distantPast
+    private var sessions: [Session] = []
     private var timer: DispatchSourceTimer?
-    private var lastReason = ""
-    private var lastReasonRank = 0
-    private var naturalCompletionDeadline: Date?
     private var lastReported = ""
-    private var parkedMisses = 0
     private var inspectedSubroles = Set<String>()
     private var inspectedNodeCount = 0
     private let centerBundleID = "com.apple.notificationcenterui"
@@ -267,290 +394,531 @@ final class NativeNotificationBannerManager {
         DispatchQueue.main.async { [onStatus] in onStatus(message) }
     }
 
-    // Preserve the deepest failure: a banner disappearing after a rejected move must
-    // not replace the useful AX error with a generic "no banner" diagnosis.
-    private func noteFailure(_ message: String, rank: Int) {
-        guard rank >= lastReasonRank else { return }
-        lastReasonRank = rank
-        lastReason = message
+    private func noteFailure(_ session: Session, _ message: String, rank: Int) {
+        guard rank >= session.lastReasonRank else { return }
+        session.lastReasonRank = rank
+        session.lastReason = message
         report(message)
     }
 
+    // Unconditional mode tracks only verified notification-shaped AX windows.
+    // No title, body, app identity or delivered-notification ID is consulted.
+    func setHideAll(_ enabled: Bool) {
+        let displays = enabled ? NSScreen.screens.compactMap { screen -> CGRect? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            return CGDisplayBounds(CGDirectDisplayID(number.uint32Value))
+        } : []
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard enabled, !displays.isEmpty else {
+                self.stopHideAll(reason: "全部隱藏停止")
+                return
+            }
+            guard AXIsProcessTrusted() else {
+                self.stopHideAll(reason: "輔助使用權限失效")
+                self.report("未授權輔助使用")
+                return
+            }
+            if self.allTimer == nil {
+                self.finishAll(reason: "切換為全部隱藏")
+                self.allDisplays = displays
+                self.report("全部隱藏模式已啟用（不比對來源或內文）")
+                let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                timer.setEventHandler { [weak self] in self?.scanAll() }
+                timer.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(15))
+                self.allTimer = timer
+                self.allFast = false
+                timer.resume()
+            } else if self.allDisplays != displays {
+                // Display changes may make the saved coordinates invalid.
+                self.releaseAllWindows(reason: "顯示器配置已變更")
+                self.allDisplays = displays
+            }
+        }
+    }
+
+    func wakeHideAll() {
+        queue.async { [weak self] in
+            guard let self, self.allTimer != nil else { return }
+            self.allBurstUntil = Date().addingTimeInterval(2)
+            self.setAllScanSpeed(fast: true)
+        }
+    }
+
+    private func setAllScanSpeed(fast: Bool) {
+        guard let allTimer, allFast != fast else { return }
+        allFast = fast
+        allTimer.schedule(deadline: .now(), repeating: .milliseconds(fast ? 65 : 250),
+                          leeway: .milliseconds(fast ? 5 : 15))
+    }
+
+    private func stopHideAll(reason: String) {
+        allTimer?.cancel()
+        allTimer = nil
+        allFast = false
+        allBurstUntil = .distantPast
+        releaseAllWindows(reason: reason)
+        allDisplays = []
+    }
+
+    private func releaseAllWindows(reason: String) {
+        for lease in allLeases { releaseAllWindow(lease, reason: reason) }
+    }
+
+    private func releaseAllWindow(_ lease: AllLease, reason: String) {
+        // A parked host is only restored if it remains at the position we set.
+        if let current = point(lease.window),
+           abs(current.x - lease.hiddenOrigin.x) < 2, abs(current.y - lease.hiddenOrigin.y) < 2 {
+            if move(lease.window, to: lease.origin) == .success {
+                report("全部隱藏：已恢復原生視窗（\(reason)）")
+            }
+        }
+        allLeases.removeAll { $0 === lease }
+    }
+
+    private func scanAll() {
+        guard allTimer != nil else { return }
+        guard AXIsProcessTrusted() else {
+            stopHideAll(reason: "輔助使用權限失效")
+            report("輔助使用權限已失效")
+            return
+        }
+        guard let center = NSRunningApplication.runningApplications(withBundleIdentifier: centerBundleID).first else {
+            // AX references from a terminated process cannot be restored.
+            allLeases.removeAll()
+            setAllScanSpeed(fast: false)
+            return
+        }
+        let pid = center.processIdentifier
+        allLeases.removeAll { $0.pid != pid }
+        if center.isActive {
+            releaseAllWindows(reason: "通知中心正在操作")
+            setAllScanSpeed(fast: false)
+            return
+        }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else { return }
+        guard windows.count <= 16 else {
+            releaseAllWindows(reason: "原生視窗過多")
+            return
+        }
+
+        inspectedSubroles.removeAll(keepingCapacity: true)
+        inspectedNodeCount = 0
+        var inspected: [(AXUIElement, WindowResult)] = []
+        let inspectionDeadline = Date().addingTimeInterval(0.9)
+        for window in windows {
+            guard Date() < inspectionDeadline else { return }
+            // In all mode inspect every branch before accepting a stack, so a
+            // history drawer containing notification rows is never moved.
+            inspected.append((window, inspect(window, allowStack: true)))
+        }
+        if inspected.contains(where: { if case .drawer = $0.1 { return true }; return false }) {
+            releaseAllWindows(reason: "通知中心面板開啟")
+            setAllScanSpeed(fast: false)
+            return
+        }
+        let now = Date()
+        for lease in allLeases {
+            guard let current = point(lease.window) else {
+                lease.misses += 1
+                if lease.misses >= 12 {
+                    // The notification window disappeared on its own; do not
+                    // restore it and accidentally replay the exit animation.
+                    releaseAllWindow(lease, reason: "原生橫幅已離場")
+                }
+                continue
+            }
+            lease.misses = 0
+            let size = windowSize(lease.window)
+            let outside = NativeBannerMatch.outsideDisplays(position: current, size: size, displays: allDisplays)
+            let listed = inspected.first { CFEqual($0.0, lease.window) }?.1
+            switch listed {
+            case .banner?, .stack?:
+                lease.lastBannerSeen = now
+                if !outside {
+                    // The OS may move its reused host back on-screen. We can
+                    // park it again without needing the old message identity.
+                    if let hidden = hideAllWindow(lease.window, from: current, size: size) {
+                        lease.origin = current
+                        lease.hiddenOrigin = hidden
+                        report("全部隱藏：原生橫幅被移回，已重新隱藏")
+                    }
+                }
+            case .drawer?:
+                releaseAllWindow(lease, reason: "通知中心面板開啟")
+            default:
+                if !outside || now.timeIntervalSince(lease.lastBannerSeen) >= 12 {
+                    // An empty/unknown off-screen host can be normal during exit.
+                    // Release it once no banner has been observed for a while.
+                    releaseAllWindow(lease, reason: "原生橫幅生命週期結束")
+                }
+            }
+        }
+
+        for (window, result) in inspected {
+            switch result {
+            case .banner, .stack:
+                guard allLeases.count < 16,
+                      !allLeases.contains(where: { CFEqual($0.window, window) }),
+                      let original = point(window) else { continue }
+                let size = windowSize(window)
+                guard !NativeBannerMatch.outsideDisplays(position: original, size: size, displays: allDisplays),
+                      let hidden = hideAllWindow(window, from: original, size: size) else { continue }
+                allLeases.append(AllLease(window: window, pid: pid, origin: original,
+                                          hiddenOrigin: hidden, lastBannerSeen: now))
+                // Per-window success log, no notification contents inspected.
+                lastReported = ""
+                report("全部隱藏：已隱藏原生通知橫幅（追蹤 \(allLeases.count) 個視窗）")
+            default: continue
+            }
+        }
+        // Fast monitoring while a banner is alive or during an AX event burst;
+        // light fallback polling catches notifications that emit no AX event.
+        let active = allLeases.contains { now.timeIntervalSince($0.lastBannerSeen) < 1.0 }
+        setAllScanSpeed(fast: active || now < allBurstUntil)
+    }
+
+    private func hideAllWindow(_ window: AXUIElement, from original: CGPoint, size: CGSize?) -> CGPoint? {
+        let bounds = allDisplays.reduce(CGRect.null) { $0.union($1) }
+        guard !bounds.isNull else { return nil }
+        let hidden = CGPoint(x: bounds.minX - 10000, y: bounds.minY - 10000)
+        let result = move(window, to: hidden)
+        guard result == .success else {
+            report("全部隱藏：macOS 拒絕移動橫幅（AX \(result.rawValue)）")
+            return nil
+        }
+        guard let position = point(window),
+              NativeBannerMatch.outsideDisplays(position: position, size: size, displays: allDisplays) else {
+            _ = move(window, to: original)
+            report("全部隱藏：macOS 未將橫幅移出螢幕")
+            return nil
+        }
+        return position
+    }
+
     func present(_ notification: IslandNotification) {
-        let age = Date().timeIntervalSince(notification.date)
-        let identity = IslandNotificationAppIdentity.resolve(notification)
-        let names = [identity.name] + identity.identifiers + identity.identifiers.flatMap {
-            NSRunningApplication.runningApplications(withBundleIdentifier: $0).compactMap(\.localizedName)
-        } + (identity.url.flatMap { Bundle(url: $0) }.flatMap { bundle in
-            ["CFBundleName", "CFBundleDisplayName"].compactMap { bundle.object(forInfoDictionaryKey: $0) as? String }
-        } ?? [])
-        // Resolve remote-only bundle IDs conservatively: the last component is usable only
-        // together with matching content. A UUID-only remote source has no verifiable name.
-        let hasSource = identity.url != nil || identity.identifiers.contains { UUID(uuidString: $0) == nil && $0.contains(".") }
+        present([notification])
+    }
+
+    func present(_ notifications: [IslandNotification]) {
+        guard !notifications.isEmpty else { return }
         let displays = NSScreen.screens.compactMap { screen -> CGRect? in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return CGDisplayBounds(CGDirectDisplayID(number.uint32Value))
         }
+        let requests = notifications.prefix(32).compactMap { notification -> (IslandNotification, NativeBannerMatch?, Bool)? in
+            let age = Date().timeIntervalSince(notification.date)
+            guard age >= -2, age <= 9 else { return nil }
+            let identity = IslandNotificationAppIdentity.resolve(notification)
+            let names = [identity.name] + identity.identifiers + identity.identifiers.flatMap {
+                NSRunningApplication.runningApplications(withBundleIdentifier: $0).compactMap(\.localizedName)
+            } + (identity.url.flatMap { Bundle(url: $0) }.flatMap { bundle in
+                ["CFBundleName", "CFBundleDisplayName"].compactMap { bundle.object(forInfoDictionaryKey: $0) as? String }
+            } ?? []) + NativeBannerMatch.sourceAliases(for: identity.identifiers)
+            let hasSource = identity.url != nil || identity.identifiers.contains { UUID(uuidString: $0) == nil && $0.contains(".") }
+                || (notification.id.hasPrefix("remote-") && NativeBannerMatch.nonempty(notification.sourceDisplayName) != nil)
+            return (notification, NativeBannerMatch(notification: notification, appNames: names), hasSource)
+        }
+        guard !requests.isEmpty else { return }
+        // Register a whole delivery batch before scanning so indistinguishable
+        // entries in that batch cannot claim the same native banner.
+        queue.async { [weak self] in
+            guard let self, self.allTimer == nil else { return }
+            guard AXIsProcessTrusted() else { self.report("未授權輔助使用"); return }
+            guard !displays.isEmpty else { self.report("無法取得顯示器位置"); return }
+            for (notification, match, hasSource) in requests {
+                guard !self.sessions.contains(where: { $0.id == notification.id }) else { continue }
+                guard self.sessions.count < 12 else { self.report("原生橫幅追蹤已滿，保留其他通知"); break }
+                guard hasSource else { self.report("跨裝置通知來源無法確認"); continue }
+                guard let match else { self.report("沒有可匹配的通知內容，請確認預覽設定"); continue }
+                let now = Date()
+                let age = now.timeIntervalSince(notification.date)
+                guard age >= -2, age <= 9 else { continue }
+                self.sessions.append(Session(id: notification.id, match: match, displays: displays, now: now))
+                self.report("正在尋找相符的原生橫幅（通知年齡約 \(max(0, Int(age * 1000))) ms，追蹤 \(self.sessions.count) 則）")
+            }
+            if !self.sessions.isEmpty { self.startTimer() }
+        }
+    }
+
+    func cancel(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
         queue.async { [weak self] in
             guard let self else { return }
-            self.finish()
-            self.lastReported = ""
-            guard AXIsProcessTrusted() else { self.report("未授權輔助使用"); return }
-            // A watchdog read can arrive several seconds after delivery. Only a fresh,
-            // selected island preview may hide a uniquely matching native banner.
-            guard age >= -2, age <= 9 else { self.report("通知已過久，保留原生橫幅"); return }
-            guard hasSource else { self.report("跨裝置通知來源無法確認"); return }
-            guard let match = NativeBannerMatch(notification: notification, appNames: names) else {
-                self.report("沒有可匹配的通知內容，請確認預覽設定")
-                return
+            for session in self.sessions.filter({ ids.contains($0.id) }) {
+                self.finish(session, reason: "通知取消／移出佇列")
             }
-            guard !displays.isEmpty else { self.report("無法取得顯示器位置"); return }
-            self.lastReason = "尚未找到原生橫幅"
-            self.lastReasonRank = 0
-            self.session = Session(id: notification.id, match: match,
-                                   searchDeadline: Date().addingTimeInterval(4),
-                                   restoreDeadline: Date().addingTimeInterval(12), displays: displays)
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.setEventHandler { [weak self] in self?.scan() }
-            timer.schedule(deadline: .now(), repeating: .milliseconds(200), leeway: .milliseconds(30))
-            self.timer = timer
-            self.report("正在尋找相符的原生橫幅（通知延遲約 \(max(0, Int(age * 1000))) ms）")
-            timer.resume()
         }
     }
 
     func end(id: String? = nil) {
         queue.async { [weak self] in
-            guard let self, id == nil || self.session?.id == id else { return }
-            // SwiftUI also reports removal after a naturally completed preview.
-            if id != nil, self.naturalCompletionDeadline != nil { return }
-            if self.parked == nil, self.session != nil { self.report(self.lastReason) }
-            self.finish()
-        }
-    }
-
-    // A default 4-second island hint may finish before macOS's own banner lifetime.
-    // Give a successfully parked banner a short grace to expire, without hiding persistent alerts indefinitely.
-    func complete(id: String) {
-        queue.async { [weak self] in
-            guard let self, self.session?.id == id else { return }
-            guard self.parked != nil else { self.report(self.lastReason); self.finish(); return }
-            self.naturalCompletionDeadline = Date().addingTimeInterval(2.5)
-        }
-    }
-
-    func stopSynchronously() { queue.sync { finish() } }
-
-    private func finish() {
-        timer?.cancel()
-        timer = nil
-        session = nil
-        if let parked {
-            // Restore only if it is still at our position; do not undo a move by the OS/user.
-            if let current = point(parked.window), abs(current.x - parked.hiddenOrigin.x) < 2,
-               abs(current.y - parked.hiddenOrigin.y) < 2 {
-                _ = move(parked.window, to: parked.origin)
+            guard let self else { return }
+            if let id {
+                // onChange follows natural completion. Keep the native banner parked
+                // until macOS expires it, not until the compact preview disappears.
+                if let session = self.sessions.first(where: { $0.id == id }), !session.completed {
+                    self.finish(session, reason: "小窗提前結束")
+                }
+            } else {
+                self.stopHideAll(reason: "通知功能停止")
+                self.finishAll(reason: "通知功能停止")
             }
         }
-        parked = nil
-        parkedMisses = 0
-        naturalCompletionDeadline = nil
+    }
+
+    func complete(id: String) {
+        queue.async { [weak self] in
+            self?.sessions.first(where: { $0.id == id })?.completed = true
+        }
+    }
+
+    func stopSynchronously() {
+        queue.sync {
+            stopHideAll(reason: "程式結束")
+            finishAll(reason: "程式結束")
+        }
+    }
+
+    private func startTimer() {
+        guard timer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.setEventHandler { [weak self] in self?.scan() }
+        // Short interval only during active searches/leases. A serial timer
+        // coalesces slow AX work rather than launching overlapping AX requests.
+        timer.schedule(deadline: .now(), repeating: .milliseconds(80), leeway: .milliseconds(10))
+        self.timer = timer
+        timer.resume()
+    }
+
+    private func finishAll(reason: String) {
+        for session in sessions { finish(session, reason: reason) }
+    }
+
+    private func finish(_ session: Session, reason: String) {
+        if let parked = session.parked {
+            // Restore only our own off-screen position; never override OS/user movement.
+            if let current = point(parked.window), abs(current.x - parked.hiddenOrigin.x) < 2,
+               abs(current.y - parked.hiddenOrigin.y) < 2 {
+                if move(parked.window, to: parked.origin) == .success {
+                    report("已恢復原生視窗（\(reason)）")
+                }
+            } else if reason == "原生橫幅已離場" {
+                report("原生橫幅已離場，不需恢復")
+            }
+        }
+        sessions.removeAll { $0 === session }
+        if sessions.isEmpty {
+            timer?.cancel()
+            timer = nil
+        }
     }
 
     private func scan() {
-        guard let session else { finish(); return }
-        guard AXIsProcessTrusted() else { report("輔助使用權限已失效"); finish(); return }
-        guard Date() < session.restoreDeadline,
-              naturalCompletionDeadline.map({ Date() < $0 }) ?? true else { finish(); return }
+        guard !sessions.isEmpty else { timer?.cancel(); timer = nil; return }
+        guard AXIsProcessTrusted() else { report("輔助使用權限已失效"); finishAll(reason: "權限失效"); return }
+        let now = Date()
+        for session in sessions {
+            if session.parked == nil, now >= session.searchDeadline {
+                report(session.lastReason)
+                finish(session, reason: "搜尋逾時")
+            } else if session.parked != nil, now >= session.restoreDeadline {
+                // Persistent alerts / system window reuse must never stay hidden indefinitely.
+                finish(session, reason: "原生橫幅安全期限")
+            }
+        }
+        guard !sessions.isEmpty else { return }
         guard let center = NSRunningApplication.runningApplications(withBundleIdentifier: centerBundleID).first else {
-            noteFailure("找不到通知中心處理程序", rank: 1)
-            if Date() >= session.searchDeadline { report(lastReason); finish() }
+            for session in sessions where session.parked == nil {
+                noteFailure(session, "找不到通知中心處理程序", rank: 1)
+            }
+            return
+        }
+        if center.isActive {
+            report("通知中心正在操作，保留原生視窗")
+            finishAll(reason: "通知中心正在操作")
             return
         }
         let app = AXUIElementCreateApplication(center.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        // A focused element can be the *banner* itself. Do not reject it merely
-        // for having focus; distinguish an actually active Notification Center drawer.
-        if center.isActive {
-            report("通知中心正在操作，保留原生視窗")
-            finish()
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        guard windows.count <= 16 else {
+            finishAll(reason: "原生通知視窗過多")
             return
         }
-        guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else {
-            if let parked {
-                monitorParked(parked, session: session, pid: center.processIdentifier, windows: [])
-            } else {
-                noteFailure("無法讀取通知中心視窗", rank: 1)
-                if Date() >= session.searchDeadline { report(lastReason); finish() }
-            }
-            return
-        }
-        if let parked {
-            monitorParked(parked, session: session, pid: center.processIdentifier, windows: windows)
-            return
-        }
-        guard Date() < session.searchDeadline else { report(lastReason); finish(); return }
-        guard !windows.isEmpty else { noteFailure("通知中心沒有原生橫幅", rank: 1); return }
-        guard windows.count <= 16 else { report("原生通知視窗過多，保留原樣"); finish(); return }
+
+        // A single scan evaluates each AX window once. A lease must not block
+        // unrelated notifications in different windows, nor hide a recycled host.
         inspectedSubroles.removeAll(keepingCapacity: true)
         inspectedNodeCount = 0
-        var candidates: [Candidate] = []
-        var bannerCount = 0
-        var sawStack = false
-        var sawDrawer = false
+        var inspected: [(AXUIElement, WindowResult)] = []
+        let scanDeadline = Date().addingTimeInterval(1.1)
         for window in windows {
-            guard Date() < session.searchDeadline else { report(lastReason); finish(); return }
-            switch inspect(window) {
-            case .banner(let candidate):
-                bannerCount += 1
-                let result = match(candidate.banner, session.match)
+            guard Date() < scanDeadline else { return }
+            inspected.append((window, inspect(window)))
+        }
+        if inspected.contains(where: { if case .drawer = $0.1 { return true }; return false }) {
+            finishAll(reason: "通知中心面板開啟")
+            return
+        }
+        for session in sessions {
+            guard let parked = session.parked else { continue }
+            let result = inspected.first { CFEqual($0.0, parked.window) }?.1
+            monitorParked(parked, session: session, pid: center.processIdentifier, listedResult: result)
+        }
+
+        let waiting = sessions.filter { $0.parked == nil && Date() < $0.searchDeadline }
+        guard !waiting.isEmpty else { return }
+        var pairs: [(Session, Candidate)] = []
+        for (_, result) in inspected {
+            guard case .banner(let candidate) = result,
+                  !sessions.contains(where: { session in
+                      session.parked.map { CFEqual($0.window, candidate.window) } ?? false
+                  }) else { continue }
+            guard let evidence = readEvidence(candidate.banner) else { continue }
+            for session in waiting {
+                let result = match(evidence, session.match)
                 if result == .matched {
-                    candidates.append(candidate)
-                    if candidates.count > 1 { report("多個橫幅內容相同，保留原樣"); finish(); return }
-                } else { noteFailure(result.message, rank: 3) }
-            case .stack: sawStack = true
-            case .drawer: sawDrawer = true
-            default: break
+                    pairs.append((session, candidate))
+                } else {
+                    #if DEBUG
+                    if (result == .wrongSource || result == .unknownSource), session.sourceDiagnostics.count < 3 {
+                        let detail = sourceDiagnostic(evidence, session.match)
+                        if session.sourceDiagnostics.insert(detail).inserted {
+                            print("[DH-NATIVE-BANNER] 來源診斷：\(detail)")
+                        }
+                    }
+                    #endif
+                    noteFailure(session, result.message, rank: 3)
+                }
             }
         }
-        // When the historical drawer is open, don't move any Notification Center window.
-        if sawDrawer { noteFailure("偵測到通知中心面板，保留原生視窗", rank: 4); return }
-        guard let candidate = candidates.first else {
-            if sawStack { noteFailure("原生通知堆疊，無法安全單獨隱藏", rank: 2) }
-            else if bannerCount == 0 {
-                let roles = windows.prefix(5).map { safeSubrole(string($0, kAXSubroleAttribute)) }.joined(separator: ",")
-                let tree = inspectedSubroles.sorted().prefix(8).joined(separator: ",")
-                noteFailure("找不到可辨識的原生橫幅（視窗數：\(windows.count)，類型：\(roles)，AX 節點：\(inspectedNodeCount)，子類型：\(tree)）", rank: 2)
+        for session in waiting {
+            let matches = pairs.filter { $0.0 === session }
+            if matches.count > 1 {
+                noteFailure(session, "多個橫幅內容相同，保留原樣", rank: 4)
+                continue
             }
-            return
-        }
-        guard let original = point(candidate.window) else { noteFailure("無法讀取橫幅位置", rank: 4); return }
-        let size = windowSize(candidate.window)
-        guard !NativeBannerMatch.outsideDisplays(position: original, size: size, displays: session.displays) else {
-            report("原生橫幅已在螢幕外")
-            finish()
-            return
-        }
-        let bounds = session.displays.reduce(CGRect.null) { $0.union($1) }
-        let hidden = CGPoint(x: bounds.minX - 10000, y: bounds.minY - 10000)
-        guard Date() < session.searchDeadline else { report("原生橫幅辨識逾時"); finish(); return }
-        let result = move(candidate.window, to: hidden)
-        guard result == .success else {
-            noteFailure("macOS 拒絕移動橫幅（AX \(result.rawValue)）", rank: 5)
-            return
-        }
-        if let resulting = point(candidate.window),
-           NativeBannerMatch.outsideDisplays(position: resulting, size: size, displays: session.displays) {
-            parked = Parked(window: candidate.window, banner: candidate.banner, bannerID: candidate.identifier,
-                            origin: original, hiddenOrigin: resulting, pid: center.processIdentifier, retryCount: 0)
-            report("已隱藏原生通知橫幅")
-        } else {
-            _ = move(candidate.window, to: original)
-            noteFailure("macOS 未將橫幅移出螢幕", rank: 5)
+            if let candidate = matches.first?.1 {
+                // A single native banner must be attributable to exactly one admitted entry.
+                guard pairs.filter({ CFEqual($0.1.window, candidate.window) }).count == 1 else {
+                    noteFailure(session, "多則佇列通知對應同一橫幅，保留原樣", rank: 4)
+                    continue
+                }
+                park(candidate, session: session, pid: center.processIdentifier)
+            } else if pairs.isEmpty && !inspected.contains(where: { if case .banner = $0.1 { return true }; return false }) {
+                let roles = inspectedSubroles.sorted().prefix(8).joined(separator: ",")
+                noteFailure(session, "找不到可辨識的原生橫幅（視窗數：\(windows.count)，AX 節點：\(inspectedNodeCount)，子類型：\(roles)）", rank: 2)
+            }
         }
     }
 
-    // AXWindows may temporarily omit a successfully moved window. In particular,
-    // restoring it simply because it disappeared from the list can undo our own move.
-    private func monitorParked(_ parked: Parked, session: Session, pid: pid_t, windows: [AXUIElement]) {
-        guard parked.pid == pid else { finish(); return }
-        let isListed = windows.contains { CFEqual($0, parked.window) }
+    private func park(_ candidate: Candidate, session: Session, pid: pid_t) {
+        guard Date() < session.searchDeadline, let original = point(candidate.window) else { return }
+        let size = windowSize(candidate.window)
+        guard !NativeBannerMatch.outsideDisplays(position: original, size: size, displays: session.displays) else { return }
+        if let parked = moveOffscreen(candidate, session: session, pid: pid, original: original, size: size, retries: 0) {
+            session.parked = parked
+            // Keep the native lifetime independent of playback duration. Normal banners
+            // disappear on their own; a safety deadline restores any persistent window.
+            session.restoreDeadline = Date().addingTimeInterval(18)
+            report("已隱藏原生通知橫幅（獨立追蹤至原生退場）")
+        }
+    }
+
+    private func moveOffscreen(_ candidate: Candidate, session: Session, pid: pid_t,
+                               original: CGPoint, size: CGSize?, retries: Int) -> Parked? {
+        let bounds = session.displays.reduce(CGRect.null) { $0.union($1) }
+        let hidden = CGPoint(x: bounds.minX - 10000, y: bounds.minY - 10000)
+        let result = move(candidate.window, to: hidden)
+        guard result == .success else {
+            noteFailure(session, "macOS 拒絕移動橫幅（AX \(result.rawValue)）", rank: 5)
+            return nil
+        }
+        guard let resulting = point(candidate.window),
+              NativeBannerMatch.outsideDisplays(position: resulting, size: size, displays: session.displays) else {
+            _ = move(candidate.window, to: original)
+            noteFailure(session, "macOS 未將橫幅移出螢幕", rank: 5)
+            return nil
+        }
+        return Parked(window: candidate.window, banner: candidate.banner, bannerID: candidate.identifier,
+                      origin: original, hiddenOrigin: resulting, pid: pid, retryCount: retries)
+    }
+
+    private func monitorParked(_ parked: Parked, session: Session, pid: pid_t, listedResult: WindowResult?) {
+        guard parked.pid == pid else { finish(session, reason: "通知中心已重新啟動"); return }
         guard let position = point(parked.window) else {
-            parkedMisses += 1
-            if parkedMisses >= 5 {
-                // Attempt the normal guarded restoration if AX becomes available again.
-                report("原生橫幅已離開或視窗已失效")
-                finish()
-            }
+            session.misses += 1
+            // AX can become briefly unavailable during the exit animation. Give it
+            // time to expire instead of immediately undoing the move.
+            if session.misses >= 16 { finish(session, reason: "原生橫幅已離場") }
             return
         }
         let size = windowSize(parked.window)
         let outside = NativeBannerMatch.outsideDisplays(position: position, size: size, displays: session.displays)
-        if !isListed && !outside {
-            report("原生視窗已移回畫面但無法驗證，保留原樣")
-            finish()
+        if listedResult == nil && !outside {
+            finish(session, reason: "視窗移回但無法驗證")
             return
         }
-
-        inspectedSubroles.removeAll(keepingCapacity: true)
-        inspectedNodeCount = 0
-        switch inspect(parked.window) {
+        switch listedResult ?? inspect(parked.window) {
         case .drawer, .stack:
-            report("原生視窗包含其他通知，已恢復")
-            finish()
+            finish(session, reason: "原生視窗包含其他通知")
         case .ignored, .unknown:
-            // Omitted off-screen windows can have an empty accessibility tree.
-            // Do not restore solely because our own move removed it from AXWindows.
-            if !isListed && outside { parkedMisses = 0; return }
-            parkedMisses += 1
-            // A parked tree can become transiently unreadable. Avoid immediately
-            // restoring an otherwise stable off-screen window; fail open on-screen.
-            if !outside || parkedMisses >= 8 {
-                report("原生橫幅結構無法再次確認，保留原樣")
-                finish()
-            }
+            // An empty off-screen tree during exit is normal. Don't restore it
+            // solely because its notification disappeared from AXWindows.
+            if !outside { finish(session, reason: "原生橫幅結構已改變") }
+            else { session.misses = 0 }
         case .banner(let candidate):
-            // When both identifiers exist they take priority over AX element equality:
-            // a host window (and its AX element) may be recycled for another notification.
             let sameBanner: Bool
-            if let old = parked.bannerID, let new = candidate.identifier {
-                sameBanner = old == new
-            } else {
-                sameBanner = CFEqual(candidate.banner, parked.banner)
-            }
-            guard sameBanner else { report("原生視窗已換成其他通知，已恢復"); finish(); return }
-            parkedMisses = 0
-
+            if let old = parked.bannerID, let new = candidate.identifier { sameBanner = old == new }
+            else { sameBanner = CFEqual(candidate.banner, parked.banner) }
+            guard sameBanner else { finish(session, reason: "原生視窗已換成其他通知"); return }
+            session.misses = 0
+            // A reused AX host may keep the same ID. Even if its position is
+            // unchanged, release it if new content is positively identified.
             if outside {
-                // Different off-screen coordinates may be an OS repositioning.
-                // Do not change our recorded restoration position for unrelated moves.
+                // Geometry stays on the fast path; re-read content at a bounded rate.
+                guard Date().timeIntervalSince(session.lastContentCheck) >= 0.3 else { return }
+                session.lastContentCheck = Date()
+                if let evidence = readEvidence(candidate.banner) {
+                    let wrongExplicitSource = !evidence.explicitSources.isEmpty &&
+                        !evidence.explicitSources.contains(where: session.match.matchesSource)
+                    if match(evidence, session.match) != .matched &&
+                        (wrongExplicitSource || session.match.hasConflictingVisibleContent(evidence.fields)) {
+                        finish(session, reason: "原生視窗內容已換成其他通知")
+                    }
+                }
                 return
             }
-
-            // Notification Center may reset AXPosition during its entry animation.
-            // Re-park only a unique, still-identical notification after content matching,
-            // and never intercept a stack, unrelated alert, or historical drawer.
-            guard parked.retryCount < 5 else {
-                report("macOS 持續移回原生橫幅，停止重試")
-                finish()
+            guard parked.retryCount < 30,
+                  let evidence = readEvidence(candidate.banner),
+                  match(evidence, session.match) == .matched else {
+                finish(session, reason: "視窗移回後無法安全重新隱藏")
                 return
             }
-            guard match(candidate.banner, session.match) == .matched else {
-                report("原生橫幅移回畫面後內容已無法確認，保留原樣")
-                finish()
-                return
+            if let updated = moveOffscreen(candidate, session: session, pid: pid, original: position,
+                                           size: size, retries: parked.retryCount + 1) {
+                session.parked = updated
+                report("原生橫幅被系統移回，已重新隱藏（\(updated.retryCount)）")
+            } else {
+                finish(session, reason: "重新隱藏失敗")
             }
-            let bounds = session.displays.reduce(CGRect.null) { $0.union($1) }
-            let hidden = CGPoint(x: bounds.minX - 10000, y: bounds.minY - 10000)
-            let result = move(candidate.window, to: hidden)
-            guard result == .success else {
-                report("重新隱藏原生橫幅失敗（AX \(result.rawValue)）")
-                finish()
-                return
-            }
-            guard let resulting = point(candidate.window),
-                  NativeBannerMatch.outsideDisplays(position: resulting, size: size, displays: session.displays) else {
-                _ = move(candidate.window, to: position)
-                report("macOS 未接受重新隱藏，保留原樣")
-                finish()
-                return
-            }
-            self.parked = Parked(window: candidate.window, banner: candidate.banner,
-                                 bannerID: candidate.identifier, origin: position,
-                                 hiddenOrigin: resulting, pid: pid, retryCount: parked.retryCount + 1)
-            report("原生橫幅被系統移回，已重新隱藏（\(parked.retryCount + 1)）")
         }
     }
 
-    private func inspect(_ window: AXUIElement) -> WindowResult {
+    private func inspect(_ window: AXUIElement, allowStack: Bool = false) -> WindowResult {
         // Notification Center windows may share generic AX identifiers. Reject only
         // actual drawer/stack markers, not the generic "NotificationCenterWindow".
         let subrole = string(window, kAXSubroleAttribute)
         // Keep the window-level guard; a standard window could be the historical drawer.
+        if allowStack && subrole == "AXStandardWindow" { return .drawer }
         guard subrole == "AXSystemDialog" || subrole == nil || subrole == "AXUnknown" else { return .ignored }
         let deadline = Date().addingTimeInterval(0.7)
         var pending: [(AXUIElement, Int)] = [(window, 0)]
         var banners: [AXUIElement] = []
+        var stackMarker = false
         var visited = 0
         while let (element, depth) = pending.popLast() {
             visited += 1
@@ -558,22 +926,27 @@ final class NativeNotificationBannerManager {
             let subrole = string(element, kAXSubroleAttribute) ?? ""
             inspectedNodeCount += 1
             inspectedSubroles.insert(safeSubrole(subrole))
-            if subrole == "AXNotificationCenterBanner" || subrole == "AXNotificationCenterAlert" {
+            if NativeBannerTreePolicy.marker(subrole: subrole, identifier: "") == .banner {
                 banners.append(element)
-                if banners.count > 1 { return .stack }
+                if banners.count > 1 && !allowStack { return .stack }
                 continue
             }
             let identifier = string(element, kAXIdentifierAttribute) ?? ""
-            let label = (subrole + " " + identifier).lowercased()
-            if label.contains("alertstack") { return .stack }
-            if label.contains("notificationcenterlist") || label.contains("notificationcenterpanel") ||
-                label.contains("notificationcenterhistory") || label.contains("notificationcenternotificationlist") {
-                return .drawer
+            switch NativeBannerTreePolicy.marker(subrole: subrole, identifier: identifier) {
+            case .drawer: return .drawer
+            case .stack:
+                if !allowStack { return .stack }
+                stackMarker = true
+            default: break
             }
             let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
             pending.append(contentsOf: children.map { ($0, depth + 1) })
         }
         guard let banner = banners.first else { return .ignored }
+        if allowStack && !NativeBannerTreePolicy.canHideAll(bannerCount: banners.count, containsDrawer: false, complete: true) {
+            return .ignored
+        }
+        if allowStack && (banners.count > 1 || stackMarker) { return .stack }
         return .banner(Candidate(window: window, banner: banner, identifier: string(banner, kAXIdentifierAttribute)))
     }
 
@@ -583,14 +956,28 @@ final class NativeNotificationBannerManager {
         return value
     }
 
-    private func match(_ banner: AXUIElement, _ expected: NativeBannerMatch) -> MatchResult {
+    private struct BannerEvidence {
+        let sources: [String]
+        let explicitSources: [String]
+        let bundleIDs: [String]
+        let appLabels: [String]
+        let fields: NativeBannerMatch.Fields
+    }
+
+    private func readEvidence(_ banner: AXUIElement) -> BannerEvidence? {
         var sources: [String] = []
+        var explicitSources: [String] = []
+        var bundleIDs: [String] = []
+        var appLabels: [String] = []
         var fields = NativeBannerMatch.Fields()
         for key in ["AXAttributedDescription", kAXDescriptionAttribute, "AXApplicationBundleIdentifier", "AXBundleIdentifier"] {
             if let text = textValue(banner, key) {
                 sources.append(text)
                 if key == "AXAttributedDescription" || key == kAXDescriptionAttribute {
                     fields.descriptions.append(text)
+                } else {
+                    explicitSources.append(text)
+                    if let id = NativeBannerMatch.safeBundleID(text) { bundleIDs.append(id) }
                 }
             }
         }
@@ -599,14 +986,14 @@ final class NativeNotificationBannerManager {
         var visited = 0
         while let (element, depth) = pending.popLast() {
             visited += 1
-            guard visited <= 100, depth <= 12, Date() < deadline else { return .structure }
+            guard visited <= 100, depth <= 12, Date() < deadline else { return nil }
             let identifier = string(element, kAXIdentifierAttribute)?.lowercased() ?? ""
             let role = string(element, kAXRoleAttribute) ?? ""
             // Do not use reply buttons, inline text entry or action labels as content evidence.
             if [kAXButtonRole, kAXMenuButtonRole, kAXMenuRole, kAXTextFieldRole, kAXTextAreaRole].contains(role) {
                 continue
             }
-            let known = ["title", "subtitle", "body", "appname", "applicationname", "app", "application"].contains(identifier)
+            let known = ["title", "subtitle", "body", "appname", "applicationname", "appdisplayname", "app", "application", "applicationbundleidentifier", "bundleidentifier", "sectionidentifier", "sourceappname", "sourceappdisplayname"].contains(identifier)
             if known || role == kAXStaticTextRole {
                 // Keep every distinct AX text element, not just the last field
                 // with a given identifier. Never collect action/control labels.
@@ -617,7 +1004,16 @@ final class NativeNotificationBannerManager {
                     case "title": fields.titles.append(value)
                     case "subtitle": fields.subtitles.append(value)
                     case "body": fields.bodies.append(value)
-                    case "appname", "applicationname", "app", "application": sources.append(value)
+                    case "appname", "applicationname", "appdisplayname", "app", "application", "sourceappname", "sourceappdisplayname":
+                        sources.append(value)
+                        explicitSources.append(value)
+                        if identifier != "app" && identifier != "application" { appLabels.append(value) }
+                    case "applicationbundleidentifier", "bundleidentifier", "sectionidentifier":
+                        if let id = NativeBannerMatch.safeBundleID(value) {
+                            sources.append(id)
+                            explicitSources.append(id)
+                            bundleIDs.append(id)
+                        }
                     default: fields.staticTexts.append(value)
                     }
                 }
@@ -625,10 +1021,27 @@ final class NativeNotificationBannerManager {
             let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
             pending.append(contentsOf: children.reversed().map { ($0, depth + 1) })
         }
-        guard !sources.isEmpty else { return .unknownSource }
-        guard sources.contains(where: expected.matchesSource) else { return .wrongSource }
-        guard expected.matchesContent(fields: fields) else { return .content(expected.diagnostic(fields)) }
+        return BannerEvidence(sources: sources, explicitSources: explicitSources, bundleIDs: bundleIDs,
+                              appLabels: appLabels, fields: fields)
+    }
+
+    private func match(_ evidence: BannerEvidence, _ expected: NativeBannerMatch) -> MatchResult {
+        guard !evidence.sources.isEmpty else { return .unknownSource }
+        guard evidence.sources.contains(where: expected.matchesSource) else { return .wrongSource }
+        guard expected.matchesContent(fields: evidence.fields) else { return .content(expected.diagnostic(evidence.fields)) }
         return .matched
+    }
+
+    private func sourceDiagnostic(_ evidence: BannerEvidence, _ expected: NativeBannerMatch) -> String {
+        // Only explicit app-name / bundle-ID fields, never AXDescription (it can
+        // contain the entire private message). Do not log raw notification IDs.
+        let names = evidence.appLabels.map(NativeBannerMatch.normalized).filter {
+            !$0.isEmpty && $0.count <= 60 && $0.allSatisfy { $0.isLetter || $0.isNumber || $0.isWhitespace || ".-_()（）·".contains($0) }
+        }
+        let expectedIDs = expected.sourceIDs.sorted().prefix(4).joined(separator: ",")
+        let observedIDs = Set(evidence.bundleIDs).sorted().prefix(4).joined(separator: ",")
+        let labels = Set(names).sorted().prefix(4).joined(separator: ",")
+        return "\(expected.isRemote ? "跨裝置" : "本機")；預期 Bundle=\(expectedIDs.isEmpty ? "-" : expectedIDs)；AX Bundle=\(observedIDs.isEmpty ? "-" : observedIDs)；AX App=\(labels.isEmpty ? "-" : labels)；來源欄位=\(evidence.sources.count)；\(expected.diagnostic(evidence.fields))"
     }
 
     private func attribute(_ element: AXUIElement, _ name: String) -> Any? {

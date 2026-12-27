@@ -9,10 +9,12 @@ struct IslandNotification: Equatable {
     let body: String?
     let date: Date
     var alternateAppIdentifier: String? = nil
+    // Optional companion metadata, separate from notification title/body.
+    var sourceDisplayName: String? = nil
 
     func withoutPreview() -> Self {
         Self(id: id, appIdentifier: appIdentifier, title: nil, body: nil, date: date,
-             alternateAppIdentifier: alternateAppIdentifier)
+             alternateAppIdentifier: alternateAppIdentifier, sourceDisplayName: sourceDisplayName)
     }
 }
 
@@ -102,15 +104,24 @@ final class IslandNotificationReader {
                       date >= since, date <= Date().addingTimeInterval(2) else { continue }
                 let app = Self.clean(event["bundleIdentifier"]) ?? url.deletingLastPathComponent().lastPathComponent
                 let id = Self.clean(event["identifier"]) ?? Self.clean(item["AppNotificationIdentifier"]) ?? ""
+                // Use only explicit application-name metadata, not sender or title.
+                let sourceName = Self.companionDisplayName(event: event, item: item)
                 result.append(IslandNotification(id: "remote-\(app)-\(id)-\(date.timeIntervalSinceReferenceDate)",
                     appIdentifier: app,
                     title: preview ? (Self.clean(event["title"]) ?? Self.clean(item["AppNotificationTitle"])) : nil,
-                    body: preview ? (Self.clean(event["body"]) ?? Self.clean(item["AppNotificationMessage"]) ?? Self.clean(event["subtitle"]) ?? Self.clean(item["AppNotificationSubtitle"])) : nil, date: date))
+                    body: preview ? (Self.clean(event["body"]) ?? Self.clean(item["AppNotificationMessage"]) ?? Self.clean(event["subtitle"]) ?? Self.clean(item["AppNotificationSubtitle"])) : nil, date: date, sourceDisplayName: sourceName))
             }
             remoteVersions[url] = modified
         }
         remoteVersions = remoteVersions.filter { present.contains($0.key) }
         return result
+    }
+
+    static func companionDisplayName(event: [String: Any], item: [String: Any]) -> String? {
+        let names = [event["appDisplayName"], event["applicationDisplayName"], event["appName"],
+                     event["applicationName"], item["AppNotificationAppDisplayName"], item["AppNotificationAppName"]]
+        let genericLabels: Set<String> = ["iphone", "ipad", "apple watch", "通知", "跨裝置通知", "notification", "unknown"]
+        return names.lazy.compactMap(Self.clean).first { $0.count <= 80 && !genericLabels.contains($0.lowercased()) }
     }
 
     private static func clean(_ value: Any?) -> String? {

@@ -22,6 +22,7 @@ struct IslandView: View {
     private let countdown = ClockCountdownStore.shared
     private let notifications = IslandNotificationMonitor.shared
     @State private var notificationPreview: IslandNotification?
+    @State private var notificationFadingOut = false
     @State private var headphonePreview: HeadphoneConnection?
     @State private var notificationQueue = IslandNotificationQueue()
     @State private var notificationDismissWork: DispatchWorkItem?
@@ -72,14 +73,7 @@ struct IslandView: View {
                         case .onCountdown:
                             ClockCountdownCompactView()
                         case .onNotification:
-                            ZStack {
-                                if let notificationPreview {
-                                    IslandNotificationView(notification: notificationPreview)
-                                        .id(notificationPreview.id)
-                                        .transition(.opacity)
-                                }
-                            }
-                            .animation(.easeInOut(duration: 0.18), value: notificationPreview?.id)
+                            notificationContent
                         case .onHeadphones:
                             if let headphonePreview {
                                 HeadphoneConnectionView(connection: headphonePreview)
@@ -186,10 +180,10 @@ struct IslandView: View {
                     advanceCompactHints()
                 }
                 .onReceive(notifications.clearQueueRequested) { _ in
-                    notificationQueue.clear()
+                    notifications.didDiscard(notificationQueue.clear())
                 }
                 .onChange(of: notificationPreview) { previous, current in
-                    if let previous, previous != current {
+                    if let previous, previous.id != current?.id {
                         notifications.didEndPresentation(id: previous.id)
                     }
                 }
@@ -201,6 +195,7 @@ struct IslandView: View {
                     notificationDismissWork?.cancel()
                     notificationDismissWork = nil
                     notificationPreview = nil
+                    notificationFadingOut = false
                     pendingCompactHints.removeAll()
                     cancelCompactHint()
                     island.setTrackBannerVisible(false)
@@ -359,6 +354,30 @@ struct IslandView: View {
         }
     }
     
+    private var notificationContent: some View {
+        let size = IslandTypeManager.getWindowSize(.onNotification)
+        let inset = IslandTypeManager.getWindowRadius(.onNotification).up
+        let contentWidth = max(0, size.width - 2 * inset)
+        return ZStack {
+            if let notificationPreview {
+                IslandNotificationView(notification: notificationPreview)
+                    // Keep the notification at its fully expanded size, independent
+                    // of the outer pill's spring-animated layout proposals.
+                    .frame(width: contentWidth, height: size.height)
+                    .transaction { $0.animation = nil; $0.disablesAnimations = true }
+                    .opacity(notificationFadingOut ? 0 : 1)
+                    .accessibilityHidden(notificationFadingOut)
+                    .id(notificationPreview.id)
+                    // The normal dismissal explicitly fades before removing this
+                    // view. An interrupted preview must disappear without sliding.
+                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
+            }
+        }
+        .frame(width: contentWidth, height: size.height)
+        .animation(InteractionPreferences.animationSeconds > 0 ? .easeInOut(duration: 0.18) : nil,
+                   value: notificationPreview?.id)
+    }
+
     private func persistentHeader<Content: View>(_ type: IslandTypeManager.IslandType,
                                                    @ViewBuilder content: () -> Content) -> some View {
         let baseSize = IslandTypeManager.getBaseWindowSize(type)
@@ -430,20 +449,29 @@ struct IslandView: View {
             return
         }
         configureNotificationQueue()
-        notificationQueue.enqueue(batch.filter { $0.id != notificationPreview?.id && notifications.allows($0) }.map { notifications.sanitized($0) })
+        let admitted = notificationQueue.enqueue(batch.filter { $0.id != notificationPreview?.id && notifications.allows($0) }.map { notifications.sanitized($0) })
+        // The FIFO has accepted these notifications; do not wait for previous hints
+        // to finish before matching their native banners. Respect playback restrictions.
+        if canPresentCompactHint,
+           IslandNotificationPreferences.allowsPlayback(music: musicMonitor.isPlaying, game: frontAppMonitor.isFrontAppGame) {
+            notifications.didAccept(admitted)
+        }
         advanceCompactHints()
     }
 
     private func configureNotificationQueue() {
-        notificationQueue.configure(capacity: IslandNotificationPreferences.capacity, maximumAge: IslandNotificationPreferences.maximumAge)
+        notifications.didDiscard(notificationQueue.configure(capacity: IslandNotificationPreferences.capacity, maximumAge: IslandNotificationPreferences.maximumAge))
     }
 
     private func applyNotificationAppFilter() {
-        notificationQueue.remove { !notifications.allows($0) }
+        notifications.didDiscard(notificationQueue.remove { !notifications.allows($0) })
         notificationQueue.transform { notifications.sanitized($0) }
+        notifications.didDiscard(notificationQueue.notifications.filter { $0.title == nil && $0.body == nil })
         guard let current = notificationPreview else { return }
         if notifications.allows(current) {
-            notificationPreview = notifications.sanitized(current)
+            let sanitized = notifications.sanitized(current)
+            if sanitized.title == nil && sanitized.body == nil { notifications.didDiscard([current]) }
+            notificationPreview = sanitized
             return
         }
         notificationDismissWork?.cancel()
@@ -524,6 +552,13 @@ struct IslandView: View {
     // the notification queue's original order, capacity, age and filtering.
     @discardableResult
     private func advanceCompactHints() -> Bool {
+        let allowsNotificationPlayback = IslandNotificationPreferences.allowsPlayback(
+            music: musicMonitor.isPlaying, game: frontAppMonitor.isFrontAppGame)
+        if !allowsNotificationPlayback {
+            // Don't keep a native banner hidden when the queued island preview
+            // has become blocked by a playback preference.
+            notifications.didDiscard(notificationQueue.notifications)
+        }
         guard activeCompactHint == nil, notificationPreview == nil,
               !island.isTypeChanging, canPresentCompactHint else { return false }
         pendingCompactHints.removeAll {
@@ -531,8 +566,8 @@ struct IslandView: View {
             ($0.type == .onHeadphones && !InteractionPreferences.enabled(InteractionPreferences.headphoneToast))
         }
         configureNotificationQueue()
-        notificationQueue.remove { !notifications.allows($0) }
-        if IslandNotificationPreferences.allowsPlayback(music: musicMonitor.isPlaying, game: frontAppMonitor.isFrontAppGame),
+        notifications.didDiscard(notificationQueue.remove { !notifications.allows($0) })
+        if allowsNotificationPlayback,
            let notificationTime = notificationQueue.nextQueuedAt(),
            pendingCompactHints.first.map({ notificationTime <= $0.queuedAt }) ?? true,
            advanceNotificationQueue() {
@@ -554,6 +589,7 @@ struct IslandView: View {
         let current = pendingTargetType ?? island.getNowIslandType()
         guard let notification = notificationQueue.dequeue() else { return false }
 
+        notificationFadingOut = false
         notificationPreview = notifications.sanitized(notification)
         if current != .onNotification {
             refreshWindowSize(.init(type: .onNotification, animate: true, Enforce: false))
@@ -574,17 +610,41 @@ struct IslandView: View {
         let delay = [3, 4, 5, 7, 10].contains(duration) ? duration : 4
         let work = DispatchWorkItem {
             guard notificationPreview?.id == notification.id else { return }
-            notifications.didCompletePresentation(id: notification.id)
-            notificationDismissWork = nil
-            notificationPreview = nil
-            // Consecutive notifications keep the island open and crossfade.
-            if !advanceCompactHints(),
-               (pendingTargetType ?? island.getNowIslandType()) == .onNotification {
-                refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
-            }
+            beginNotificationFadeOut(id: notification.id)
         }
         notificationDismissWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay), execute: work)
+    }
+
+    private func beginNotificationFadeOut(id: String) {
+        let duration = min(0.14, InteractionPreferences.animationSeconds)
+        guard duration > 0 else {
+            finishNotificationPresentation(id: id)
+            return
+        }
+        // Retain the current preview (and its compact priority) until the fade
+        // finishes. Do not begin the spring resize while the text is visible.
+        withAnimation(.easeOut(duration: duration)) {
+            notificationFadingOut = true
+        }
+        let work = DispatchWorkItem {
+            finishNotificationPresentation(id: id)
+        }
+        notificationDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func finishNotificationPresentation(id: String) {
+        guard notificationPreview?.id == id else { return }
+        notifications.didCompletePresentation(id: id)
+        notificationDismissWork = nil
+        notificationPreview = nil
+        // Consecutive notifications keep the pill open; the next one fades in
+        // without resizing or interrupting FIFO arbitration.
+        if !advanceCompactHints(),
+           (pendingTargetType ?? island.getNowIslandType()) == .onNotification {
+            refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
+        }
     }
 
     func refreshWindowSize(_ change: IslandTypeManager.outsideChangeInfo) {

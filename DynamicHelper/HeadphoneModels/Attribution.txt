@@ -1,0 +1,6 @@
+Apple AirPods | Realistic 3D Model
+Author: Taohid Animation (https://sketchfab.com/taohidanimation)
+Source: https://sketchfab.com/3d-models/apple-airpods-realistic-3d-model-df042b48654d4deebe120f4527c2d2cc
+License: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+Modified for DynamicHelper: charging case removed; material binding schema
+updated and redundant constant occlusion values removed. Earbud meshes retained.

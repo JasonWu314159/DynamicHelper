@@ -11,6 +11,9 @@ import SwiftUI
 struct CustomBatteryView: View {
     @Binding var level: CGFloat // 0.0 ~ 1.0
     @Binding var isCharge: Bool
+    // Keep the main-page dimensions intact while allowing compact activities
+    // to reuse exactly the same artwork and charge colors.
+    var scale: CGFloat = 1
 
     var body: some View {
         ZStack(alignment: .leading) {
@@ -18,19 +21,19 @@ struct CustomBatteryView: View {
             Image(systemName: "battery.0")
                 .resizable()
                 .scaledToFit()
-                .frame(width: 40, height: 12)
+                .frame(width: 40 * scale, height: 12 * scale)
                 .foregroundColor(.gray)
-            RoundedRectangle(cornerRadius: 2)
+            RoundedRectangle(cornerRadius: 2 * scale)
                 .fill(getColor())
-                .frame(width: 18 * level, height: 7)
-                .padding(.leading, 9.5)
+                .frame(width: 18 * scale * min(max(level, 0), 1), height: 7 * scale)
+                .padding(.leading, 9.5 * scale)
         }
         .padding(.horizontal,0)
         .overlay(
-            RoundedRectangle(cornerRadius: 1)
+            RoundedRectangle(cornerRadius: 1 * scale)
                 .fill(Color.black)
-                .frame(width: 6, height: 10)
-                .offset(x: 32, y: 0)
+                .frame(width: 6 * scale, height: 10 * scale)
+                .offset(x: 32 * scale, y: 0)
             , alignment: .trailing
         )
     }

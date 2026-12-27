@@ -23,7 +23,6 @@ final class PowerMonitor: ObservableObject {
     private var runLoopSource: CFRunLoopSource?
     private var attachedRunLoop: CFRunLoop?
     private var lastPluggedInState: Bool
-    private var hideChargeWorkItem: DispatchWorkItem?
     
     init() {
         let initial = PowerMonitor.getBatteryInfo() ?? BatteryInfo(isPluggedIn: false, isCharging: false, percentage: 0)
@@ -49,7 +48,6 @@ final class PowerMonitor: ObservableObject {
     }
     
     deinit {
-        hideChargeWorkItem?.cancel()
         if let source = runLoopSource, let loop = attachedRunLoop {
             CFRunLoopRemoveSource(loop, source, .defaultMode)
         }
@@ -75,18 +73,7 @@ final class PowerMonitor: ObservableObject {
     
     func monitorChargeEvent() {
         guard InteractionPreferences.enabled(InteractionPreferences.powerToast) else { return }
-        let showTime = 3.0
-        hideChargeWorkItem?.cancel()
-        if IslandTypeManager.shared.getNowIslandType().level < IslandTypeManager.StandardSizeLevel {
-            IslandTypeManager.shared.OutsideChangeIslandType(to: .onCharge)
-        }
-        let work = DispatchWorkItem {
-            if IslandTypeManager.shared.checkNowIslandTypeIs(.onCharge) {
-                IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
-            }
-        }
-        hideChargeWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + showTime, execute: work)
+        IslandTypeManager.shared.showCompactHint(.onCharge, duration: 3.0)
     }
     
     

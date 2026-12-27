@@ -48,7 +48,7 @@ struct SettingsView: View {
                     Label("外觀與操作", systemImage: "slider.horizontal.3")
                 }
                 NavigationLink(value: "Activity") {
-                    Label("音樂與遊戲", systemImage: "music.note")
+                    Label("小窗活動", systemImage: "music.note")
                 }
                 NavigationLink(value: "ClockPreferences") {
                     Label("時鐘與行事曆", systemImage: "clock")

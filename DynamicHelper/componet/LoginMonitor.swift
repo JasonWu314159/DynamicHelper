@@ -36,11 +36,6 @@ struct LoginAnimation:View {
                 withAnimation(.easeInOut(duration: 0.5)){
                     self.isUnlock = true
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    if IslandTypeManager.shared.getNowIslandType() == .onLogin{ 
-                        IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
-                    }
-                }
             }
         }
     }
@@ -69,9 +64,8 @@ extension AppDelegate {
             object: nil,
             queue: .main
         ) { _ in
-            if InteractionPreferences.enabled(InteractionPreferences.unlockAnimation),
-               IslandTypeManager.shared.getNowIslandType() == .hide {
-                IslandTypeManager.shared.OutsideChangeIslandType(to: .onLogin)
+            if InteractionPreferences.enabled(InteractionPreferences.unlockAnimation) {
+                IslandTypeManager.shared.showCompactHint(.onLogin, duration: 2.3)
             }
         }
     }

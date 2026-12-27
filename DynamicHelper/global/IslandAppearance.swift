@@ -37,6 +37,7 @@ enum IslandAppearance: String, CaseIterable, Identifiable {
     // content keeps the prior layout width and height.
     static func floatingSize(for type: IslandTypeManager.IslandType) -> CGSize {
         switch type {
+        case .compactActivities: return IslandTypeManager.shared.compactLayout.windowSize
         case .hide:
             let width = InteractionPreferences.capsuleWidth
             return CGSize(width: CGFloat(width), height: width == 56 ? 18 : width == 96 ? 26 : 22)
@@ -47,7 +48,8 @@ enum IslandAppearance: String, CaseIterable, Identifiable {
         case .onMusicChanging: return CGSize(width: 210, height: 56)
         case .onCharge: return CGSize(width: 225, height: 34)
         case .onCopy: return CGSize(width: 210, height: 34)
-        case .RemoteControl: return CGSize(width: 270, height: 34)
+        case .onHeadphones: return CGSize(width: 150, height: 32)
+        case .RemoteControl: return CGSize(width: 230, height: 34)
         case .gameMode: return CGSize(width: 440, height: 34)
         case .exten, .Drop, .Clock, .Hardware, .Music: return CGSize(width: 600, height: 200)
         case .ForceFocus: return CGSize(width: 1470, height: 960)

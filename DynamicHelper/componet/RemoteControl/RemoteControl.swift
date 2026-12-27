@@ -6,32 +6,6 @@
 //
 import SwiftUI
 
-struct RemoteControlHint:View{
-    
-    let size:CGFloat = 20.0
-    
-    var body: some View {
-        HStack{
-            Text("按⌃⌥⌘+U結束").foregroundStyle(.white)
-            Spacer()
-            Text("遠端遙控中").foregroundStyle(.white)
-            ZStack {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.blue.opacity(0.8))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                
-                Image(systemName: "desktopcomputer.and.macbook")
-                    .font(.system(size: size*0.8))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: size, height: size*1.2)
-            
-        }.padding(.horizontal,10)
-    }
-    
-}
-
-
 /// A native, two-pane connection manager with a draggable remote display layout.
 struct RemoteControlChooseView: View {
     var appDelegate: AppDelegate!

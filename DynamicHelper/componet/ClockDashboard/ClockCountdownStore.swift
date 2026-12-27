@@ -52,12 +52,15 @@ final class ClockCountdownStore: ObservableObject {
         }
     }
 
+    var canEditDuration: Bool { phase == .ready || phase == .finished }
+
     func setDuration(hours: Int, minutes: Int, seconds: Int) {
-        guard phase == .ready else { return }
+        guard canEditDuration else { return }
         let value = min(max(0, hours * 3600 + minutes * 60 + seconds), 86_399)
         guard value != durationSeconds else { return }
         durationSeconds = value
         defaults.set(value, forKey: Key.duration)
+        if phase == .finished { reset() }
     }
 
     func startOrResume() {

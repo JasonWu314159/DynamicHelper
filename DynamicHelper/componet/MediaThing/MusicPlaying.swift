@@ -12,8 +12,6 @@ struct MusicPlaying: View {
     @ObservedObject private var island: IslandTypeManager = IslandTypeManager.shared
     
     @State private var isPlay: Bool = MusicPlaybackMonitor.shared.isPlaying
-    @State private var lastTrackName: String = MusicPlaybackMonitor.shared.trackName
-    @State private var hideWorkItem: DispatchWorkItem?
     
     private let TextSize: CGFloat = 13
     
@@ -60,47 +58,14 @@ struct MusicPlaying: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             isPlay = monitor.isPlaying
-            lastTrackName = monitor.trackName
             monitor.beginActiveMonitoring()
-            if !monitor.isPlaying {
-                scheduleAutoHide()
-            }
         }
         .onDisappear {
-            hideWorkItem?.cancel()
-            hideWorkItem = nil
             monitor.endActiveMonitoring()
         }
         .onChange(of: monitor.isPlaying) { _, playing in
             isPlay = playing
-            if playing {
-                hideWorkItem?.cancel()
-                hideWorkItem = nil
-            } else {
-                scheduleAutoHide()
-            }
         }
-        .onChange(of: monitor.trackName) { _, newTrack in
-            guard !newTrack.isEmpty, newTrack != lastTrackName else { return }
-            lastTrackName = newTrack
-            let seconds = InteractionPreferences.trackBannerSeconds
-            if seconds > 0 { monitor.triggerTrackNameBanner(duration: TimeInterval(seconds)) }
-        }
-    }
-    
-    private func scheduleAutoHide() {
-        hideWorkItem?.cancel()
-        let work = DispatchWorkItem {
-            if !MusicPlaybackMonitor.shared.isPlaying {
-                let nowType = IslandTypeManager.shared.getNowIslandType()
-                if nowType == .onMusicPlaying || nowType == .onMusicChanging {
-                    MusicPlaybackMonitor.shared.cancelTrackNameBannerTimer()
-                    IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
-                }
-            }
-        }
-        hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
 }
 

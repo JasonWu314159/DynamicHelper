@@ -33,6 +33,12 @@ struct IslandNotificationQueue {
         }
     }
 
+    // Arbitration can compare arrival order without consuming the notification.
+    mutating func nextQueuedAt(now: Date = Date()) -> Date? {
+        prune(now: now)
+        return pending.first?.queuedAt
+    }
+
     mutating func dequeue(now: Date = Date()) -> IslandNotification? {
         prune(now: now)
         guard !pending.isEmpty else { return nil }

@@ -9,6 +9,9 @@ import SwiftUI
 
 
 struct GameModeHardwareInfoView: View {
+    var compactDetail: CompactActivityDetail? = nil
+    @ObservedObject private var power = PowerMonitor.shared
+    @State private var isVisible = false
     @AppStorage(InteractionPreferences.gameInterval) private var refreshInterval = 1.0
     @State private var timer: Timer?
     @State private var cpuLoad: CPU_Load = CPU_Load()
@@ -19,48 +22,91 @@ struct GameModeHardwareInfoView: View {
     @State private var hasFPS: Bool = false
     @State private var isUpdating: Bool = false
     
+    init(compactDetail: CompactActivityDetail? = nil) {
+        self.compactDetail = compactDetail
+    }
+
     private static let gameModeQueue = DispatchQueue(label: "com.jason.DynamicHelper.GameModeQueue", qos: .utility)
     
     var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size.height
-            HStack(spacing: 5) {
-                UsageTextView(title: "CPU", value: cpuLoad.totalUsage, size: size)
-                UsageTextView(title: "GPU", value: (gpuLoad.first?.utilization ?? 0), size: size)
-                UsageTextView(title: "RAM", value: (ramLoad?.used ?? 0) / (ramLoad?.total ?? 1), size: size)      
-                Spacer()
-                if hasFPS {
-                    UsageTextView(title: "FPS", value: currentFPS, size: size, Unit: .fps)
+        Group {
+            if let compactDetail {
+                compactMetrics(compactDetail)
+            } else {
+                GeometryReader { proxy in
+                    let size = proxy.size.height
+                    HStack(spacing: 5) {
+                        UsageTextView(title: "CPU", value: cpuLoad.totalUsage, size: size)
+                        UsageTextView(title: "GPU", value: (gpuLoad.first?.utilization ?? 0), size: size)
+                        UsageTextView(title: "RAM", value: (ramLoad?.used ?? 0) / (ramLoad?.total ?? 1), size: size)
+                        Spacer()
+                        if hasFPS {
+                            UsageTextView(title: "FPS", value: currentFPS, size: size, Unit: .fps)
+                        }
+                        UsageTextView(title: "TEMP", value: averageTemp, size: size, Unit: .Celsius)
+                    }
                 }
-                UsageTextView(title: "TEMP", value: averageTemp, size: size, Unit: .Celsius)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading,15)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading,15)
         .onAppear{
+            isVisible = true
+            power.refreshNow()
             startMonitoring()
         }
         .onChange(of: refreshInterval) { _, _ in
             if timer != nil { startMonitoring() }
         }
         .onDisappear(){
+            isVisible = false
             stopMonitoring()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
             stopMonitoring()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
-            if IslandTypeManager.shared.checkNowIslandTypeIs(.gameMode) {
+            if isVisible {
                 startMonitoring()
             }
         }
     }
     
+    private func compactMetrics(_ detail: CompactActivityDetail) -> some View {
+        HStack(spacing: 3) {
+            cpuMetric
+            gpuMetric
+            if detail != .minimal { ramMetric; temperatureMetric }
+            if detail == .full {
+                if hasFPS { fpsMetric }
+                batteryMetric
+            }
+        }
+    }
+
+    private var cpuMetric: some View { metric("CPU", percent(cpuLoad.totalUsage)) }
+    private var gpuMetric: some View { metric("GPU", percent(gpuLoad.first?.utilization ?? 0)) }
+    private var ramMetric: some View { metric("RAM", percent((ramLoad?.used ?? 0) / (ramLoad?.total ?? 1))) }
+    private var temperatureMetric: some View { metric("TEMP", String(format: "%.0f°", averageTemp)) }
+    private var fpsMetric: some View { metric("FPS", String(format: "%.0f", currentFPS)) }
+    private var batteryMetric: some View { metric("BAT", "\(power.batteryInfo.percentage)%") }
+
+    private func percent(_ value: Double) -> String { String(format: "%.0f%%", value * 100) }
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(spacing: 2) {
+            Text(title).font(.system(size: 8, weight: .medium)).foregroundStyle(.white.opacity(0.55))
+            Text(value).font(.system(size: 11, weight: .semibold, design: .monospaced))
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .frame(maxWidth: .infinity)
+    }
+
     func startMonitoring() {
         stopMonitoring()
         UpdateHardwareInfo()
         let t = Timer.scheduledTimer(withTimeInterval: InteractionPreferences.refreshInterval, repeats: true) { _ in
-            if !IslandTypeManager.shared.checkNowIslandTypeIs(.gameMode) {
+            if !isVisible {
                 stopMonitoring()
                 return
             }

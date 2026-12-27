@@ -1,6 +1,7 @@
 // Three scroll wheels select the countdown duration, with a shared model for
 // pause, resume and reset. Only the visible readout updates each second.
 import SwiftUI
+import AppKit
 
 // Left column: keep the current time and controls visible in every phase.
 struct ClockCountdownReadout: View {
@@ -35,7 +36,7 @@ struct ClockCountdownReadout: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
-                .disabled(countdown.phase == .ready && countdown.durationSeconds == 0)
+                .disabled(countdown.canEditDuration && countdown.durationSeconds == 0)
 
                 MenuItemButton(systemName: "arrow.counterclockwise", onTap: { countdown.reset() }, size: 24)
                     .help("重設")
@@ -56,7 +57,7 @@ struct ClockCountdownReadout: View {
     }
 }
 
-// Right column: persistent duration wheels; only editable before starting.
+// Right column: duration wheels; editable whenever no timer is running or paused.
 struct ClockCountdownView: View {
     @ObservedObject private var countdown = ClockCountdownStore.shared
 
@@ -67,10 +68,8 @@ struct ClockCountdownView: View {
             ClockTimeWheel(label: "秒", range: 0...59, selection: componentBinding(unit: 1, modulus: 60))
         }
         .frame(maxWidth: 220)
-        .scrollDisabled(countdown.phase != .ready)
-        .allowsHitTesting(countdown.phase == .ready)
-        .disabled(countdown.phase != .ready)
-        .opacity(countdown.phase == .ready ? 1 : 0.45)
+        .disabled(!countdown.canEditDuration)
+        .opacity(countdown.canEditDuration ? 1 : 0.45)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -86,60 +85,39 @@ struct ClockCountdownView: View {
     }
 }
 
+// The selected value is the sole source of truth. AppKit delivers wheel
+// deltas directly, avoiding ScrollView's model/scroll-position feedback loop.
 private struct ClockTimeWheel: View {
     let label: String
     let range: ClosedRange<Int>
     @Binding var selection: Int
-    @State private var centeredID: Int?
+    @Environment(\.isEnabled) private var isEnabled
     private let rowHeight: CGFloat = 23
-
-    init(label: String, range: ClosedRange<Int>, selection: Binding<Int>) {
-        self.label = label
-        self.range = range
-        self._selection = selection
-        self._centeredID = State(initialValue: selection.wrappedValue)
-    }
 
     var body: some View {
         VStack(spacing: 1) {
             Text(label)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.white.opacity(0.65))
-            ScrollView(.vertical) {
-                LazyVStack(spacing: 0) {
-                    ForEach(range, id: \.self) { value in
-                        Text(String(format: "%02d", value))
-                            .font(.system(size: 17, weight: value == selection ? .semibold : .regular, design: .monospaced))
-                            .foregroundStyle(.white.opacity(value == selection ? 1 : 0.35))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: rowHeight)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                withAnimation(.easeOut(duration: 0.15)) { centeredID = value }
-                                selection = value
-                            }
-                            .id(value)
-                    }
+            VStack(spacing: 0) {
+                ForEach(-1...1, id: \.self) { offset in
+                    let value = selection + offset
+                    Text(range.contains(value) ? String(format: "%02d", value) : " ")
+                        .font(.system(size: 17, weight: offset == 0 ? .semibold : .regular, design: .monospaced))
+                        .foregroundStyle(.white.opacity(offset == 0 ? 1 : 0.35))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: rowHeight)
                 }
-                .scrollTargetLayout()
             }
-            .contentMargins(.vertical, rowHeight, for: .scrollContent)
-            .scrollTargetBehavior(.viewAligned)
-            .scrollPosition(id: $centeredID, anchor: .center)
-            .scrollIndicators(.hidden)
-            .frame(height: rowHeight * 3)
             .background {
                 RoundedRectangle(cornerRadius: 5)
                     .fill(Color.white.opacity(0.10))
                     .frame(height: rowHeight)
             }
+            .overlay {
+                ClockWheelInput(rowHeight: rowHeight, isEnabled: isEnabled, onStep: adjust)
+            }
             .clipped()
-            .onChange(of: centeredID) { _, value in
-                if let value, selection != value { selection = value }
-            }
-            .onChange(of: selection) { _, value in
-                if centeredID != value { centeredID = value }
-            }
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
@@ -147,10 +125,76 @@ private struct ClockTimeWheel: View {
         .accessibilityValue("\(selection)")
         .accessibilityAdjustableAction { direction in
             switch direction {
-            case .increment: selection = min(range.upperBound, selection + 1)
-            case .decrement: selection = max(range.lowerBound, selection - 1)
+            case .increment: adjust(1)
+            case .decrement: adjust(-1)
             @unknown default: break
             }
+        }
+    }
+
+    private func adjust(_ steps: Int) {
+        guard isEnabled else { return }
+        let value = min(range.upperBound, max(range.lowerBound, selection + steps))
+        if selection != value { selection = value }
+    }
+}
+
+// A local input view (not a global event monitor). Precise trackpad deltas
+// accumulate by row height; a conventional mouse wheel advances per notch.
+private struct ClockWheelInput: NSViewRepresentable {
+    let rowHeight: CGFloat
+    let isEnabled: Bool
+    let onStep: (Int) -> Void
+
+    func makeNSView(context: Context) -> InputView {
+        let view = InputView()
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: InputView, context: Context) {
+        view.rowHeight = rowHeight
+        view.isEnabled = isEnabled
+        view.onStep = onStep
+        if !isEnabled { view.remainder = 0 }
+    }
+
+    final class InputView: NSView {
+        var rowHeight: CGFloat = 23
+        var isEnabled = true
+        var onStep: (Int) -> Void = { _ in }
+        var remainder: CGFloat = 0
+
+        override var isFlipped: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func scrollWheel(with event: NSEvent) {
+            guard isEnabled else { return }
+            let dy = event.scrollingDeltaY
+            guard abs(dy) >= abs(event.scrollingDeltaX) else { return }
+            if event.phase == .began { remainder = 0 }
+            guard dy != 0, dy.isFinite else { return }
+            if event.hasPreciseScrollingDeltas {
+                // Don't carry unused movement across opposite-direction swipes.
+                if remainder * dy > 0 { remainder = 0 }
+                remainder -= dy
+                let steps = Int(remainder / rowHeight)
+                if steps != 0 {
+                    remainder -= CGFloat(steps) * rowHeight
+                    onStep(steps)
+                }
+            } else {
+                remainder = 0
+                onStep(dy < 0 ? 1 : -1)
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled else { return }
+            let y = convert(event.locationInWindow, from: nil).y
+            let row = Int(y / rowHeight)
+            if row == 0 { onStep(-1) }
+            else if row == 2 { onStep(1) }
         }
     }
 }

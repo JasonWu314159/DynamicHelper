@@ -62,6 +62,16 @@ struct IslandInteractionSettings: View {
 }
 
 struct IslandActivitySettings: View {
+    @AppStorage(InteractionPreferences.activityPriority) private var priority = CompactActivityKind.defaultOrderString
+
+    private var activityOrder: [CompactActivityKind] { CompactActivityKind.decode(priority) }
+
+    private func move(_ kind: CompactActivityKind, by offset: Int) {
+        var order = activityOrder
+        guard let from = order.firstIndex(of: kind), order.indices.contains(from + offset) else { return }
+        order.swapAt(from, from + offset)
+        priority = CompactActivityKind.encode(order)
+    }
     @AppStorage(InteractionPreferences.musicCompact) private var music = true
     @AppStorage(InteractionPreferences.gameCompact) private var game = true
     @AppStorage(InteractionPreferences.countdownCompact) private var countdown = true
@@ -74,7 +84,29 @@ struct IslandActivitySettings: View {
                 Toggle("音樂播放狀態", isOn: $music)
                 Toggle("遊戲效能監控", isOn: $game)
                 Toggle("倒數計時", isOn: $countdown)
-                Text("關閉只會隱藏對應的小窗，仍可手動開啟各功能。倒數計時的顯示優先權最低。")
+                Text("關閉只會隱藏對應的小窗，仍可手動開啟各功能。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("持續活動顯示優先度") {
+                ForEach(activityOrder) { kind in
+                    HStack(spacing: 10) {
+                        Label(kind.title, systemImage: kind.icon)
+                        Spacer()
+                        Button { move(kind, by: -1) } label: {
+                            Image(systemName: "chevron.up")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(activityOrder.first == kind)
+                        .accessibilityLabel("提高\(kind.title)優先度")
+                        Button { move(kind, by: 1) } label: {
+                            Image(systemName: "chevron.down")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(activityOrder.last == kind)
+                        .accessibilityLabel("降低\(kind.title)優先度")
+                    }
+                }
+                Text("單一活動沿用原本的小窗。音樂與遠端、倒數的組合採固定左右對稱設計；其他組合依排序優先保留詳細資訊。短提示仍具有最高優先級。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("音樂") {
@@ -82,7 +114,7 @@ struct IslandActivitySettings: View {
                     Text("關閉").tag(0)
                     ForEach([3, 7, 12], id: \.self) { Text("\($0) 秒").tag($0) }
                 }
-                Text("適用於實體瀏海的音樂小窗；懸浮膠囊原本就會顯示歌名。")
+                Text("實體瀏海切歌時，小窗會保留目前活動，向下展開歌名。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("遊戲效能監控") {
@@ -97,10 +129,11 @@ struct IslandActivitySettings: View {
             }
             Button("恢復此頁預設值") {
                 music = true; game = true; countdown = true; banner = 7; interval = 1.0
+                priority = CompactActivityKind.defaultOrderString
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("音樂與遊戲")
+        .navigationTitle("小窗活動")
     }
 }
 

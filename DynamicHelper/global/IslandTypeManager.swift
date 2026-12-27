@@ -17,6 +17,7 @@ class IslandTypeManager: ObservableObject {
     static let StandardSizeLevel:Int = 10
     enum IslandType:String, Codable{
         case hide
+        case compactActivities
         case onCountdown
         case onNotification
         case onLogin
@@ -24,6 +25,7 @@ class IslandTypeManager: ObservableObject {
         case onMusicChanging
         case onCharge
         case onCopy
+        case onHeadphones
         case gameMode
         case exten
         case Music
@@ -33,12 +35,31 @@ class IslandTypeManager: ObservableObject {
         case ForceFocus
         case RemoteControl
         
+        // Size/animation levels are independent of compact presentation priority.
+        var isTransientHint: Bool {
+            switch self {
+            case .onNotification, .onLogin, .onMusicChanging, .onCharge, .onCopy, .onHeadphones: return true
+            default: return false
+            }
+        }
+
+        var isPersistentCompact: Bool {
+            switch self {
+            case .compactActivities, .onMusicPlaying, .gameMode, .onCountdown, .RemoteControl: return true
+            default: return false
+            }
+        }
+
+        var displayPriority: Int {
+            isTransientHint ? IslandTypeManager.StandardSizeLevel - 1 : level
+        }
+
         var level: Int {
             switch self {
             case .onMusicPlaying, .onLogin, .onMusicChanging: return IslandTypeManager.StandardSizeLevel - 4
             case .gameMode: return IslandTypeManager.StandardSizeLevel - 3
-            case .RemoteControl, .onNotification: return IslandTypeManager.StandardSizeLevel - 2
-            case .onCharge, .onCopy: return IslandTypeManager.StandardSizeLevel - 1
+            case .compactActivities, .RemoteControl, .onNotification: return IslandTypeManager.StandardSizeLevel - 2
+            case .onCharge, .onCopy, .onHeadphones: return IslandTypeManager.StandardSizeLevel - 1
             case .exten, .Drop, .Clock, .Hardware, .Music: return IslandTypeManager.StandardSizeLevel
             case .ForceFocus: return IslandTypeManager.StandardSizeLevel + 1
             case .onCountdown: return IslandTypeManager.StandardSizeLevel - 5
@@ -47,7 +68,25 @@ class IslandTypeManager: ObservableObject {
         }
     }
     
+    // Keep the original presentation and sizing whenever exactly one
+    // persistent activity is active. Only a genuine combination is composite.
+    static func persistentType(for layout: CompactActivityLayout) -> IslandType {
+        if layout.isCombined { return .compactActivities }
+        guard let single = layout.singleActivity else { return .hide }
+        return persistentType(for: single)
+    }
+
+    static func persistentType(for activity: CompactActivityKind) -> IslandType {
+        switch activity {
+        case .music: return .onMusicPlaying
+        case .remote: return .RemoteControl
+        case .game: return .gameMode
+        case .countdown: return .onCountdown
+        }
+    }
+
     static private let WindowSize:[IslandType:(width:CGFloat,height:CGFloat,downRadius:CGFloat,upRadius:CGFloat)] = [
+        .compactActivities:(width:0,height:0,downRadius:13,upRadius:8),
         .hide:(width:0,height:0,downRadius:11,upRadius:6),
         .onCountdown:(width:156,height:1,downRadius:13,upRadius:8),
         .onNotification:(width:230,height:58,downRadius:19,upRadius:8),
@@ -56,7 +95,8 @@ class IslandTypeManager: ObservableObject {
         .onLogin:(width:70,height:1,downRadius:13,upRadius:8),
         .onCharge:(width:210,height:1,downRadius:13,upRadius:8),
         .onCopy:(width:220,height:1,downRadius:13,upRadius:8),
-        .RemoteControl:(width:210,height:1,downRadius:13,upRadius:8),
+        .onHeadphones:(width:132,height:0,downRadius:13,upRadius:8),
+        .RemoteControl:(width:186,height:1,downRadius:13,upRadius:8),
         .gameMode:(width:300,height:1,downRadius:13,upRadius:8),
         .exten:(width:410,height:168,downRadius:25,upRadius:20),
         .Music:(width:410,height:168,downRadius:25,upRadius:20),
@@ -72,12 +112,41 @@ class IslandTypeManager: ObservableObject {
         var Enforce:Bool
     }
     
+    @Published private(set) var compactLayout = CompactActivityLayout.empty
+    @Published private(set) var trackBannerVisible = false
+    static let trackBannerHeight: CGFloat = 18
+
+    func setTrackBannerVisible(_ visible: Bool) {
+        if trackBannerVisible != visible { trackBannerVisible = visible }
+    }
+
+    func setCompactLayout(_ layout: CompactActivityLayout) {
+        if compactLayout != layout { compactLayout = layout }
+    }
+
     @Published private(set) var NowType:IslandType = .hide
     @Published var isLock:Bool = false
     @Published var defaultWindowType:IslandType = .exten
     @Published var lastWindowType:IslandType = .exten
     @Published private(set) var isTypeChanging:Bool = false
     
+    struct CompactHint {
+        let type: IslandType
+        let duration: TimeInterval
+        var queuedAt = Date()
+        var headphones: HeadphoneConnection? = nil
+    }
+
+    // Producers publish a hint; the view owns arbitration and its visible lifetime.
+    let compactHintPublisher = PassthroughSubject<CompactHint, Never>()
+
+    func showCompactHint(_ type: IslandType, duration: TimeInterval, headphones: HeadphoneConnection? = nil) {
+        guard type.isTransientHint, type != .onNotification, duration > 0 else { return }
+        let send = { self.compactHintPublisher.send(CompactHint(type: type, duration: duration, headphones: headphones)) }
+        if Thread.isMainThread { send() }
+        else { DispatchQueue.main.async(execute: send) }
+    }
+
     let outsideChangePublisher = PassthroughSubject<outsideChangeInfo, Never>()
     private var isPendingOutsideChange: Bool = false
     private var islandViewChangeQueue:[outsideChangeInfo] = []
@@ -125,6 +194,17 @@ class IslandTypeManager: ObservableObject {
     }
     
     static func getWindowSize(_ windowType:IslandType) -> CGSize {
+        var size = getBaseWindowSize(windowType)
+        if shared.trackBannerVisible && (windowType == .onMusicPlaying || windowType == .compactActivities) {
+            size.height += trackBannerHeight
+        }
+        return size
+    }
+
+    // The track banner adds only height; the persistent header keeps its
+    // original dimensions and layout identity during the animation.
+    static func getBaseWindowSize(_ windowType:IslandType) -> CGSize {
+        if windowType == .compactActivities { return shared.compactLayout.windowSize }
         if usesFloatingCapsule { return IslandAppearance.floatingSize(for: windowType) }
         var w:CGFloat = self.WindowSize[windowType]?.width ?? 0
         var h:CGFloat = WindowSize[windowType]?.height ?? 0
@@ -146,7 +226,7 @@ class IslandTypeManager: ObservableObject {
     
     static func getWindowRadius(_ windowType:IslandType) -> (down:CGFloat, up:CGFloat) {
         if usesFloatingCapsule {
-            let size = IslandAppearance.floatingSize(for: windowType)
+            let size = getWindowSize(windowType)
             let expanded = windowType.level >= StandardSizeLevel
             return (down: min(size.height / 2, expanded ? 24 : 20),
                     up: expanded ? 20 : 8)
@@ -181,7 +261,7 @@ class IslandTypeManager: ObservableObject {
                         return
                     }
                     for item in self.islandViewChangeQueue.dropFirst() {
-                        if item.type.level > best.type.level {
+                        if item.type.displayPriority > best.type.displayPriority {
                             best = item
                         }
                     }

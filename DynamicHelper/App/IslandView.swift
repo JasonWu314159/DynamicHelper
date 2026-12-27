@@ -13,14 +13,23 @@ struct IslandView: View {
     @ObservedObject var island = IslandTypeManager.shared
     @ObservedObject private var musicMonitor = MusicPlaybackMonitor.shared
     @ObservedObject private var frontAppMonitor = FrontAppMonitor.shared
+    @AppStorage(InteractionPreferences.activityPriority) private var activityPriority = CompactActivityKind.defaultOrderString
+    @State private var musicRecentlyPaused = false
+    @State private var musicPauseWork: DispatchWorkItem?
     @AppStorage(InteractionPreferences.musicCompact) private var musicCompact = true
     @AppStorage(InteractionPreferences.gameCompact) private var gameCompact = true
     @AppStorage(InteractionPreferences.countdownCompact) private var countdownCompact = true
     private let countdown = ClockCountdownStore.shared
     private let notifications = IslandNotificationMonitor.shared
     @State private var notificationPreview: IslandNotification?
+    @State private var headphonePreview: HeadphoneConnection?
     @State private var notificationQueue = IslandNotificationQueue()
     @State private var notificationDismissWork: DispatchWorkItem?
+    @State private var pendingCompactHints: [IslandTypeManager.CompactHint] = []
+    @State private var activeCompactHint: IslandTypeManager.IslandType?
+    @State private var compactHintDismissWork: DispatchWorkItem?
+    @State private var compactHintToken = UUID()
+    @State private var activeCompactHintDuration: TimeInterval = 0
     @State private var dummyState = false
     @ObservedObject var hoverState: HoverState
     var appDelegate: AppDelegate
@@ -56,6 +65,10 @@ struct IslandView: View {
                         switch island.getNowIslandType() {
                         case .hide:
                             EmptyView()
+                        case .compactActivities:
+                            persistentHeader(.compactActivities) {
+                                CompactActivitiesView(layout: island.compactLayout)
+                            }
                         case .onCountdown:
                             ClockCountdownCompactView()
                         case .onNotification:
@@ -67,9 +80,16 @@ struct IslandView: View {
                                 }
                             }
                             .animation(.easeInOut(duration: 0.18), value: notificationPreview?.id)
+                        case .onHeadphones:
+                            if let headphonePreview {
+                                HeadphoneConnectionView(connection: headphonePreview)
+                                    .id(headphonePreview.id)
+                            }
                         case .onLogin:
                             LoginAnimation()
-                        case .onMusicPlaying,.onMusicChanging:
+                        case .onMusicPlaying:
+                            persistentHeader(.onMusicPlaying) { MusicPlaying() }
+                        case .onMusicChanging:
                             MusicPlaying()
                         case .exten:
                             VStack{
@@ -150,6 +170,10 @@ struct IslandView: View {
                     island.refreshIsland()
                     evaluateBackgroundModes()
                     notifications.start()
+                    HeadphoneConnectionMonitor.shared.start()
+                }
+                .onReceive(island.compactHintPublisher) { hint in
+                    enqueueCompactHint(hint)
                 }
                 .onReceive(notifications.events) { batch in
                     enqueueNotifications(batch)
@@ -159,16 +183,21 @@ struct IslandView: View {
                 }
                 .onReceive(notifications.playbackSettingsChanged) { _ in
                     configureNotificationQueue()
-                    advanceNotificationQueue()
+                    advanceCompactHints()
                 }
                 .onReceive(notifications.clearQueueRequested) { _ in
                     notificationQueue.clear()
                 }
                 .onDisappear {
+                    HeadphoneConnectionMonitor.shared.stop()
+                    headphonePreview = nil
                     notificationQueue.clear()
                     notificationDismissWork?.cancel()
                     notificationDismissWork = nil
                     notificationPreview = nil
+                    pendingCompactHints.removeAll()
+                    cancelCompactHint()
+                    island.setTrackBannerVisible(false)
                     resizeCompletionWorkItem?.cancel()
                     resizeCompletionWorkItem = nil
                     dragPollWorkItem?.cancel()
@@ -176,6 +205,9 @@ struct IslandView: View {
                     menuCloseCheckWorkItem?.cancel()
                     menuCloseCheckWorkItem = nil
                     pendingTargetType = nil
+                    musicPauseWork?.cancel()
+                    musicPauseWork = nil
+                    musicRecentlyPaused = false
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
                     menuCloseCheckWorkItem?.cancel()
@@ -188,21 +220,48 @@ struct IslandView: View {
                     let work = DispatchWorkItem {
                         guard !isContextMenuOpen, !island.isLock, !hoverState.isDragger else { return }
                         onHoverEvent(nil)
-                        advanceNotificationQueue()
+                        advanceCompactHints()
                     }
                     menuCloseCheckWorkItem = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
                 }
-                .onChange(of: musicCompact) { _, _ in evaluateBackgroundModes() }
+                .onChange(of: musicCompact) { _, enabled in
+                    if !enabled && activeCompactHint == .onMusicChanging {
+                        cancelCompactHint()
+                        if !advanceCompactHints() {
+                            refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
+                        }
+                    }
+                    evaluateBackgroundModes()
+                }
+                .onChange(of: activityPriority) { _, _ in evaluateBackgroundModes() }
                 .onChange(of: gameCompact) { _, _ in evaluateBackgroundModes() }
                 .onChange(of: countdownCompact) { _, _ in evaluateBackgroundModes() }
                 .onChange(of: frontAppMonitor.isFrontAppGame) { _, _ in
                     evaluateBackgroundModes()
-                    advanceNotificationQueue()
+                    advanceCompactHints()
                 }
-                .onChange(of: musicMonitor.isPlaying) { _, _ in
+                .onChange(of: musicMonitor.trackName) { oldTrack, newTrack in
+                    guard musicCompact, IslandTypeManager.hasObstructedCenter,
+                          musicMonitor.isPlaying, !newTrack.isEmpty, newTrack != oldTrack else { return }
+                    island.showCompactHint(.onMusicChanging,
+                                           duration: TimeInterval(InteractionPreferences.trackBannerSeconds))
+                }
+                .onChange(of: musicMonitor.isPlaying) { wasPlaying, playing in
+                    musicPauseWork?.cancel()
+                    musicPauseWork = nil
+                    musicRecentlyPaused = wasPlaying && !playing
+                    if musicRecentlyPaused {
+                        let work = DispatchWorkItem {
+                            musicRecentlyPaused = false
+                            musicPauseWork = nil
+                            evaluateBackgroundModes()
+                        }
+                        musicPauseWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+                    }
                     evaluateBackgroundModes()
-                    advanceNotificationQueue()
+                    advanceCompactHints()
                 }
                 .onReceive(countdown.$phase.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
                     evaluateBackgroundModes()
@@ -213,11 +272,11 @@ struct IslandView: View {
                 .onChange(of: island.isTypeChanging) { _, changing in
                     if !changing {
                         evaluateBackgroundModes()
-                        advanceNotificationQueue()
+                        advanceCompactHints()
                     }
                 }
                 .onChange(of: island.isLock) { _, locked in
-                    if !locked { advanceNotificationQueue() }
+                    if !locked { advanceCompactHints() }
                 }
                 .onChange(of: hoverState.isDragger) {
                     if hoverState.isDragger {
@@ -227,7 +286,7 @@ struct IslandView: View {
                     } else {
                         dragPollWorkItem?.cancel()
                         dragPollWorkItem = nil
-                        advanceNotificationQueue()
+                        advanceCompactHints()
                     }
                 }
                 .onReceive(island.outsideChangePublisher) { change in
@@ -238,6 +297,18 @@ struct IslandView: View {
                     if((island.isLock || isContextMenuOpen) && !hovering){return}
                     onHoverEvent(hovering)
                     hoverState.isHovering = hovering
+                }
+                .onContinuousHover { phase in
+                    // A combined pill can be wider than the expanded home page.
+                    // Wait until the pointer moves into the expandable area,
+                    // rather than repeatedly opening/closing at the outer edges.
+                    guard case .active = phase, !hoverState.isDragger,
+                          !island.isLock, !isContextMenuOpen,
+                          !island.isTypeChanging,
+                          island.getNowIslandType() == .compactActivities,
+                          windowWidth > IslandTypeManager.getWindowSize(island.lastWindowType).width
+                    else { return }
+                    onHoverEvent(true)
                 }
                 .onDrop(of: [.item], isTargeted: $hoverState.isDragger) { providers in
                     // 實際 drop 時會觸發這裡
@@ -282,31 +353,79 @@ struct IslandView: View {
         }
     }
     
-    private func resolveEffectiveType(_ rawType: IslandTypeManager.IslandType) -> IslandTypeManager.IslandType {
-        var resolved = rawType == .onCountdown ? .hide : rawType
-        if !musicCompact && (resolved == .onMusicPlaying || resolved == .onMusicChanging) { resolved = .hide }
-        if !gameCompact && resolved == .gameMode { resolved = .hide }
-        if resolved == .hide && RemoteInputInterceptor.shared.isControling { resolved = .RemoteControl }
-        if resolved == .hide && gameCompact && frontAppMonitor.isFrontAppGame { resolved = .gameMode }
-        if resolved == .hide && musicCompact && musicMonitor.isPlaying { resolved = .onMusicPlaying }
-        if resolved == .hide && countdownCompact && countdown.isRunning { resolved = .onCountdown }
-        return resolved
+    private func persistentHeader<Content: View>(_ type: IslandTypeManager.IslandType,
+                                                   @ViewBuilder content: () -> Content) -> some View {
+        let baseSize = IslandTypeManager.getBaseWindowSize(type)
+        let inset = IslandTypeManager.getWindowRadius(type).up
+        return content()
+            .frame(height: baseSize.height)
+            .frame(maxWidth: .infinity)
+            // Keep the song row outside header layout and independent of
+            // the intermediate width proposals from the resize animation.
+            .overlay(alignment: .bottom) {
+                CompactTrackBanner(isVisible: island.trackBannerVisible,
+                                   width: max(0, baseSize.width - 2 * inset))
+                    .offset(y: IslandTypeManager.trackBannerHeight)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
-    
+
+    private func currentActivityLayout() -> CompactActivityLayout {
+        var active = Set<CompactActivityKind>()
+        if musicCompact && (musicMonitor.isPlaying || musicRecentlyPaused || activeCompactHint == .onMusicChanging) {
+            active.insert(.music)
+        }
+        if RemoteInputInterceptor.shared.isControling { active.insert(.remote) }
+        if gameCompact && frontAppMonitor.isFrontAppGame { active.insert(.game) }
+        if countdownCompact && countdown.isRunning { active.insert(.countdown) }
+
+        let screen = ScreenMonitor.getNowScreen()
+        let gap = PhysicalNotchSpacer.reservedWidth(on: screen)
+        let priority = CompactActivityKind.decode(activityPriority)
+        let primary = priority.first { active.contains($0) }
+        let baseWidth = primary.map {
+            IslandTypeManager.getWindowSize(IslandTypeManager.persistentType(for: $0)).width
+        } ?? 0
+        return CompactActivityLayout.make(active: active, priority: priority,
+            screenWidth: screen.frame.width, notchGap: gap,
+            baseHeight: IslandTypeManager.getBaseWindowSize(.onMusicPlaying).height, baseWidth: baseWidth)
+    }
+
+    private func resolveEffectiveType(_ rawType: IslandTypeManager.IslandType,
+                                      layout: CompactActivityLayout) -> IslandTypeManager.IslandType {
+        // Legacy callers still issue individual persistent types, especially
+        // remote entry/exit. Route all of them through the live activity set.
+        if rawType == .hide || rawType.isPersistentCompact {
+            return IslandTypeManager.persistentType(for: layout)
+        }
+        // A stored remote-return target may be a hint that has already expired.
+        if rawType.isTransientHint && rawType != activeCompactHint &&
+            !(rawType == .onNotification && notificationPreview != nil) {
+            return IslandTypeManager.persistentType(for: layout)
+        }
+        if rawType == .onMusicChanging {
+            // Unlike other toasts, a track change augments the persistent
+            // header instead of replacing it with a separate island type.
+            return IslandTypeManager.persistentType(for: layout)
+        }
+        return rawType
+    }
+
     private func enqueueNotifications(_ batch: [IslandNotification]?) {
         guard let batch else {
             notificationQueue.clear()
             notificationDismissWork?.cancel()
             notificationDismissWork = nil
             notificationPreview = nil
-            if (pendingTargetType ?? island.getNowIslandType()) == .onNotification {
+            if !advanceCompactHints(),
+               (pendingTargetType ?? island.getNowIslandType()) == .onNotification {
                 refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
             }
             return
         }
         configureNotificationQueue()
         notificationQueue.enqueue(batch.filter { $0.id != notificationPreview?.id && notifications.allows($0) }.map { notifications.sanitized($0) })
-        advanceNotificationQueue()
+        advanceCompactHints()
     }
 
     private func configureNotificationQueue() {
@@ -324,60 +443,164 @@ struct IslandView: View {
         notificationDismissWork?.cancel()
         notificationDismissWork = nil
         notificationPreview = nil
-        if !advanceNotificationQueue(),
+        if !advanceCompactHints(),
            (pendingTargetType ?? island.getNowIslandType()) == .onNotification {
             refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
         }
     }
 
-    // Called when a batch arrives, a toast finishes, or a higher-priority
-    // panel relinquishes the island. A blocked queue waits without polling.
+    private var canPresentCompactHint: Bool {
+        let current = pendingTargetType ?? island.getNowIslandType()
+        return current.level < IslandTypeManager.StandardSizeLevel &&
+            !island.isLock && !hoverState.isDragger && !isContextMenuOpen
+    }
+
+    private func enqueueCompactHint(_ hint: IslandTypeManager.CompactHint) {
+        let current = pendingTargetType ?? island.getNowIslandType()
+        if let headphones = hint.headphones {
+            HeadphoneDiagnostics.log("QUEUE id=\(headphones.id) current=\(current) activeHint=\(String(describing: activeCompactHint)) canPresent=\(canPresentCompactHint)")
+        }
+        guard current.level < IslandTypeManager.StandardSizeLevel else { return }
+        if activeCompactHint == hint.type {
+            if let headphones = hint.headphones { headphonePreview = headphones }
+            scheduleCompactHintDismissal(hint)
+            return
+        }
+        // One pending entry per hint kind: repeated copies/track changes use latest content.
+        if let index = pendingCompactHints.firstIndex(where: { $0.type == hint.type }) {
+            var updated = hint
+            updated.queuedAt = pendingCompactHints[index].queuedAt
+            pendingCompactHints[index] = updated
+        } else {
+            pendingCompactHints.append(hint)
+        }
+        advanceCompactHints()
+    }
+
+    private func cancelCompactHint() {
+        compactHintDismissWork?.cancel()
+        compactHintDismissWork = nil
+        compactHintToken = UUID()
+        activeCompactHint = nil
+        activeCompactHintDuration = 0
+    }
+
+    private func scheduleCompactHintDismissal(_ hint: IslandTypeManager.CompactHint) {
+        compactHintDismissWork?.cancel()
+        compactHintDismissWork = nil
+        compactHintToken = UUID()
+        activeCompactHintDuration = hint.duration
+        startCompactHintTimerIfNeeded()
+    }
+
+    private func startCompactHintTimerIfNeeded() {
+        // Start the lifetime after the resize settles, so shrinking to a hint
+        // cannot consume its display time before its content appears.
+        guard !island.isTypeChanging, compactHintDismissWork == nil,
+              let type = activeCompactHint, activeCompactHintDuration > 0 else { return }
+        let token = UUID()
+        compactHintToken = token
+        let work = DispatchWorkItem {
+            guard compactHintToken == token, activeCompactHint == type else { return }
+            cancelCompactHint()
+            let current = pendingTargetType ?? island.getNowIslandType()
+            if !advanceCompactHints(),
+               current == type || (type == .onMusicChanging && current.isPersistentCompact) {
+                refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
+            }
+        }
+        compactHintDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + activeCompactHintDuration, execute: work)
+    }
+
+    // All transient hints share the top compact priority. Never interrupt an
+    // active hint. Compare the heads of the two queues by arrival time, keeping
+    // the notification queue's original order, capacity, age and filtering.
     @discardableResult
-    private func advanceNotificationQueue() -> Bool {
+    private func advanceCompactHints() -> Bool {
+        guard activeCompactHint == nil, notificationPreview == nil,
+              !island.isTypeChanging, canPresentCompactHint else { return false }
+        pendingCompactHints.removeAll {
+            ($0.type == .onMusicChanging && (!musicCompact || !musicMonitor.isPlaying)) ||
+            ($0.type == .onHeadphones && !InteractionPreferences.enabled(InteractionPreferences.headphoneToast))
+        }
         configureNotificationQueue()
         notificationQueue.remove { !notifications.allows($0) }
+        if IslandNotificationPreferences.allowsPlayback(music: musicMonitor.isPlaying, game: frontAppMonitor.isFrontAppGame),
+           let notificationTime = notificationQueue.nextQueuedAt(),
+           pendingCompactHints.first.map({ notificationTime <= $0.queuedAt }) ?? true,
+           advanceNotificationQueue() {
+            return true
+        }
+        guard !pendingCompactHints.isEmpty else { return false }
+        let hint = pendingCompactHints.removeFirst()
+        activeCompactHint = hint.type
+        if let headphones = hint.headphones {
+            HeadphoneDiagnostics.log("SHOW id=\(headphones.id) detected=\(headphones.device.kind)")
+            headphonePreview = headphones
+        }
+        refreshWindowSize(.init(type: hint.type, animate: true, Enforce: false))
+        scheduleCompactHintDismissal(hint)
+        return true
+    }
+
+    private func advanceNotificationQueue() -> Bool {
         let current = pendingTargetType ?? island.getNowIslandType()
-        guard notificationPreview == nil, !island.isTypeChanging,
-              !island.isLock, !hoverState.isDragger, !isContextMenuOpen,
-              !RemoteInputInterceptor.shared.isControling,
-              IslandNotificationPreferences.allowsPlayback(music: musicMonitor.isPlaying, game: frontAppMonitor.isFrontAppGame),
-              [.hide, .onCountdown, .onMusicPlaying, .onMusicChanging, .gameMode, .onNotification].contains(current),
-              let notification = notificationQueue.dequeue() else { return false }
+        guard let notification = notificationQueue.dequeue() else { return false }
 
         notificationPreview = notifications.sanitized(notification)
         if current != .onNotification {
             refreshWindowSize(.init(type: .onNotification, animate: true, Enforce: false))
         }
+        startNotificationTimerIfNeeded()
+        return true
+    }
+
+    private func startNotificationTimerIfNeeded() {
+        guard !island.isTypeChanging, notificationDismissWork == nil,
+              let notification = notificationPreview else { return }
         let duration = UserDefaults.standard.integer(forKey: IslandNotificationMonitor.durationKey)
         let delay = [3, 4, 5, 7, 10].contains(duration) ? duration : 4
         let work = DispatchWorkItem {
             guard notificationPreview?.id == notification.id else { return }
             notificationDismissWork = nil
             notificationPreview = nil
-            // Keep the island expanded while queued items crossfade.
-            if !advanceNotificationQueue(),
+            // Consecutive notifications keep the island open and crossfade.
+            if !advanceCompactHints(),
                (pendingTargetType ?? island.getNowIslandType()) == .onNotification {
                 refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
             }
         }
         notificationDismissWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay), execute: work)
-        return true
     }
 
     func refreshWindowSize(_ change: IslandTypeManager.outsideChangeInfo) {
-        let type = resolveEffectiveType(change.type)
+        let layout = currentActivityLayout()
+        let type = resolveEffectiveType(change.type, layout: layout)
         let effectiveCurrentType = pendingTargetType ?? island.getNowIslandType()
-        if effectiveCurrentType == .onNotification && type != .onNotification {
-            // Background music/countdown events must not cancel a visible toast.
-            if change.type != .hide && type.level < IslandTypeManager.IslandType.onNotification.level { return }
+        let visibleHint = activeCompactHint ?? (notificationPreview != nil ? .onNotification : nil)
+        let keepsTrackHeader = visibleHint == .onMusicChanging && type.isPersistentCompact
+        if let visibleHint, type != visibleHint && !keepsTrackHeader {
+            // Compact/background requests (including remote enter/exit and .hide)
+            // must not cut a timed hint short. Expanded panels still take precedence.
+            if type.displayPriority < IslandTypeManager.StandardSizeLevel { return }
+            cancelCompactHint()
+            pendingCompactHints.removeAll()
             notificationDismissWork?.cancel()
             notificationDismissWork = nil
             notificationPreview = nil
         }
-        
+        if type.level >= IslandTypeManager.StandardSizeLevel {
+            pendingCompactHints.removeAll()
+        }
+
         // 避免目標狀態與目前（或正在切換中的目標）完全相同時重複縮放視窗造成畫面裁切
-        if !change.Enforce && type == effectiveCurrentType {
+        let layoutChanged = type == .compactActivities && island.compactLayout != layout
+        let showTrackBanner = activeCompactHint == .onMusicChanging &&
+            (type == .onMusicPlaying || type == .compactActivities) && musicCompact
+        let bannerChanged = island.trackBannerVisible != showTrackBanner
+        if !change.Enforce && type == effectiveCurrentType && !layoutChanged && !bannerChanged {
             return
         }
         
@@ -389,6 +612,10 @@ struct IslandView: View {
         
         let hasnotch = IslandTypeManager.hasNotch
         let LastTypeSize = IslandTypeManager.getWindowSize(effectiveCurrentType)
+        if type == .compactActivities { island.setCompactLayout(layout) }
+        withAnimation(isAnimated ? .easeInOut(duration: min(0.2, InteractionPreferences.animationSeconds)) : nil) {
+            island.setTrackBannerVisible(showTrackBanner)
+        }
         let NewTypeSize = IslandTypeManager.getWindowSize(type)
         let NewTypeRadius = IslandTypeManager.getWindowRadius(type)
         let floating = IslandTypeManager.usesFloatingCapsule
@@ -459,11 +686,13 @@ struct IslandView: View {
             }
             pendingTargetType = nil
             island.setIslandViewChangeState(isChanging: false)
+            startCompactHintTimerIfNeeded()
+            startNotificationTimerIfNeeded()
             // Also handle non-animated transitions whose state changes may
             // be coalesced by SwiftUI before the onChange handler runs.
             DispatchQueue.main.async {
                 evaluateBackgroundModes()
-                advanceNotificationQueue()
+                advanceCompactHints()
             }
         }
         resizeCompletionWorkItem = completionWork
@@ -485,7 +714,12 @@ struct IslandView: View {
         var targetType = effectiveCurrentType
         if effectiveCurrentType.level < IslandTypeManager.StandardSizeLevel {
             if h {
-                targetType = island.lastWindowType
+                let expanded = island.lastWindowType
+                let expandedWidth = IslandTypeManager.getWindowSize(expanded).width
+                if effectiveCurrentType != .compactActivities ||
+                    abs(localPoint.x - windowWidth / 2) < expandedWidth / 2 {
+                    targetType = expanded
+                }
             }
         } else if !h {
             targetType = .hide
@@ -514,46 +748,19 @@ struct IslandView: View {
     }
     
     private func evaluateBackgroundModes() {
-        if island.isTypeChanging { return }
+        guard !island.isTypeChanging,
+              activeCompactHint == nil || activeCompactHint == .onMusicChanging,
+              notificationPreview == nil else { return }
         let current = island.getNowIslandType()
-        if (!musicCompact && (current == .onMusicPlaying || current == .onMusicChanging)) ||
-            (!gameCompact && current == .gameMode) ||
-            (!countdownCompact && current == .onCountdown) {
-            island.OutsideChangeIslandType(to: .hide, EnforceChange: true)
-            return
+        // A background activity must never close an expanded page.
+        guard current == .hide || current.isPersistentCompact else { return }
+        let layout = currentActivityLayout()
+        let target: IslandTypeManager.IslandType = IslandTypeManager.persistentType(for: layout)
+        if target != current || (target == .compactActivities && layout != island.compactLayout) {
+            refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
         }
-        MonitorIsPlayingGame()
-        MonitorIsMusicPlaying()
-        MonitorCountdown()
     }
 
-    // Only transition between ordinary hidden and countdown modes here.
-    // Higher-priority modes keep their existing lifetimes and return through .hide.
-    private func MonitorCountdown() {
-        let current = island.getNowIslandType()
-        if current == .hide && countdownCompact && countdown.isRunning {
-            island.OutsideChangeIslandType(to: .hide)
-        } else if current == .onCountdown && !countdown.isRunning {
-            island.OutsideChangeIslandType(to: .hide)
-        }
-    }
-    
-    func MonitorIsPlayingGame() {
-        let playingGame = gameCompact && frontAppMonitor.isFrontAppGame
-        if !playingGame && island.checkNowIslandTypeIs(.gameMode) {
-            island.OutsideChangeIslandType(to: .hide, EnforceChange: true)
-        }
-        if island.getNowIslandType().level < IslandTypeManager.IslandType.gameMode.level && playingGame {
-            island.OutsideChangeIslandType(to: .gameMode, EnforceChange: true)
-        }
-    }
-    
-    func MonitorIsMusicPlaying() {
-        if musicCompact && musicMonitor.isPlaying && island.getNowIslandType().level < IslandTypeManager.IslandType.onMusicPlaying.level {
-            island.OutsideChangeIslandType(to: .onMusicPlaying, EnforceChange: true)
-        }
-    }
-    
 }
 
 

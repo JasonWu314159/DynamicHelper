@@ -13,6 +13,7 @@ struct FundationSetting: View {
     @AppStorage(IslandAppearance.storageKey) private var appearance = IslandAppearance.defaultStyle.rawValue
     @AppStorage(InteractionPreferences.unlockAnimation) private var unlockAnimation = true
     @AppStorage(InteractionPreferences.powerToast) private var powerToast = true
+    @AppStorage(InteractionPreferences.headphoneToast) private var headphoneToast = true
 
     @State private var homeViewType = IslandTypeManager.shared.defaultWindowType
     @State private var selectedScreenPosition = defaultWindowPos
@@ -108,6 +109,7 @@ struct FundationSetting: View {
             Section("系統事件") {
                 Toggle("解鎖時顯示動畫", isOn: $unlockAnimation)
                 Toggle("電源接上或拔除時顯示提示", isOn: $powerToast)
+                Toggle("耳機連線時顯示提示", isOn: $headphoneToast)
                 Text("只控制動態島上的提示，不影響系統原有的電源與鎖定功能。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -116,6 +118,13 @@ struct FundationSetting: View {
                 LabeledContent("版本") {
                     Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
                         .foregroundStyle(.secondary)
+                }
+                LabeledContent("耳機 3D 模型") {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Link("Taohid Animation", destination: URL(string: "https://sketchfab.com/3d-models/apple-airpods-realistic-3d-model-df042b48654d4deebe120f4527c2d2cc")!)
+                        Link("CC BY 4.0 · 已移除充電盒", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
+                            .font(.caption)
+                    }
                 }
 #if DEBUG
                 LabeledContent("建置模式") {
@@ -150,5 +159,6 @@ struct FundationSetting: View {
         appearance = IslandAppearance.defaultStyle.rawValue
         unlockAnimation = true
         powerToast = true
+        headphoneToast = true
     }
 }

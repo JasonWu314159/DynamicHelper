@@ -148,7 +148,6 @@ final class ClipboardManager: ObservableObject {
     private let thumbnailCache = NSCache<NSString, NSImage>()
     private var pendingSaveWorkItem: DispatchWorkItem?
     private var feedbackResetWorkItem: DispatchWorkItem?
-    private var hideToastWorkItem: DispatchWorkItem?
 
     private static let maxStoredTextLength = 200_000
     private static let maxStoredRTFBytes = 512 * 1024
@@ -323,8 +322,6 @@ final class ClipboardManager: ObservableObject {
         stopMonitoring()
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
-        hideToastWorkItem?.cancel()
-        hideToastWorkItem = nil
         if shouldSaveCopyBook {
             saveToDiskSync()
         } else {
@@ -633,26 +630,11 @@ final class ClipboardManager: ObservableObject {
         guard showCopyToastWhenHidden else { return }
         let island = IslandTypeManager.shared
         let nowType = island.getNowIslandType()
-        // Preempt any compact/hidden pill (.hide, .onMusicPlaying, .onMusicChanging, .gameMode, .RemoteControl, .onCharge),
-        // while never disrupting expanded main panels (.exten, .Hardware, .Drop, .Music, .Clock).
         guard nowType.level < IslandTypeManager.StandardSizeLevel else { return }
 
         toastEntry = entry
         toastToken = UUID()
-
-        hideToastWorkItem?.cancel()
-        if nowType != .onCopy {
-            island.OutsideChangeIslandType(to: .onCopy)
-        }
-
-        let work = DispatchWorkItem { [weak self] in
-            if IslandTypeManager.shared.checkNowIslandTypeIs(.onCopy) {
-                IslandTypeManager.shared.OutsideChangeIslandType(to: .hide)
-            }
-            self?.hideToastWorkItem = nil
-        }
-        hideToastWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
+        island.showCompactHint(.onCopy, duration: 1.8)
     }
 
     private func trimUnpinnedIfNeeded() {

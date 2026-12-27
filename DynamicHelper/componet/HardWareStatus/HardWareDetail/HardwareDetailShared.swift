@@ -311,10 +311,7 @@ enum HardwareProcessActions {
             let forceBtn = alert.addButton(withTitle: "強制結束")
             forceBtn.hasDestructiveAction = true
             
-            alert.window.level = NSWindow.Level(rawValue: 205)
-            NSApp.activate(ignoringOtherApps: true)
-            
-            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            guard WorkspaceWindowPolicy.shared.runModal(alert) == .alertSecondButtonReturn else { return }
             
             var terminated = false
             if let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
@@ -332,9 +329,8 @@ enum HardwareProcessActions {
                     errAlert.informativeText = "此行程（PID: \(pid)）需要系統管理員權限，請改用「活動監視器」處理。"
                     errAlert.addButton(withTitle: "好")
                     errAlert.addButton(withTitle: "開啟活動監視器")
-                    errAlert.window.level = NSWindow.Level(rawValue: 205)
-                    NSApp.activate(ignoringOtherApps: true)
-                    if errAlert.runModal() == .alertSecondButtonReturn {
+
+                    if WorkspaceWindowPolicy.shared.runModal(errAlert) == .alertSecondButtonReturn {
                         PowerMonitor.openActivityMonitor()
                     }
                     return

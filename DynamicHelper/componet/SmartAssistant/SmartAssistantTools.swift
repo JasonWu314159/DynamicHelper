@@ -288,6 +288,7 @@ final class SmartAssistantToolWindow: NSWindowController, NSWindowDelegate {
         if mode == .diagnostics { window.contentView = NSHostingView(rootView: SmartAssistantDiagnosticsView()) }
         else { window.contentView = NSHostingView(rootView: SmartAssistantCommandsView()) }
         super.init(window: window); window.delegate = self; window.center()
+        WorkspaceWindowPolicy.shared.register(window)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     static func present(_ mode: SmartAssistantMode) {

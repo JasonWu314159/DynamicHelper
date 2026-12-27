@@ -7,6 +7,11 @@ enum IslandNotificationPreferences {
     static let duringMusicKey = "IslandNotifications.duringMusic"
     static let duringGameKey = "IslandNotifications.duringGame"
     static let newAppsEnabledKey = "IslandNotifications.newAppsEnabled"
+    static let hideNativeBannerKey = "IslandNotifications.hideNativeBanner"
+    static var hideNativeBanner: Bool { UserDefaults.standard.bool(forKey: hideNativeBannerKey) }
+    static func watchdogInterval(watcherHealthy: Bool, nativeHiding: Bool) -> TimeInterval {
+        nativeHiding ? 1 : (watcherHealthy ? 5 : 2)
+    }
     static let sourceKey = "IslandNotifications.sourceScope"
 
     enum Source: String, CaseIterable, Identifiable {

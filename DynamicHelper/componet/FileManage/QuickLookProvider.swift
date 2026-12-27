@@ -38,9 +38,11 @@ class MainWindowController: NSWindowController {
         if let panel = QLPreviewPanel.shared() {
             if panel.isVisible {
                 panel.orderOut(nil)
+                WorkspaceWindowPolicy.shared.unregister(panel)
             } else {
                 // 把控制權交給當前 first responder（就是這個 window controller）
                 self.window?.makeFirstResponder(self)
+                WorkspaceWindowPolicy.shared.register(panel)
                 panel.makeKeyAndOrderFront(nil)
             }
         }

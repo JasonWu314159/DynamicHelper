@@ -629,17 +629,17 @@ extension AppDelegate {
             
             window.title = "遠端控制"
             window.minSize = CGSize(width: 740, height: 600)
-            window.level = .floating
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: RemoteControlChooseView(appDelegate: self))
             remoteControlChooseWindowDelegate = RemoteControlChooseWindowDelegate(appDelegate: self)
             window.delegate = remoteControlChooseWindowDelegate
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary,.stationary]
             
             window.center()
+            WorkspaceWindowPolicy.shared.register(window)
             RemoteControlChooseWindow = window
         }
         
+        if let RemoteControlChooseWindow { WorkspaceWindowPolicy.shared.refresh(RemoteControlChooseWindow) }
         RemoteControlChooseWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         isProgrammaticallyClosingRemoteControlWindow = false

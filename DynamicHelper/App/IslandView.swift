@@ -188,7 +188,13 @@ struct IslandView: View {
                 .onReceive(notifications.clearQueueRequested) { _ in
                     notificationQueue.clear()
                 }
+                .onChange(of: notificationPreview) { previous, current in
+                    if let previous, previous != current {
+                        notifications.didEndPresentation(id: previous.id)
+                    }
+                }
                 .onDisappear {
+                    notifications.didEndPresentation()
                     HeadphoneConnectionMonitor.shared.stop()
                     headphonePreview = nil
                     notificationQueue.clear()
@@ -552,6 +558,11 @@ struct IslandView: View {
         if current != .onNotification {
             refreshWindowSize(.init(type: .onNotification, animate: true, Enforce: false))
         }
+        // The queue has committed this notification for display. Begin matching
+        // during the existing resize, not after the animation has already settled.
+        if let notificationPreview, notificationPreview.id == notification.id {
+            notifications.didPresent(notificationPreview)
+        }
         startNotificationTimerIfNeeded()
         return true
     }
@@ -563,6 +574,7 @@ struct IslandView: View {
         let delay = [3, 4, 5, 7, 10].contains(duration) ? duration : 4
         let work = DispatchWorkItem {
             guard notificationPreview?.id == notification.id else { return }
+            notifications.didCompletePresentation(id: notification.id)
             notificationDismissWork = nil
             notificationPreview = nil
             // Consecutive notifications keep the island open and crossfade.

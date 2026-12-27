@@ -460,7 +460,7 @@ class RemoteInputInterceptor {
             alert.informativeText = "被控端已斷線"
             alert.alertStyle = .warning
             alert.addButton(withTitle: "確定")
-            alert.runModal()
+            _ = WorkspaceWindowPolicy.shared.runModal(alert)
         }
     }
 

@@ -78,6 +78,7 @@ struct IslandNotificationSettings: View {
     @ObservedObject private var monitor = IslandNotificationMonitor.shared
     @AppStorage(IslandNotificationMonitor.enabledKey) private var enabled = false
     @AppStorage(IslandNotificationMonitor.previewKey) private var preview = false
+    @AppStorage(IslandNotificationPreferences.hideNativeBannerKey) private var hideNativeBanner = false
     @AppStorage(IslandNotificationMonitor.durationKey) private var duration = 4
     @AppStorage(IslandNotificationPreferences.capacityKey) private var capacity = 32
     @AppStorage(IslandNotificationPreferences.maximumAgeKey) private var maximumAge = 300
@@ -108,6 +109,18 @@ struct IslandNotificationSettings: View {
                 Picker("通知來源", selection: $source) {
                     ForEach(IslandNotificationPreferences.Source.allCases) { item in
                         Text(item.title).tag(item.rawValue)
+                    }
+                }
+                Toggle("取代系統通知橫幅", isOn: $hideNativeBanner)
+                    .disabled(!enabled)
+                if hideNativeBanner {
+                    LabeledContent("原生橫幅診斷", value: monitor.nativeBannerStatus)
+                    Text("需要輔助使用權限，且必須允許顯示通知內文。只暫時隱藏已顯示且內容可確認匹配的原生橫幅，不會清除通知中心的通知。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("開啟輔助使用設定") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                            NSWorkspace.shared.open(url)
+                        }
                     }
                 }
                 LabeledContent("狀態", value: monitor.status)
@@ -195,6 +208,7 @@ struct IslandNotificationSettings: View {
         }
         .formStyle(.grouped)
         .onChange(of: enabled) { _, _ in monitor.reload() }
+        .onChange(of: hideNativeBanner) { _, enabled in monitor.nativeBannerPreferenceChanged(enabled) }
         .onChange(of: preview) { _, _ in monitor.reload() }
         .onChange(of: source) { _, _ in monitor.reload() }
         .onChange(of: capacity) { _, _ in monitor.playbackSettingsChanged.send(()) }

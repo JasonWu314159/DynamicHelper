@@ -238,15 +238,13 @@ extension AppDelegate {
             
             window.title = "設定"
             window.minSize = NSSize(width: 700, height: 450)
-            window.level = NSWindow.Level(rawValue: 200)//min:102 max:500
             window.isReleasedWhenClosed = false
 //            window.styleMask.remove(.resizable) 
             window.contentView = NSHostingView(rootView: SettingsView())
             settingsWindowDelegate = SettingsWindowDelegate(appDelegate: self)
             window.delegate = settingsWindowDelegate
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary,.stationary,.managed, .participatesInCycle]
+            WorkspaceWindowPolicy.shared.register(window)
             window.isMovableByWindowBackground = true
-            window.hidesOnDeactivate = false
             window.isExcludedFromWindowsMenu = false
             window.toolbarStyle = .unified
             window.titleVisibility = .visible
@@ -258,6 +256,7 @@ extension AppDelegate {
             settingsWindow = window
         }
         
+        if let settingsWindow { WorkspaceWindowPolicy.shared.refresh(settingsWindow) }
         settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

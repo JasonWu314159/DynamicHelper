@@ -126,6 +126,8 @@ struct FundationSetting: View {
                         get: { updates.automaticallyChecks },
                         set: { updates.setAutomaticChecks($0) }
                     ))
+                    Text("啟動時及每小時背景檢查，有新版時會先詢問，確認後才下載與安裝。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Button("檢查更新…") { updates.checkForUpdates() }
                     .disabled(!updates.canCheckForUpdates)

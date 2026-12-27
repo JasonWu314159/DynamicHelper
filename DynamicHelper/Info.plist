@@ -12,6 +12,8 @@
 	<string>在時鐘分頁顯示未完成的提醒事項；本功能不修改提醒事項。</string>
 	<key>NSRemindersUsageDescription</key>
 	<string>用於在時鐘分頁顯示提醒事項。</string>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
 	<key>SUAllowsPackageUpdates</key>
 	<false/>
 	<key>SUAutomaticallyUpdate</key>
@@ -26,6 +28,8 @@
 	<true/>
 	<key>SURequireSignedFeed</key>
 	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>3600</integer>
 	<key>SUVerifyUpdateBeforeExtraction</key>
 	<true/>
 </dict>

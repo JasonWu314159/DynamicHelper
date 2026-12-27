@@ -1,19 +1,39 @@
 #!/bin/bash
 # Build (or accept an existing signed Release .app), package and sign it,
 # then generate Sparkle's signed appcast for a public GitHub Release.
+# After successful packaging, sync the app target version in Xcode.
 # No tags, commits, uploads, credentials, or release publication are performed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/sparkle-tools.sh"
 PB=/usr/libexec/PlistBuddy
+PROJECT="$ROOT/DynamicHelper.xcodeproj/project.pbxproj"
+VERSION_SYNC="$ROOT/scripts/sync-release-version.py"
 
-usage() { echo "Usage: $0 VERSION BUILD_NUMBER [PATH_TO_EXISTING_RELEASE_APP]" >&2; exit 2; }
-[[ $# -ge 2 && $# -le 3 ]] || usage
+usage() { echo "Usage: $0 [--dry-run] VERSION [BUILD_NUMBER [PATH_TO_EXISTING_RELEASE_APP]]" >&2; exit 2; }
+DRY_RUN=false
+if [[ "${1:-}" == "--dry-run" ]]; then
+    DRY_RUN=true
+    shift
+fi
+[[ $# -ge 1 && $# -le 3 ]] || usage
 VERSION="$1"
-BUILD="$2"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BUILD" =~ ^[1-9][0-9]*$ ]] || usage
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+if [[ $# == 1 ]]; then
+    BUILD="$(python3 "$VERSION_SYNC" next "$PROJECT" "$VERSION")"
+else
+    BUILD="$2"
+fi
+[[ "$BUILD" =~ ^[1-9][0-9]*$ ]] || usage
 OUT="$ROOT/dist/github/$VERSION"
 [[ ! -e "$OUT" ]] || { echo "Output already exists: $OUT (refusing to overwrite a release)." >&2; exit 1; }
+
+python3 "$VERSION_SYNC" check "$PROJECT" "$VERSION" "$BUILD"
+echo "Preparing DynamicHelper $VERSION (build $BUILD)."
+if [[ "$DRY_RUN" == "true" ]]; then
+    echo "Dry run: no build, signing, files or project changes performed."
+    exit 0
+fi
 
 PUB="$("$PB" -c 'Print :SUPublicEDKey' "$ROOT/DynamicHelper/Info.plist")"
 valid_public_key "$PUB" || { echo "First run scripts/configure-update-signing.sh." >&2; exit 1; }
@@ -51,6 +71,10 @@ EXPECTED_FEED="https://github.com/JasonWu314159/DynamicHelper/releases/latest/do
     echo "Built app does not require signed update feeds and archives." >&2
     exit 1
 }
+[[ "$("$PB" -c 'Print :SUAllowsAutomaticUpdates' "$PLIST")" == "false" ]] || {
+    echo "Built app must require user confirmation before downloading updates." >&2
+    exit 1
+}
 [[ -d "$APP/Contents/Frameworks/Sparkle.framework" ]] || { echo "Sparkle framework is missing." >&2; exit 1; }
 /usr/bin/codesign --verify --deep --strict "$APP"
 
@@ -70,9 +94,16 @@ grep -Fq "$PREFIX$ZIP" "$FEED" || { echo "Incorrect asset URL in appcast." >&2; 
 
 mkdir -p "$(dirname "$OUT")"
 mkdir "$OUT"
-cp "$STAGING/$ZIP" "$FEED" "$OUT/"
+if ! cp "$STAGING/$ZIP" "$FEED" "$OUT/" ||
+   ! python3 "$VERSION_SYNC" write "$PROJECT" "$VERSION" "$BUILD"; then
+    # Remove only this invocation's outputs so a failed sync can be retried.
+    rm -f "$OUT/$ZIP" "$OUT/appcast.xml"
+    rmdir "$OUT"
+    echo "Release preparation failed; no new release assets were retained." >&2
+    exit 1
+fi
 echo "Prepared release assets at:"
 echo "$OUT/$ZIP"
 echo "$OUT/appcast.xml"
 echo "Create a PUBLIC, stable GitHub Release with tag $VERSION (not v$VERSION). Upload BOTH files without editing the signed appcast."
-echo "Ensure build $BUILD is greater than every previously distributed build."
+echo "Remember to commit the updated Xcode project version and verify the build is newer than any previously distributed release."

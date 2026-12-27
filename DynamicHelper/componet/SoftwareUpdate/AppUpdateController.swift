@@ -62,6 +62,11 @@ final class AppUpdateController: ObservableObject {
             .sink { [weak self] in self?.automaticallyChecks = $0 }
             .store(in: &subscriptions)
         controller.startUpdater()
+        // Check on launch when enabled, then let Sparkle manage the hourly
+        // schedule. The standard user driver presents updates for confirmation.
+        if controller.updater.automaticallyChecksForUpdates {
+            controller.updater.checkForUpdatesInBackground()
+        }
         installationAvailable = true
         status = ""
         #else

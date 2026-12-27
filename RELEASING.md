@@ -1,6 +1,6 @@
 # DynamicHelper — GitHub 自動更新發布流程
 
-macOS 正式版透過 Sparkle 2 使用 GitHub Releases 下載、驗證簽章及安裝更新。不需要另外維護伺服器。Debug 版只查詢 GitHub 最新正式版，不會覆蓋 Xcode 建置產物。Windows 端不受影響。
+macOS 正式版透過 Sparkle 2 使用 GitHub Releases 下載、驗證簽章及安裝更新。不需要另外維護伺服器。預設啟動時及每小時在背景檢查，發現新版才顯示 Sparkle 提示，使用者確認後才下載與安裝；可在基本設定停用自動檢查。Debug 版只查詢 GitHub 最新正式版，不會覆蓋 Xcode 建置產物。Windows 端不受影響。
 
 ## 第一次設定（只需一次）
 
@@ -22,10 +22,10 @@ macOS 正式版透過 Sparkle 2 使用 GitHub Releases 下載、驗證簽章及�
 
 ## 每次發布
 
-目前專案版本為 4.0.0、Build 1。例如第一次發布包含更新功能的版本：
+例如從 4.0.0、Build 1 發布第一個包含更新功能的版本：
 
 ```sh
-./scripts/prepare-github-release.sh 4.0.1 2
+./scripts/prepare-github-release.sh 4.0.1
 ```
 
 腳本建置 Release、檢查版本及程式碼簽章、打包 ZIP、使用 Sparkle 簽署並產生 appcast。產物位於：
@@ -38,10 +38,18 @@ macOS 正式版透過 Sparkle 2 使用 GitHub Releases 下載、驗證簽章及�
 下一版例如：
 
 ```sh
-./scripts/prepare-github-release.sh 4.0.2 3
+./scripts/prepare-github-release.sh 4.0.2
 ```
 
-版本號及 Build 必須持續遞增。Sparkle 以 Build（CFBundleVersion）判定更新，因此不能重複使用 Build 2；建議同步更新 Xcode 專案的版本及 Build 後再提交。
+只需要輸入版本號，腳本會讀取 Xcode 的 Debug 與 Release Build 中較大的值再加 1，自動決定下一個 Build。跨大版本也不會歸零。特殊情況可使用原本格式手動指定 Build（仍須高於目前 Build）。
+
+若要預覽下一個 Build 而不編譯或修改任何檔案：
+
+```sh
+./scripts/prepare-github-release.sh --dry-run 5.0.0
+```
+
+版本號及 Build 必須持續遞增。Sparkle 以 Build（CFBundleVersion）判定更新，因此不能重複使用 Build 2；腳本會先確認版本與 Build 都高於 Xcode 目前設定；打包、簽章與驗證成功後才自動更新 Xcode 專案的 Debug 和 Release 版本及 Build，不需另外手動調整。請提交更新後的專案設定。若打包失敗，版本不會提前增加。此檢查以本機專案為準，仍須確認 GitHub 已發布版本未超過本機設定。
 
 腳本不會自動推送、建立 Release 或上傳檔案。
 

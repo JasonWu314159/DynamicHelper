@@ -11,10 +11,13 @@ struct IslandNotification: Equatable {
     var alternateAppIdentifier: String? = nil
     // Optional companion metadata, separate from notification title/body.
     var sourceDisplayName: String? = nil
+    // App-generated alerts do not represent macOS notification-center banners.
+    var requiresAcknowledgement = false
 
     func withoutPreview() -> Self {
         Self(id: id, appIdentifier: appIdentifier, title: nil, body: nil, date: date,
-             alternateAppIdentifier: alternateAppIdentifier, sourceDisplayName: sourceDisplayName)
+             alternateAppIdentifier: alternateAppIdentifier, sourceDisplayName: sourceDisplayName,
+             requiresAcknowledgement: requiresAcknowledgement)
     }
 }
 

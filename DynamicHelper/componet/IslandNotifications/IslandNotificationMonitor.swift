@@ -286,7 +286,7 @@ final class IslandNotificationMonitor: ObservableObject {
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
               IslandNotificationPreferences.hideNativeBanner,
               !IslandNotificationPreferences.hideAllNativeBanners else { return }
-        let eligible = admitted.filter { !$0.id.hasPrefix("test-") && allows($0) }.map { sanitized($0) }
+        let eligible = admitted.filter { !$0.requiresAcknowledgement && !$0.id.hasPrefix("test-") && allows($0) }.map { sanitized($0) }
         bannerManager.present(eligible)
     }
 
@@ -297,6 +297,7 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func didPresent(_ notification: IslandNotification) {
+        guard !notification.requiresAcknowledgement else { return }
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
               IslandNotificationPreferences.hideNativeBanner,
               !IslandNotificationPreferences.hideAllNativeBanners, allows(notification) else { return }
@@ -347,13 +348,13 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func sanitized(_ notification: IslandNotification) -> IslandNotification {
-        if notification.id.hasPrefix("test-") { return notification }
+        if notification.requiresAcknowledgement || notification.id.hasPrefix("test-") { return notification }
         return !UserDefaults.standard.bool(forKey: Self.previewKey) || catalogue.hidesPreview(notification)
             ? notification.withoutPreview() : notification
     }
 
     func allows(_ notification: IslandNotification) -> Bool {
-        catalogue.allows(notification)
+        notification.requiresAcknowledgement || catalogue.allows(notification)
     }
 
     func test() {

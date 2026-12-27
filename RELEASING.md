@@ -28,7 +28,7 @@ macOS 正式版透過 Sparkle 2 使用 GitHub Releases 下載、驗證簽章及�
 ./scripts/prepare-github-release.sh 4.0.1
 ```
 
-腳本建置 Release、檢查版本及程式碼簽章、打包 ZIP、使用 Sparkle 簽署並產生 appcast。產物位於：
+腳本建置 Release、檢查版本、在暫存副本清理 macOS 不允許的 FinderInfo 與 resource fork 屬性、驗證程式碼簽章、打包 ZIP、使用 Sparkle 簽署並產生 appcast。原始 App 不會被修改，其他簽章錯誤仍會阻止發布。產物位於：
 
 - `dist/github/4.0.1/DynamicHelper-4.0.1.zip`
 - `dist/github/4.0.1/appcast.xml`

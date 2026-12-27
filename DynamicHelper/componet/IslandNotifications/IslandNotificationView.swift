@@ -4,10 +4,20 @@ import AppKit
 
 struct IslandNotificationView: View {
     let notification: IslandNotification
+    var onConfirm: (() -> Void)? = nil
+    var onOpen: ((URL) -> Void)? = nil
 
     private func symbol(for url: URL?) -> some View {
         Group {
-            if let url {
+            if notification.requiresAcknowledgement {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(Color.orange.opacity(0.15))
+                    .overlay {
+                        Image(systemName: "timer")
+                            .font(.system(size: 30, weight: .medium))
+                            .foregroundStyle(.orange)
+                    }
+            } else if let url {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                     .resizable()
                     .scaledToFit()
@@ -29,7 +39,7 @@ struct IslandNotificationView: View {
     private func source(for identity: IslandNotificationAppIdentity) -> some View {
         VStack(spacing: 0) {
             symbol(for: identity.url)
-            Text(identity.name)
+            Text(notification.requiresAcknowledgement ? "計時器" : identity.name)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.white.opacity(0.70))
                 .lineLimit(1)
@@ -39,15 +49,31 @@ struct IslandNotificationView: View {
     }
 
     private var preview: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(notification.title ?? "新通知")
-                .font(.system(size: 18, weight: .semibold))
-                .lineLimit(1)
-            if let body = notification.body {
-                Text(body)
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white.opacity(0.78))
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(notification.title ?? "新通知")
+                    .font(.system(size: 18, weight: .semibold))
                     .lineLimit(1)
+                if let body = notification.body {
+                    Text(body)
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if notification.requiresAcknowledgement {
+                Button(action: { onConfirm?() }) {
+                    Text("確認")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("確認計時完成")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -55,9 +81,19 @@ struct IslandNotificationView: View {
 
     var body: some View {
         let identity = IslandNotificationAppIdentity.resolve(notification)
+        if !notification.requiresAcknowledgement, let url = identity.url, let onOpen {
+            Button(action: { onOpen(url) }) { content(identity: identity) }
+                .buttonStyle(.plain)
+                .help("開啟 \(identity.name)")
+        } else {
+            content(identity: identity)
+        }
+    }
+
+    private func content(identity: IslandNotificationAppIdentity) -> some View {
         let obstructed = IslandTypeManager.hasObstructedCenter
         let notchHeight = IslandTypeManager.NotchHeight
-        HStack(alignment: obstructed ? .top : .center, spacing: 11) {
+        return HStack(alignment: obstructed ? .top : .center, spacing: 11) {
             // The icon is always in the unobstructed left wing, so it can
             // extend upward while the text begins underneath the camera.
             source(for: identity)
@@ -71,6 +107,7 @@ struct IslandNotificationView: View {
         .padding(.vertical, obstructed ? 0 : 5)
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: obstructed ? .topLeading : .leading)
+        .contentShape(Rectangle())
     }
 }
 

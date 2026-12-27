@@ -105,22 +105,11 @@ struct ClockDashboardView: View {
     @ViewBuilder private var detailPanel: some View {
         switch tab {
         case .clock:
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(context.date.formatted(.dateTime.hour().minute().second()))
-                        .font(.system(size: 30, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                    Text(context.date.formatted(.dateTime.year().month(.wide).day().weekday(.wide)))
-                        .font(.system(size: 14))
-                        .foregroundStyle(.white.opacity(0.65))
-                    Button("開啟系統時鐘", action: openClockApp)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(accent)
-                }
-            }
+            ClockOverviewView(
+                agenda: agenda,
+                showCalendar: { selectedTab = Tab.calendar.rawValue },
+                showReminders: { selectedTab = Tab.reminders.rawValue }
+            )
         case .calendar: calendarPanel
         case .reminders: remindersPanel
         case .timer: ClockCountdownView()

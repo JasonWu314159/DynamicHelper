@@ -23,6 +23,8 @@ struct IslandView: View {
     private let notifications = IslandNotificationMonitor.shared
     @State private var notificationPreview: IslandNotification?
     @State private var notificationFadingOut = false
+    @State private var notificationHoveredID: String?
+    @State private var notificationReturnType: IslandTypeManager.IslandType?
     @State private var headphonePreview: HeadphoneConnection?
     @State private var notificationQueue = IslandNotificationQueue()
     @State private var notificationDismissWork: DispatchWorkItem?
@@ -164,6 +166,7 @@ struct IslandView: View {
                     island.refreshIsland()
                     evaluateBackgroundModes()
                     notifications.start()
+                    enqueueCountdownCompletions(countdown.pendingCompletions)
                     HeadphoneConnectionMonitor.shared.start()
                 }
                 .onReceive(island.compactHintPublisher) { hint in
@@ -171,6 +174,9 @@ struct IslandView: View {
                 }
                 .onReceive(notifications.events) { batch in
                     enqueueNotifications(batch)
+                }
+                .onReceive(countdown.$pendingCompletions.receive(on: DispatchQueue.main)) { completions in
+                    enqueueCountdownCompletions(completions)
                 }
                 .onReceive(notifications.appFilterChanged) { _ in
                     applyNotificationAppFilter()
@@ -180,7 +186,7 @@ struct IslandView: View {
                     advanceCompactHints()
                 }
                 .onReceive(notifications.clearQueueRequested) { _ in
-                    notifications.didDiscard(notificationQueue.clear())
+                    notifications.didDiscard(notificationQueue.clear(keepingAcknowledgements: true))
                 }
                 .onChange(of: notificationPreview) { previous, current in
                     if let previous, previous.id != current?.id {
@@ -196,6 +202,8 @@ struct IslandView: View {
                     notificationDismissWork = nil
                     notificationPreview = nil
                     notificationFadingOut = false
+                    notificationHoveredID = nil
+                    notificationReturnType = nil
                     pendingCompactHints.removeAll()
                     cancelCompactHint()
                     island.setTrackBannerVisible(false)
@@ -294,6 +302,11 @@ struct IslandView: View {
                     refreshWindowSize(change)
                 }
                 .onHover { hovering in
+                    if notificationPreview != nil {
+                        hoverState.isHovering = hovering
+                        handleNotificationHover(hovering)
+                        return
+                    }
                     if(hoverState.isDragger){return}
                     if((island.isLock || isContextMenuOpen) && !hovering){return}
                     onHoverEvent(hovering)
@@ -360,13 +373,18 @@ struct IslandView: View {
         let contentWidth = max(0, size.width - 2 * inset)
         return ZStack {
             if let notificationPreview {
-                IslandNotificationView(notification: notificationPreview)
+                IslandNotificationView(
+                    notification: notificationPreview,
+                    onConfirm: { confirmCountdownNotification(id: notificationPreview.id) },
+                    onOpen: { url in openNotificationApp(url, id: notificationPreview.id) }
+                )
                     // Keep the notification at its fully expanded size, independent
                     // of the outer pill's spring-animated layout proposals.
                     .frame(width: contentWidth, height: size.height)
                     .transaction { $0.animation = nil; $0.disablesAnimations = true }
                     .opacity(notificationFadingOut ? 0 : 1)
                     .accessibilityHidden(notificationFadingOut)
+                    .allowsHitTesting(!notificationFadingOut)
                     .id(notificationPreview.id)
                     // The normal dismissal explicitly fades before removing this
                     // view. An interrupted preview must disappear without sliding.
@@ -436,8 +454,26 @@ struct IslandView: View {
         return rawType
     }
 
+    private func enqueueCountdownCompletions(_ completions: [ClockCountdownStore.Completion]) {
+        guard !completions.isEmpty else { return }
+        enqueueNotifications(completions.map { completion in
+            IslandNotification(id: completion.id,
+                appIdentifier: Bundle.main.bundleIdentifier ?? "com.jason.DynamicHelper",
+                title: "計時完成",
+                body: "\(ClockCountdownStore.formatted(completion.durationSeconds)) 已結束",
+                date: completion.date, sourceDisplayName: "計時器", requiresAcknowledgement: true)
+        })
+    }
+
+    private var awaitingNotificationAcknowledgement: Bool {
+        notificationPreview?.requiresAcknowledgement == true || notificationQueue.containsAcknowledgement
+    }
+
     private func enqueueNotifications(_ batch: [IslandNotification]?) {
         guard let batch else {
+            // Restarting system notification monitoring (including lock/unlock)
+            // must not dismiss an app-generated countdown alert or its backlog.
+            if awaitingNotificationAcknowledgement { return }
             notificationQueue.clear()
             notificationDismissWork?.cancel()
             notificationDismissWork = nil
@@ -448,8 +484,15 @@ struct IslandView: View {
             }
             return
         }
+        if !awaitingNotificationAcknowledgement && !batch.contains(where: { $0.requiresAcknowledgement }) {
+            configureNotificationQueue()
+        }
+        let admitted = notificationQueue.enqueue(
+            batch.filter { $0.id != notificationPreview?.id && notifications.allows($0) }
+                .map { notifications.sanitized($0) },
+            awaitingAcknowledgement: awaitingNotificationAcknowledgement
+        )
         configureNotificationQueue()
-        let admitted = notificationQueue.enqueue(batch.filter { $0.id != notificationPreview?.id && notifications.allows($0) }.map { notifications.sanitized($0) })
         // The FIFO has accepted these notifications; do not wait for previous hints
         // to finish before matching their native banners. Respect playback restrictions.
         if canPresentCompactHint,
@@ -560,7 +603,17 @@ struct IslandView: View {
             notifications.didDiscard(notificationQueue.notifications)
         }
         guard activeCompactHint == nil, notificationPreview == nil,
-              !island.isTypeChanging, canPresentCompactHint else { return false }
+              !island.isTypeChanging else { return false }
+        // The timer's own completion is independent of system-notification
+        // playback preferences. If an expanded page blocks normal previews,
+        // allow the alarm to take over (but not a drag, lock or ForceFocus).
+        let current = pendingTargetType ?? island.getNowIslandType()
+        if notificationQueue.containsAcknowledgement,
+           !island.isLock, !hoverState.isDragger, !isContextMenuOpen, current != .ForceFocus,
+           (!canPresentCompactHint || !allowsNotificationPlayback) {
+            return advanceNotificationQueue(acknowledgementOnly: true)
+        }
+        guard canPresentCompactHint else { return false }
         pendingCompactHints.removeAll {
             ($0.type == .onMusicChanging && (!musicCompact || !musicMonitor.isPlaying)) ||
             ($0.type == .onHeadphones && !InteractionPreferences.enabled(InteractionPreferences.headphoneToast))
@@ -585,10 +638,14 @@ struct IslandView: View {
         return true
     }
 
-    private func advanceNotificationQueue() -> Bool {
+    private func advanceNotificationQueue(acknowledgementOnly: Bool = false) -> Bool {
         let current = pendingTargetType ?? island.getNowIslandType()
-        guard let notification = notificationQueue.dequeue() else { return false }
+        guard let notification = notificationQueue.dequeue(acknowledgementOnly: acknowledgementOnly) else { return false }
+        if notification.requiresAcknowledgement, current.level >= IslandTypeManager.StandardSizeLevel {
+            notificationReturnType = current
+        }
 
+        notificationHoveredID = nil
         notificationFadingOut = false
         notificationPreview = notifications.sanitized(notification)
         if current != .onNotification {
@@ -605,7 +662,18 @@ struct IslandView: View {
 
     private func startNotificationTimerIfNeeded() {
         guard !island.isTypeChanging, notificationDismissWork == nil,
-              let notification = notificationPreview else { return }
+              let notification = notificationPreview,
+              !notification.requiresAcknowledgement, notificationHoveredID != notification.id,
+              !notificationFadingOut else { return }
+        // A resize can reveal the notification beneath an already stationary
+        // pointer; treat this exactly like entering the notification.
+        if hoverState.isHovering {
+            let point = pointerInIsland()
+            if CGRect(x: 0, y: 0, width: windowWidth, height: windowHeight).contains(point) {
+                notificationHoveredID = notification.id
+                return
+            }
+        }
         let duration = UserDefaults.standard.integer(forKey: IslandNotificationMonitor.durationKey)
         let delay = [3, 4, 5, 7, 10].contains(duration) ? duration : 4
         let work = DispatchWorkItem {
@@ -616,7 +684,39 @@ struct IslandView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(delay), execute: work)
     }
 
+    private func handleNotificationHover(_ hovering: Bool) {
+        guard let notification = notificationPreview, !notification.requiresAcknowledgement,
+              !notificationFadingOut, !island.isTypeChanging,
+              island.getNowIslandType() == .onNotification else { return }
+        if hovering {
+            notificationHoveredID = notification.id
+            notificationDismissWork?.cancel()
+            notificationDismissWork = nil
+        } else if notificationHoveredID == notification.id {
+            notificationHoveredID = nil
+            beginNotificationFadeOut(id: notification.id)
+        }
+    }
+
+    private func openNotificationApp(_ url: URL, id: String) {
+        guard let notification = notificationPreview, notification.id == id,
+              !notification.requiresAcknowledgement, !notificationFadingOut else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+        beginNotificationFadeOut(id: id)
+    }
+
+    private func confirmCountdownNotification(id: String) {
+        guard notificationPreview?.id == id, notificationPreview?.requiresAcknowledgement == true,
+              !notificationFadingOut else { return }
+        countdown.acknowledgeCompletion(id: id)
+        beginNotificationFadeOut(id: id)
+    }
+
     private func beginNotificationFadeOut(id: String) {
+        guard notificationPreview?.id == id, !notificationFadingOut else { return }
+        notificationDismissWork?.cancel()
+        notificationDismissWork = nil
+        notificationHoveredID = nil
         let duration = min(0.14, InteractionPreferences.animationSeconds)
         guard duration > 0 else {
             finishNotificationPresentation(id: id)
@@ -643,7 +743,9 @@ struct IslandView: View {
         // without resizing or interrupting FIFO arbitration.
         if !advanceCompactHints(),
            (pendingTargetType ?? island.getNowIslandType()) == .onNotification {
-            refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
+            let returnType = hoverState.isHovering ? notificationReturnType : nil
+            notificationReturnType = nil
+            refreshWindowSize(.init(type: returnType ?? .hide, animate: true, Enforce: false))
         }
     }
 
@@ -653,6 +755,7 @@ struct IslandView: View {
         let effectiveCurrentType = pendingTargetType ?? island.getNowIslandType()
         let visibleHint = activeCompactHint ?? (notificationPreview != nil ? .onNotification : nil)
         let keepsTrackHeader = visibleHint == .onMusicChanging && type.isPersistentCompact
+        if notificationPreview?.requiresAcknowledgement == true, type != .onNotification { return }
         if let visibleHint, type != visibleHint && !keepsTrackHeader {
             // Compact/background requests (including remote enter/exit and .hide)
             // must not cut a timed hint short. Expanded panels still take precedence.
@@ -662,6 +765,8 @@ struct IslandView: View {
             notificationDismissWork?.cancel()
             notificationDismissWork = nil
             notificationPreview = nil
+            notificationHoveredID = nil
+            notificationReturnType = nil
         }
         if type.level >= IslandTypeManager.StandardSizeLevel {
             pendingCompactHints.removeAll()
@@ -776,6 +881,7 @@ struct IslandView: View {
     }
     
     func onHoverEvent(_ hovering: Bool? = nil) {
+        if notificationPreview != nil { return }
         let localPoint = pointerInIsland()
         let WindowRect = NSRect(
             origin: NSPoint(x: -1, y: -1),

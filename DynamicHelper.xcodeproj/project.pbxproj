@@ -7,13 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		D48000012FE1000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = D48000022FE1000000000002 /* Sparkle */; };
 		9608965F2E3C695800263E9E /* LaunchAtLogin in Frameworks */ = {isa = PBXBuildFile; productRef = 9608965E2E3C695800263E9E /* LaunchAtLogin */; };
 		962613872E83057800A7A343 /* Inspect in Frameworks */ = {isa = PBXBuildFile; productRef = 962613862E83057800A7A343 /* Inspect */; };
 		9661989F2E96690E001351AD /* mediaremote-adapter.pl in Resources */ = {isa = PBXBuildFile; fileRef = 9661989C2E96690E001351AD /* mediaremote-adapter.pl */; };
 		966198A22E9669E1001351AD /* MediaRemoteAdapter.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 966198A12E9669E1001351AD /* MediaRemoteAdapter.framework */; };
 		966198A32E9669E1001351AD /* MediaRemoteAdapter.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 966198A12E9669E1001351AD /* MediaRemoteAdapter.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		966C14212DF5A19100FD1497 /* libIOReport.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 966C14202DF5A19100FD1497 /* libIOReport.tbd */; };
+		D48000012FE1000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = D48000022FE1000000000002 /* Sparkle */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -329,7 +329,7 @@
 				CODE_SIGN_ENTITLEMENTS = DynamicHelper/DynamicHelper.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = 4VW46LVA56;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -353,7 +353,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 4.0.0;
+				MARKETING_VERSION = 5.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.jason.DynamicHelper;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -379,7 +379,7 @@
 				CODE_SIGN_ENTITLEMENTS = DynamicHelper/DynamicHelper.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = 4VW46LVA56;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -403,7 +403,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 4.0.0;
+				MARKETING_VERSION = 5.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.jason.DynamicHelper;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -443,14 +443,6 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
-		D48000032FE1000000000003 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/sparkle-project/Sparkle";
-			requirement = {
-				kind = exactVersion;
-				version = 2.11.1;
-			};
-		};
 		9608965D2E3C695800263E9E /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/sindresorhus/LaunchAtLogin-Modern";
@@ -467,14 +459,17 @@
 				minimumVersion = 0.1.0;
 			};
 		};
+		D48000032FE1000000000003 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.11.1;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		D48000022FE1000000000002 /* Sparkle */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = D48000032FE1000000000003 /* XCRemoteSwiftPackageReference "Sparkle" */;
-			productName = Sparkle;
-		};
 		9608965E2E3C695800263E9E /* LaunchAtLogin */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 9608965D2E3C695800263E9E /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */;
@@ -484,6 +479,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 962613852E83057800A7A343 /* XCRemoteSwiftPackageReference "SwiftUI-Inspect" */;
 			productName = Inspect;
+		};
+		D48000022FE1000000000002 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D48000032FE1000000000003 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

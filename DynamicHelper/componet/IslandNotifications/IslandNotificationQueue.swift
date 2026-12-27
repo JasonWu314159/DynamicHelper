@@ -5,6 +5,7 @@ struct IslandNotificationQueue {
     private struct Entry {
         let notification: IslandNotification
         let queuedAt: Date
+        var retainedUntilPresented: Bool
     }
 
     // Bound the waiting time and memory use during very large bursts.
@@ -18,25 +19,41 @@ struct IslandNotificationQueue {
         self.capacity = max(1, capacity)
         self.maximumAge = max(1, maximumAge)
         prune(now: now)
-        if pending.count > self.capacity { pending.removeLast(pending.count - self.capacity) }
+        var ordinary = 0
+        let limit = self.capacity
+        pending.removeAll { entry in
+            guard !entry.retainedUntilPresented else { return false }
+            ordinary += 1
+            return ordinary > limit
+        }
         let retained = Set(pending.map { $0.notification.id })
         return before.filter { !retained.contains($0.id) }
     }
 
     mutating func transform(_ transform: (IslandNotification) -> IslandNotification) {
-        pending = pending.map { Entry(notification: transform($0.notification), queuedAt: $0.queuedAt) }
+        pending = pending.map { Entry(notification: transform($0.notification), queuedAt: $0.queuedAt, retainedUntilPresented: $0.retainedUntilPresented) }
     }
 
     // Only these newly admitted entries may request early native-banner hiding.
     @discardableResult
-    mutating func enqueue(_ notifications: [IslandNotification], now: Date = Date()) -> [IslandNotification] {
-        prune(now: now)
+    mutating func enqueue(_ notifications: [IslandNotification], now: Date = Date(),
+                          awaitingAcknowledgement: Bool = false) -> [IslandNotification] {
+        // A manual acknowledgement may last much longer than the configured
+        // maximum age. Preserve the FIFO backlog until it can be played.
+        var retain = awaitingAcknowledgement || containsAcknowledgement ||
+            notifications.contains(where: { $0.requiresAcknowledgement })
+        if retain {
+            for index in pending.indices { pending[index].retainedUntilPresented = true }
+        } else {
+            prune(now: now)
+        }
         var admitted: [IslandNotification] = []
         var ids = Set(pending.map { $0.notification.id })
         for notification in notifications {
-            guard pending.count < capacity else { break }
             guard ids.insert(notification.id).inserted else { continue }
-            pending.append(Entry(notification: notification, queuedAt: now))
+            retain = retain || notification.requiresAcknowledgement
+            guard retain || pending.filter({ !$0.retainedUntilPresented }).count < capacity else { continue }
+            pending.append(Entry(notification: notification, queuedAt: now, retainedUntilPresented: retain))
             admitted.append(notification)
         }
         return admitted
@@ -48,17 +65,21 @@ struct IslandNotificationQueue {
         return pending.first?.queuedAt
     }
 
-    mutating func dequeue(now: Date = Date()) -> IslandNotification? {
+    mutating func dequeue(now: Date = Date(), acknowledgementOnly: Bool = false) -> IslandNotification? {
         prune(now: now)
+        if acknowledgementOnly {
+            guard let index = pending.firstIndex(where: { $0.notification.requiresAcknowledgement }) else { return nil }
+            return pending.remove(at: index).notification
+        }
         guard !pending.isEmpty else { return nil }
         return pending.removeFirst().notification
     }
 
+    var containsAcknowledgement: Bool { pending.contains { $0.notification.requiresAcknowledgement } }
+
     @discardableResult
-    mutating func clear() -> [IslandNotification] {
-        let removed = pending.map(\.notification)
-        pending.removeAll()
-        return removed
+    mutating func clear(keepingAcknowledgements: Bool = false) -> [IslandNotification] {
+        remove { !keepingAcknowledgements || !$0.requiresAcknowledgement }
     }
 
     @discardableResult
@@ -75,7 +96,7 @@ struct IslandNotificationQueue {
     var notifications: [IslandNotification] { pending.map(\.notification) }
 
     private mutating func prune(now: Date) {
-        pending.removeAll { now.timeIntervalSince($0.queuedAt) > maximumAge }
+        pending.removeAll { !$0.retainedUntilPresented && now.timeIntervalSince($0.queuedAt) > maximumAge }
     }
 }
 

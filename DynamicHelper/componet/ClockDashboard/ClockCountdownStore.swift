@@ -8,25 +8,41 @@ final class ClockCountdownStore: ObservableObject {
     static let shared = ClockCountdownStore()
 
     enum Phase: Equatable { case ready, running, paused, finished }
+    struct Completion: Codable, Equatable, Identifiable {
+        let id: String
+        let date: Date
+        let durationSeconds: Int
+    }
+    @Published private(set) var pendingCompletions: [Completion] = []
     @Published private(set) var phase: Phase = .ready
     @Published private(set) var durationSeconds: Int
+    @Published private(set) var lastStartedDurationSeconds: Int?
     private var deadline: Date?
     private var pausedSeconds: Int?
     private var completionTimer: Timer?
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     private enum Key {
         static let duration = "ClockDashboard.timer.durationSeconds"
         static let legacyMinutes = "ClockDashboard.timer.minutes"
+        static let completions = "ClockDashboard.timer.pendingCompletions"
+        static let lastStarted = "ClockDashboard.timer.lastStartedDurationSeconds"
         static let deadline = "ClockDashboard.timer.deadline"
         static let paused = "ClockDashboard.timer.pausedSeconds"
     }
 
-    private init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         let oldMinutes = defaults.object(forKey: Key.legacyMinutes) as? Int ?? 25
         let saved = defaults.object(forKey: Key.duration) as? Int ?? oldMinutes * 60
         durationSeconds = min(max(0, saved), 86_399)
+        if let last = defaults.object(forKey: Key.lastStarted) as? Int, (1...86_399).contains(last) {
+            lastStartedDurationSeconds = last
+        }
+        if let data = defaults.data(forKey: Key.completions),
+           let savedCompletions = try? JSONDecoder().decode([Completion].self, from: data) {
+            pendingCompletions = savedCompletions
+        }
         let end = defaults.double(forKey: Key.deadline)
         let paused = defaults.object(forKey: Key.paused) as? Int ?? -1
         if end > 0 {
@@ -36,7 +52,17 @@ final class ClockCountdownStore: ObservableObject {
             pausedSeconds = paused
             phase = paused > 0 ? .paused : .finished
         }
-        if phase == .running { scheduleCompletion() }
+        // Migrate an active or completed timer from builds that did not
+        // explicitly save the last started duration.
+        if lastStartedDurationSeconds == nil, phase != .ready, durationSeconds > 0 {
+            lastStartedDurationSeconds = durationSeconds
+            defaults.set(durationSeconds, forKey: Key.lastStarted)
+        }
+        if phase == .finished, deadline != nil {
+            // A timer may finish while the app is closed. Persist the alert
+            // once, then clear the expired deadline to prevent duplicates.
+            finish()
+        } else if phase == .running { scheduleCompletion() }
     }
 
     var isRunning: Bool {
@@ -63,10 +89,23 @@ final class ClockCountdownStore: ObservableObject {
         if phase == .finished { reset() }
     }
 
+    var quickStartDurationSeconds: Int { lastStartedDurationSeconds ?? durationSeconds }
+
+    func startLastCountdown() {
+        guard canEditDuration, quickStartDurationSeconds > 0 else { return }
+        let seconds = quickStartDurationSeconds
+        setDuration(hours: seconds / 3600, minutes: (seconds / 60) % 60, seconds: seconds % 60)
+        startOrResume()
+    }
+
     func startOrResume() {
         guard phase != .running else { return }
         let seconds = phase == .paused ? (pausedSeconds ?? 0) : durationSeconds
         guard seconds > 0 else { return }
+        if phase != .paused || lastStartedDurationSeconds == nil {
+            lastStartedDurationSeconds = durationSeconds
+            defaults.set(durationSeconds, forKey: Key.lastStarted)
+        }
         deadline = Date().addingTimeInterval(TimeInterval(seconds))
         pausedSeconds = nil
         persist()
@@ -122,11 +161,29 @@ final class ClockCountdownStore: ObservableObject {
         else { scheduleCompletion() }
     }
 
+    func acknowledgeCompletion(id: String) {
+        guard pendingCompletions.contains(where: { $0.id == id }) else { return }
+        pendingCompletions.removeAll { $0.id == id }
+        persistCompletions()
+    }
+
+    private func persistCompletions() {
+        defaults.set(try? JSONEncoder().encode(pendingCompletions), forKey: Key.completions)
+    }
+
     private func finish() {
+        // The deadline is the identity of this run. Publish only once even
+        // if the sleep/wake reconciliation and timer callback race.
+        guard let completedDeadline = deadline else { return }
         completionTimer?.invalidate()
         completionTimer = nil
         deadline = nil
         pausedSeconds = 0
+        let id = "countdown-\(completedDeadline.timeIntervalSinceReferenceDate)"
+        if !pendingCompletions.contains(where: { $0.id == id }) {
+            pendingCompletions.append(Completion(id: id, date: completedDeadline, durationSeconds: durationSeconds))
+            persistCompletions()
+        }
         persist()
         phase = .finished
     }

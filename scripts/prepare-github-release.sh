@@ -76,17 +76,28 @@ EXPECTED_FEED="https://github.com/JasonWu314159/DynamicHelper/releases/latest/do
     exit 1
 }
 [[ -d "$APP/Contents/Frameworks/Sparkle.framework" ]] || { echo "Sparkle framework is missing." >&2; exit 1; }
-/usr/bin/codesign --verify --deep --strict "$APP"
+# Finder/File Provider can attach FinderInfo or resource forks to copied XPC
+# bundles, which macOS refuses during strict signature validation. Clean only
+# these prohibited attributes on a temporary copy; never modify the original
+# app, its signed files, quarantine attributes, or signing requirements.
+STAGING="$(/usr/bin/mktemp -d)"
+trap 'rm -rf "$STAGING"' EXIT
+CLEAN_APP="$STAGING/DynamicHelper.app"
+ARCHIVES="$STAGING/archives"
+mkdir "$ARCHIVES"
+/usr/bin/ditto "$APP" "$CLEAN_APP"
+echo "Removing prohibited FinderInfo/resource fork metadata from the packaging copy…"
+/usr/bin/xattr -rd com.apple.FinderInfo "$CLEAN_APP"
+/usr/bin/xattr -rd com.apple.ResourceFork "$CLEAN_APP"
+/usr/bin/codesign --verify --deep --strict "$CLEAN_APP"
 
 # Build the output in temporary storage first; do not produce a partially
 # signed release directory if packaging or signature generation fails.
-STAGING="$(/usr/bin/mktemp -d)"
-trap 'rm -rf "$STAGING"' EXIT
 ZIP="DynamicHelper-$VERSION.zip"
-/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$STAGING/$ZIP"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$CLEAN_APP" "$ARCHIVES/$ZIP"
 PREFIX="https://github.com/JasonWu314159/DynamicHelper/releases/download/$VERSION/"
-"$BIN/generate_appcast" --download-url-prefix "$PREFIX" "$STAGING"
-FEED="$STAGING/appcast.xml"
+"$BIN/generate_appcast" --download-url-prefix "$PREFIX" "$ARCHIVES"
+FEED="$ARCHIVES/appcast.xml"
 [[ -s "$FEED" ]] || { echo "Sparkle did not generate appcast.xml." >&2; exit 1; }
 /usr/bin/xmllint --noout "$FEED"
 grep -q 'sparkle:edSignature' "$FEED" || { echo "Missing archive signature in appcast." >&2; exit 1; }
@@ -94,7 +105,7 @@ grep -Fq "$PREFIX$ZIP" "$FEED" || { echo "Incorrect asset URL in appcast." >&2; 
 
 mkdir -p "$(dirname "$OUT")"
 mkdir "$OUT"
-if ! cp "$STAGING/$ZIP" "$FEED" "$OUT/" ||
+if ! cp "$ARCHIVES/$ZIP" "$FEED" "$OUT/" ||
    ! python3 "$VERSION_SYNC" write "$PROJECT" "$VERSION" "$BUILD"; then
     # Remove only this invocation's outputs so a failed sync can be retried.
     rm -f "$OUT/$ZIP" "$OUT/appcast.xml"

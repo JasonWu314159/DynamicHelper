@@ -13,7 +13,7 @@ using namespace dh;
 
 static void testHandshakeAndClipboardFormat() {
     auto info = protocol::makeComputerInfoMessage("Jason's \"PC\"\\1", "Windows", 59621);
-    assert(info == "computerInfo:{\"name\":\"Jason's \\\"PC\\\"\\\\1\",\"os\":\"Windows\",\"udpPort\":59621,\"edgeReturn\":true,\"fileTransfer\":1}\n");
+    assert(info == "computerInfo:{\"name\":\"Jason's \\\"PC\\\"\\\\1\",\"os\":\"Windows\",\"udpPort\":59621,\"edgeReturn\":true,\"fileTransfer\":2}\n");
 
     auto clip = protocol::parseLine("clipboard:Hello DynamicHelper 世界\r\n");
     assert(clip.has_value());
@@ -254,26 +254,72 @@ static void testFileTransferProtocolAndValidation() {
     };
     assert(!protocol::validateFileManifest(overSizeManifest));
 
-    // fileSession parsing
+    // fileSession V1 & V2 parsing
     auto fs = protocol::parseLine("fileSession:{\"version\":1,\"token\":\"" + validUuid + "\"}\n");
     assert(fs.has_value());
     assert(fs->kind == RemoteInputMessage::Kind::FileSession);
     assert(fs->fileSessionVersion == 1);
     assert(fs->fileSessionToken == validUuid);
-    assert(!protocol::parseLine("fileSession:{\"version\":2,\"token\":\"" + validUuid + "\"}\n").has_value());
+    auto fs2 = protocol::parseLine("fileSession:{\"version\":2,\"token\":\"" + validUuid + "\"}\n");
+    assert(fs2.has_value() && fs2->fileSessionVersion == 2);
+    assert(!protocol::parseLine("fileSession:{\"version\":3,\"token\":\"" + validUuid + "\"}\n").has_value());
     assert(!protocol::parseLine("fileSession:{\"version\":1,\"token\":\"bad\"}\n").has_value());
 
-    // fileOffer parsing
+    // fileOffer (clipboard & shelf targets)
     auto fo = protocol::parseLine(
-        "fileOffer:{\"id\":\"" + offerUuid + "\",\"files\":[{\"name\":\"foo.pdf\",\"size\":12345},{\"name\":\"zero.bin\",\"size\":0}]}\n");
+        "fileOffer:{\"id\":\"" + offerUuid + "\",\"target\":\"shelf\",\"files\":[{\"name\":\"foo.pdf\",\"size\":12345},{\"name\":\"zero.bin\",\"size\":0}]}\n");
     assert(fo.has_value());
     assert(fo->kind == RemoteInputMessage::Kind::FileOffer);
     assert(fo->fileOfferId == offerUuid);
+    assert(fo->fileOfferTarget == "shelf");
     assert(fo->fileOfferFiles.size() == 2);
     assert(fo->fileOfferFiles[0].name == "foo.pdf" && fo->fileOfferFiles[0].size == 12345);
     assert(fo->fileOfferFiles[1].name == "zero.bin" && fo->fileOfferFiles[1].size == 0);
     assert(!protocol::parseLine(
         "fileOffer:{\"id\":\"" + offerUuid + "\",\"files\":[{\"name\":\"../evil\",\"size\":10}]}\n").has_value());
+
+    // shelfRemove, shelfClear, clipboardSync, clipboardHistory
+    auto sr = protocol::parseLine(protocol::makeShelfRemoveMessage("foo.pdf"));
+    assert(sr.has_value() && sr->kind == RemoteInputMessage::Kind::ShelfRemove && sr->shelfFileName == "foo.pdf");
+    auto sc = protocol::parseLine(protocol::makeShelfClearMessage());
+    assert(sc.has_value() && sc->kind == RemoteInputMessage::Kind::ShelfClear);
+    auto cs = protocol::parseLine("clipboardSync:{\"text\":\"line1\\nline2\"}\n");
+    assert(cs.has_value() && cs->kind == RemoteInputMessage::Kind::ClipboardSync && cs->clipboardText == "line1\nline2");
+    auto ch = protocol::parseLine("clipboardHistory:{\"items\":[\"alpha\",\"beta\"]}\n");
+    assert(ch.has_value() && ch->kind == RemoteInputMessage::Kind::ClipboardHistory &&
+           ch->clipboardHistoryItems.size() == 2 && ch->clipboardHistoryItems[0] == "alpha" && ch->clipboardHistoryItems[1] == "beta");
+
+    // Relative folder paths + empty directories + ancestor collision rejection
+    assert(protocol::isValidTransferRelativePath("MyFolder/sub/file.txt"));
+    assert(protocol::isValidTransferRelativePath("專案/文件/README.md"));
+    assert(!protocol::isValidTransferRelativePath("/leading/slash.txt"));
+    assert(!protocol::isValidTransferRelativePath("trailing/slash/"));
+    assert(!protocol::isValidTransferRelativePath("MyFolder/../escape.txt"));
+    assert(!protocol::isValidTransferRelativePath("MyFolder/CON/a.txt"));
+    assert(protocol::topLevelSegmentOf("MyFolder/sub/file.txt") == "MyFolder");
+
+    std::vector<FileManifestEntry> folderManifest = {
+        { "Project/README.md", 128, false },
+        { "Project/src/main.cpp", 4096, false },
+        { "Project/empty_dir", 0, true }
+    };
+    assert(protocol::validateFileManifest(folderManifest));
+
+    // File/folder ancestor collision must be rejected
+    std::vector<FileManifestEntry> collideManifest = {
+        { "Project/sub", 10, false },
+        { "Project/sub/child.txt", 20, false }
+    };
+    assert(!protocol::validateFileManifest(collideManifest));
+
+    // fileOffer with nested folder & empty dir
+    auto foFolder = protocol::parseLine(
+        "fileOffer:{\"id\":\"" + offerUuid + "\",\"target\":\"shelf\",\"files\":[{\"name\":\"Project/a.txt\",\"size\":5},{\"name\":\"Project/empty\",\"size\":0,\"isDir\":true}]}\n");
+    assert(foFolder.has_value() && foFolder->fileOfferFiles.size() == 2);
+    assert(!foFolder->fileOfferFiles[0].isDir && foFolder->fileOfferFiles[1].isDir);
+
+    auto upFolderHdr = protocol::makeFileChannelUploadHeader(validUuid, offerUuid, "shelf", folderManifest);
+    assert(upFolderHdr.find("\"name\":\"Project/empty_dir\",\"size\":0,\"isDir\":true") != std::string::npos);
 
     // fileChannel header formatting
     auto dlHdr = protocol::makeFileChannelDownloadHeader(validUuid, offerUuid);
@@ -283,8 +329,8 @@ static void testFileTransferProtocolAndValidation() {
     assert(upClipHdr.find("\"mode\":\"upload\",\"action\":\"clipboard\"") != std::string::npos);
     assert(upClipHdr.find("\"name\":\"empty.txt\",\"size\":0") != std::string::npos);
 
-    auto upDragHdr = protocol::makeFileChannelUploadHeader(validUuid, offerUuid, "drag", okManifest, ScreenEdge::Left, 0.35);
-    assert(upDragHdr.find("\"action\":\"drag\",\"edge\":\"left\",\"pos\":0.3500") != std::string::npos);
+    auto upShelfHdr = protocol::makeFileChannelUploadHeader(validUuid, offerUuid, "shelf", okManifest);
+    assert(upShelfHdr.find("\"mode\":\"upload\",\"action\":\"shelf\"") != std::string::npos);
 
     // fileReady / fileDone / fileError responses
     auto rReady = protocol::parseFileChannelResponse("fileReady:{\"id\":\"" + offerUuid + "\"}\n");

@@ -20,6 +20,8 @@
 #include "LanHelper.h"
 #include "OleDropHelper.h"
 #include "ServiceHost.h"
+#include "ShelfStore.h"
+#include "ShelfWindow.h"
 #include "ToastIPC.h"
 #include "ToastOverlay.h"
 
@@ -69,9 +71,7 @@ public:
 private:
     static constexpr UINT kTrayCallbackMsg = WM_APP + 1;
     static constexpr UINT kRefreshTimerId = 101;
-    static constexpr UINT kEdgeDragTimerId = 102;
     static constexpr UINT kTrayIconId = 1;
-    static constexpr const wchar_t* kEdgeDropClassName = L"DynamicHelperRemoteEdgeDropWnd";
 
     enum ControlId : int {
         IdServiceLabel = 1001,
@@ -91,6 +91,7 @@ private:
         IdCreateShortcutBtn = 1015,
         IdQuitAllBtn = 1016,
         IdDropZoneBox = 1017,
+        MenuOpenShelf = 2000,
         MenuOpenWindow = 2001,
         MenuOpenLog = 2002,
         MenuReload = 2003,
@@ -106,10 +107,15 @@ private:
 
     ~TrayUI() {
         cleanupDropTargets();
+        shelfWindow_.destroy();
         toastOverlay_.destroy();
         if (toastEvt_) {
             CloseHandle(toastEvt_);
             toastEvt_ = nullptr;
+        }
+        if (shelfEvt_) {
+            CloseHandle(shelfEvt_);
+            shelfEvt_ = nullptr;
         }
         removeTrayIcon();
         if (iconConnected_) DestroyIcon(iconConnected_);
@@ -155,18 +161,24 @@ private:
         loadConfigIntoControls();
         addTrayIcon();
 
-        // Create top-center floating capsule HUD and event-driven toast channel
+        // Create top-center floating capsule HUD + Dynamic Shelf drawer
         toastOverlay_.create(hInst);
+        shelfWindow_.create(hInst, stateDir_, [this]() {
+            refreshLiveStatus();
+            ShowWindow(hwnd_, SW_SHOWNORMAL);
+            SetForegroundWindow(hwnd_);
+        });
         if (auto existingToast = ToastIPC::readLatestToast(stateDir_)) {
             lastToastSeq_ = existingToast->seq;
         }
-        toastEvt_ = ToastIPC::createCrossSessionEvent(ToastIPC::kToastEventName);
+        toastEvt_ = ToastIPC::openCrossSessionEvent(ToastIPC::kToastEventName);
+        shelfEvt_ = ToastIPC::openCrossSessionEvent(ShelfStore::kShelfChangedEventName);
 
-        // Register OLE drag-and-drop targets (settings window box + dynamic edge drop strip)
-        setupOleDropTargets(hInst);
+        // Register OLE drag-and-drop target on Settings window
+        setupOleDropTargets();
 
         refreshLiveStatus();
-        SetTimer(hwnd_, kRefreshTimerId, 1200, nullptr);
+        SetTimer(hwnd_, kRefreshTimerId, 1500, nullptr);
 
         if (!startHiddenInTray) {
             ShowWindow(hwnd_, SW_SHOWNORMAL);
@@ -184,10 +196,19 @@ private:
                     DispatchMessageW(&msg);
                 }
             }
-            if (toastEvt_) {
-                DWORD waitRes = MsgWaitForMultipleObjects(1, &toastEvt_, FALSE, INFINITE, QS_ALLINPUT);
-                if (waitRes == WAIT_OBJECT_0) {
-                    refreshLiveStatus();
+            HANDLE waitHandles[2]{};
+            DWORD handleCount = 0;
+            const DWORD toastIdx = toastEvt_ ? handleCount : 99;
+            if (toastEvt_) waitHandles[handleCount++] = toastEvt_;
+            const DWORD shelfIdx = shelfEvt_ ? handleCount : 99;
+            if (shelfEvt_) waitHandles[handleCount++] = shelfEvt_;
+
+            if (handleCount > 0) {
+                DWORD waitRes = MsgWaitForMultipleObjects(handleCount, waitHandles, FALSE, INFINITE, QS_ALLINPUT);
+                if (toastEvt_ && waitRes == WAIT_OBJECT_0 + toastIdx) {
+                    checkAndShowToast();
+                } else if (shelfEvt_ && waitRes == WAIT_OBJECT_0 + shelfIdx) {
+                    shelfWindow_.reloadData();
                 }
             } else {
                 WaitMessage();
@@ -316,7 +337,7 @@ private:
         y += 38;
         lblDropZone_ = CreateWindowExW(
             WS_EX_STATICEDGE, L"STATIC",
-            L"拖曳檔案到此處立即傳送至 Mac（支援多檔，總計 ≤ 2 GiB；遠端控制中可用）",
+            L"拖曳檔案或資料夾到此處（或上方膠囊）同步至 Mac 動態島（≤ 1024 檔 / 2 GiB）",
             WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE,
             24, y, 434, 38, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IdDropZoneBox)), hInst, nullptr);
         SendMessageW(lblDropZone_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
@@ -461,75 +482,23 @@ private:
 
     void checkAndShowToast() {
         auto payload = ToastIPC::readLatestToast(stateDir_);
-        if (!payload.has_value() || payload->seq <= lastToastSeq_) return;
+        if (!payload.has_value() || payload->seq == lastToastSeq_) return;
         lastToastSeq_ = payload->seq;
         toastOverlay_.show(*payload);
     }
 
-    static LRESULT CALLBACK edgeDropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-        if (msg == WM_PAINT) {
-            PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(hwnd, &ps);
-            HBRUSH brush = CreateSolidBrush(RGB(88, 166, 255));
-            FillRect(hdc, &ps.rcPaint, brush);
-            DeleteObject(brush);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
-
-    void setupOleDropTargets(HINSTANCE hInst) {
-        // 1. Settings window file drop target
-        windowDropTarget_ = new FileDropTarget([this](const std::vector<std::wstring>& paths, POINTL) {
-            if (ToastIPC::publishDragUploadRequest(stateDir_, ScreenEdge::None, 0.5, paths)) {
-                SetWindowTextW(lblNotice_, L"已送出檔案傳輸請求至 Mac！");
+    void setupOleDropTargets() {
+        windowDropTarget_ = new FileDropTarget([this](const std::vector<std::wstring>& paths) {
+            ShelfCommand cmd;
+            cmd.kind = ShelfCommand::Kind::UploadFiles;
+            cmd.paths = paths;
+            if (ShelfStore::publishCommand(stateDir_, cmd)) {
+                SetWindowTextW(lblNotice_, L"已加入檔案區並同步至 Mac 動態島！");
             } else {
-                SetWindowTextW(lblNotice_, L"無法送出檔案傳輸請求，請確認服務狀態。");
+                SetWindowTextW(lblNotice_, L"無法送出檔案同步請求，請確認服務狀態。");
             }
-        }, false);
+        });
         RegisterDragDrop(hwnd_, windowDropTarget_);
-
-        // 2. Dynamic screen-edge OLE drop strip (only shown while dragging near arranged edge during control)
-        WNDCLASSEXW ewc{};
-        ewc.cbSize = sizeof(ewc);
-        ewc.lpfnWndProc = edgeDropWndProc;
-        ewc.hInstance = hInst;
-        ewc.lpszClassName = kEdgeDropClassName;
-        RegisterClassExW(&ewc);
-
-        edgeDropHwnd_ = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            kEdgeDropClassName,
-            L"",
-            WS_POPUP,
-            0, 0, 10, 10,
-            nullptr, nullptr, hInst, nullptr);
-        if (edgeDropHwnd_) {
-            SetLayeredWindowAttributes(edgeDropHwnd_, 0, 110, LWA_ALPHA);
-            edgeDropTarget_ = new FileDropTarget([this](const std::vector<std::wstring>& paths, POINTL pt) {
-                double pos = 0.5;
-                POINT cursorPt{ pt.x, pt.y };
-                HMONITOR mon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
-                MONITORINFO mi{};
-                mi.cbSize = sizeof(mi);
-                if (mon && GetMonitorInfoW(mon, &mi)) {
-                    const RECT& rc = mi.rcMonitor;
-                    if (statusReturnEdge_ == ScreenEdge::Left || statusReturnEdge_ == ScreenEdge::Right) {
-                        double span = static_cast<double>((rc.bottom - rc.top > 1) ? (rc.bottom - rc.top - 1) : 1);
-                        pos = protocol::clampUnit(static_cast<double>(pt.y - rc.top) / span);
-                    } else {
-                        double span = static_cast<double>((rc.right - rc.left > 1) ? (rc.right - rc.left - 1) : 1);
-                        pos = protocol::clampUnit(static_cast<double>(pt.x - rc.left) / span);
-                    }
-                }
-                if (pos >= statusEdgeMinPos_ && pos <= statusEdgeMaxPos_) {
-                    hideEdgeDropStrip();
-                    ToastIPC::publishDragUploadRequest(stateDir_, statusReturnEdge_, pos, paths);
-                }
-            }, true);
-            RegisterDragDrop(edgeDropHwnd_, edgeDropTarget_);
-        }
     }
 
     void cleanupDropTargets() {
@@ -538,110 +507,18 @@ private:
             windowDropTarget_->Release();
             windowDropTarget_ = nullptr;
         }
-        if (edgeDropHwnd_) {
-            if (edgeDropTarget_) {
-                RevokeDragDrop(edgeDropHwnd_);
-                edgeDropTarget_->Release();
-                edgeDropTarget_ = nullptr;
-            }
-            DestroyWindow(edgeDropHwnd_);
-            edgeDropHwnd_ = nullptr;
-        }
-    }
-
-    void hideEdgeDropStrip() {
-        if (edgeDropHwnd_ && edgeDropVisible_) {
-            ShowWindow(edgeDropHwnd_, SW_HIDE);
-            edgeDropVisible_ = false;
-        }
-    }
-
-    void updateEdgeDropStrip() {
-        if (!edgeDropHwnd_ || !statusControlling_ || !statusEdgeEnabled_ ||
-            !statusFileSessionActive_ || statusReturnEdge_ == ScreenEdge::None) {
-            hideEdgeDropStrip();
-            return;
-        }
-
-        // Show only while left mouse button is actively held near the arranged outer screen edge
-        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
-            hideEdgeDropStrip();
-            return;
-        }
-
-        POINT pt{};
-        if (!GetCursorPos(&pt)) {
-            hideEdgeDropStrip();
-            return;
-        }
-        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (!mon || !GetMonitorInfoW(mon, &mi)) {
-            hideEdgeDropStrip();
-            return;
-        }
-        const RECT& rc = mi.rcMonitor;
-        constexpr LONG kProximity = 20;
-        constexpr LONG kStripThickness = 10;
-        bool nearEdge = false;
-        int sx = 0, sy = 0, sw = 0, sh = 0;
-
-        switch (statusReturnEdge_) {
-            case ScreenEdge::Left:
-                if (pt.x <= rc.left + kProximity &&
-                    MonitorFromPoint(POINT{ rc.left - 8, pt.y }, MONITOR_DEFAULTTONULL) == nullptr) {
-                    nearEdge = true;
-                    sx = rc.left;
-                    sy = rc.top + static_cast<int>(statusEdgeMinPos_ * (rc.bottom - rc.top));
-                    sw = kStripThickness;
-                    sh = std::max(24, static_cast<int>((statusEdgeMaxPos_ - statusEdgeMinPos_) * (rc.bottom - rc.top)));
-                }
-                break;
-            case ScreenEdge::Right:
-                if (pt.x >= rc.right - 1 - kProximity &&
-                    MonitorFromPoint(POINT{ rc.right + 8, pt.y }, MONITOR_DEFAULTTONULL) == nullptr) {
-                    nearEdge = true;
-                    sx = rc.right - kStripThickness;
-                    sy = rc.top + static_cast<int>(statusEdgeMinPos_ * (rc.bottom - rc.top));
-                    sw = kStripThickness;
-                    sh = std::max(24, static_cast<int>((statusEdgeMaxPos_ - statusEdgeMinPos_) * (rc.bottom - rc.top)));
-                }
-                break;
-            case ScreenEdge::Top:
-                if (pt.y <= rc.top + kProximity &&
-                    MonitorFromPoint(POINT{ pt.x, rc.top - 8 }, MONITOR_DEFAULTTONULL) == nullptr) {
-                    nearEdge = true;
-                    sx = rc.left + static_cast<int>(statusEdgeMinPos_ * (rc.right - rc.left));
-                    sy = rc.top;
-                    sw = std::max(24, static_cast<int>((statusEdgeMaxPos_ - statusEdgeMinPos_) * (rc.right - rc.left)));
-                    sh = kStripThickness;
-                }
-                break;
-            case ScreenEdge::Bottom:
-                if (pt.y >= rc.bottom - 1 - kProximity &&
-                    MonitorFromPoint(POINT{ pt.x, rc.bottom + 8 }, MONITOR_DEFAULTTONULL) == nullptr) {
-                    nearEdge = true;
-                    sx = rc.left + static_cast<int>(statusEdgeMinPos_ * (rc.right - rc.left));
-                    sy = rc.bottom - kStripThickness;
-                    sw = std::max(24, static_cast<int>((statusEdgeMaxPos_ - statusEdgeMinPos_) * (rc.right - rc.left)));
-                    sh = kStripThickness;
-                }
-                break;
-            default:
-                break;
-        }
-
-        if (nearEdge) {
-            SetWindowPos(edgeDropHwnd_, HWND_TOPMOST, sx, sy, sw, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            edgeDropVisible_ = true;
-        } else {
-            hideEdgeDropStrip();
-        }
     }
 
     void refreshLiveStatus() {
+        // Lazily attach to Global\ events once the SYSTEM agent is running
+        if (!toastEvt_) {
+            toastEvt_ = ToastIPC::openCrossSessionEvent(ToastIPC::kToastEventName);
+        }
+        if (!shelfEvt_) {
+            shelfEvt_ = ToastIPC::openCrossSessionEvent(ShelfStore::kShelfChangedEventName);
+        }
         checkAndShowToast();
+        shelfWindow_.reloadData();
         SetWindowTextW(lblService_, queryServiceStatusText().c_str());
 
         bool connected = false;
@@ -649,12 +526,6 @@ private:
         std::string rememberedIP;
         std::string boundIP;
         std::string lanText = LanHelper::formatLocalLanSummary();
-        bool controlling = false;
-        bool edgeEnabled = false;
-        bool fileSessActive = false;
-        ScreenEdge retEdge = ScreenEdge::None;
-        double minPos = 0.0;
-        double maxPos = 1.0;
 
         const std::string statusPath = (std::filesystem::path(stateDir_) / "status.json").string();
         std::ifstream f(statusPath);
@@ -667,34 +538,9 @@ private:
             if (detail::findJsonKeyValue(json, "connectedMacIP", val)) connIP = val;
             if (detail::findJsonKeyValue(json, "rememberedMacIP", val)) rememberedIP = val;
             if (detail::findJsonKeyValue(json, "boundLocalIP", val)) boundIP = val;
-            if (detail::findJsonKeyValue(json, "controlling", val)) controlling = (val == "true");
-            if (detail::findJsonKeyValue(json, "edgeEnabled", val)) edgeEnabled = (val == "true");
-            if (detail::findJsonKeyValue(json, "fileSessionActive", val)) fileSessActive = (val == "true");
-            if (detail::findJsonKeyValue(json, "returnEdge", val)) retEdge = protocol::parseScreenEdge(val);
-            if (detail::findJsonKeyValue(json, "edgeMinPos", val)) {
-                try { minPos = protocol::clampUnit(std::stod(val)); } catch (...) {}
-            }
-            if (detail::findJsonKeyValue(json, "edgeMaxPos", val)) {
-                try { maxPos = protocol::clampUnit(std::stod(val)); } catch (...) {}
-            }
         }
 
-        statusControlling_ = controlling;
-        statusEdgeEnabled_ = edgeEnabled;
-        statusFileSessionActive_ = fileSessActive;
-        statusReturnEdge_ = retEdge;
-        statusEdgeMinPos_ = minPos;
-        statusEdgeMaxPos_ = maxPos;
-
-        const bool wantEdgeDragWatch = controlling && edgeEnabled && fileSessActive && (retEdge != ScreenEdge::None);
-        if (wantEdgeDragWatch && !edgeDragTimerRunning_) {
-            SetTimer(hwnd_, kEdgeDragTimerId, 40, nullptr);
-            edgeDragTimerRunning_ = true;
-        } else if (!wantEdgeDragWatch && edgeDragTimerRunning_) {
-            KillTimer(hwnd_, kEdgeDragTimerId);
-            edgeDragTimerRunning_ = false;
-            hideEdgeDropStrip();
-        }
+        shelfWindow_.setConnected(connected);
 
         std::wstring connLine;
         std::wstring tip;
@@ -718,6 +564,7 @@ private:
     void showTrayMenu() {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
+        AppendMenuW(menu, MF_STRING, MenuOpenShelf, L"開啟檔案拖曳區與剪貼簿");
         AppendMenuW(menu, MF_STRING, MenuOpenWindow, L"開啟狀態與設定");
         AppendMenuW(menu, MF_STRING, MenuOpenLog, L"開啟連線日誌");
         AppendMenuW(menu, MF_STRING, MenuReload, L"重新套用設定");
@@ -788,13 +635,13 @@ private:
             case WM_TIMER:
                 if (wParam == kRefreshTimerId) {
                     refreshLiveStatus();
-                } else if (wParam == kEdgeDragTimerId) {
-                    updateEdgeDropStrip();
                 }
                 return 0;
 
             case kTrayCallbackMsg:
-                if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+                if (lParam == WM_LBUTTONUP) {
+                    shelfWindow_.toggleDrawer();
+                } else if (lParam == WM_LBUTTONDBLCLK) {
                     refreshLiveStatus();
                     ShowWindow(hwnd_, SW_SHOWNORMAL);
                     SetForegroundWindow(hwnd_);
@@ -805,6 +652,9 @@ private:
 
             case WM_COMMAND:
                 switch (LOWORD(wParam)) {
+                    case MenuOpenShelf:
+                        shelfWindow_.toggleDrawer();
+                        return 0;
                     case IdSaveBtn:
                         saveAndNotifyService();
                         return 0;
@@ -846,11 +696,8 @@ private:
 
             case WM_DESTROY:
                 KillTimer(hwnd_, kRefreshTimerId);
-                if (edgeDragTimerRunning_) {
-                    KillTimer(hwnd_, kEdgeDragTimerId);
-                    edgeDragTimerRunning_ = false;
-                }
                 cleanupDropTargets();
+                shelfWindow_.destroy();
                 toastOverlay_.destroy();
                 removeTrayIcon();
                 PostQuitMessage(0);
@@ -879,22 +726,14 @@ private:
     HWND editScrollSens_ = nullptr;
     HWND lblDropZone_ = nullptr;
     HWND lblNotice_ = nullptr;
-    HWND edgeDropHwnd_ = nullptr;
 
     ToastOverlay toastOverlay_;
+    ShelfWindow shelfWindow_;
     HANDLE toastEvt_ = nullptr;
+    HANDLE shelfEvt_ = nullptr;
     uint64_t lastToastSeq_ = 0;
 
     FileDropTarget* windowDropTarget_ = nullptr;
-    FileDropTarget* edgeDropTarget_ = nullptr;
-    bool statusControlling_ = false;
-    bool statusEdgeEnabled_ = false;
-    bool statusFileSessionActive_ = false;
-    ScreenEdge statusReturnEdge_ = ScreenEdge::None;
-    double statusEdgeMinPos_ = 0.0;
-    double statusEdgeMaxPos_ = 1.0;
-    bool edgeDragTimerRunning_ = false;
-    bool edgeDropVisible_ = false;
 
     HFONT uiFont_ = nullptr;
     HFONT boldFont_ = nullptr;

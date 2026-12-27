@@ -39,23 +39,28 @@ enum class ScreenEdge : uint8_t {
 };
 
 struct FileManifestEntry {
-    std::string name;
+    std::string name; // Safe relative POSIX path (e.g. "foo.pdf" or "MyFolder/sub/bar.png")
     uint64_t size = 0;
+    bool isDir = false;
 };
 
 struct RemoteInputMessage {
     enum class Kind {
         InputEvent,
         ClipboardSync,
+        ClipboardHistory,
         ReleaseAll,
         EdgeEnter,
         BoundaryConfig,
         FileSession,
-        FileOffer
+        FileOffer,
+        ShelfRemove,
+        ShelfClear
     };
 
     Kind kind = Kind::InputEvent;
     std::string clipboardText;
+    std::vector<std::string> clipboardHistoryItems;
 
     // Bidirectional edge crossing fields (for EdgeEnter & BoundaryConfig)
     ScreenEdge edge = ScreenEdge::None;
@@ -65,11 +70,13 @@ struct RemoteInputMessage {
     double edgeMaxPos = 1.0;              // Active overlap end [0.0, 1.0] on Windows return edge
     bool boundaryEnabled = false;
 
-    // File transfer V1 control-channel fields (never log or persist token!)
+    // File transfer & Dynamic Shelf sync fields (never log or persist token!)
     int fileSessionVersion = 0;
     std::string fileSessionToken;
     std::string fileOfferId;
+    std::string fileOfferTarget = "clipboard"; // "clipboard" or "shelf"
     std::vector<FileManifestEntry> fileOfferFiles;
+    std::string shelfFileName;
 
     MacEventType eventType = MacEventType::MouseMoved;
     uint16_t macKeyCode = 0;
@@ -123,9 +130,10 @@ struct FileChannelResponse {
 
 namespace protocol {
 
-inline constexpr size_t kMaxFileTransferCount = 64;
+inline constexpr size_t kMaxFileTransferCount = 1024;
 inline constexpr uint64_t kMaxFileTransferTotalBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB
-inline constexpr size_t kMaxFileChannelHeaderBytes = 64 * 1024; // 64 KiB
+inline constexpr size_t kMaxFileChannelHeaderBytes = 512 * 1024; // 512 KiB
+inline constexpr size_t kMaxFolderDepth = 32;
 
 inline std::string escapeJsonString(const std::string& input) {
     std::string out;
@@ -243,21 +251,72 @@ inline bool isValidTransferBasename(const std::string& name) {
     return true;
 }
 
+/// Validates a relative POSIX transfer path ("foo.pdf" or "Folder/sub/file.txt").
+/// Every segment must pass `isValidTransferBasename`; rejects leading/trailing/double slashes,
+/// backslashes, colons, path traversal, Windows reserved names, and excessive depth.
+inline bool isValidTransferRelativePath(const std::string& relPath) {
+    if (relPath.empty() || relPath.size() > 512) return false;
+    if (relPath.front() == '/' || relPath.back() == '/') return false;
+
+    size_t start = 0;
+    size_t depth = 0;
+    while (start < relPath.size()) {
+        size_t slash = relPath.find('/', start);
+        std::string seg = (slash == std::string::npos)
+            ? relPath.substr(start)
+            : relPath.substr(start, slash - start);
+        if (!isValidTransferBasename(seg)) return false;
+        ++depth;
+        if (depth > kMaxFolderDepth) return false;
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    return depth > 0;
+}
+
+/// Extracts the top-level root segment of a relative POSIX path ("Folder/a/b" -> "Folder").
+inline std::string topLevelSegmentOf(const std::string& relPath) {
+    size_t slash = relPath.find('/');
+    return (slash == std::string::npos) ? relPath : relPath.substr(0, slash);
+}
+
 inline bool validateFileManifest(const std::vector<FileManifestEntry>& files, uint64_t* outTotalBytes = nullptr) {
     if (files.empty() || files.size() > kMaxFileTransferCount) return false;
     uint64_t total = 0;
-    std::set<std::string> seenLowerNames;
+    std::set<std::string> seenLowerPaths;
+    std::set<std::string> fileLowerPaths;
+    std::set<std::string> dirLowerPaths;
+
     for (const auto& entry : files) {
-        if (!isValidTransferBasename(entry.name)) return false;
+        if (!isValidTransferRelativePath(entry.name)) return false;
+        if (entry.isDir && entry.size != 0) return false;
         if (entry.size > kMaxFileTransferTotalBytes || total > kMaxFileTransferTotalBytes - entry.size) {
             return false;
         }
         total += entry.size;
         std::string lower = toAsciiLower(entry.name);
-        if (!seenLowerNames.insert(lower).second) {
-            return false; // Duplicate filename
+        if (!seenLowerPaths.insert(lower).second) {
+            return false; // Duplicate path
+        }
+        if (entry.isDir) {
+            dirLowerPaths.insert(lower);
+        } else {
+            fileLowerPaths.insert(lower);
         }
     }
+
+    // Ensure no ancestor of any entry collides with a regular file entry
+    for (const auto& lower : seenLowerPaths) {
+        size_t slash = lower.find('/');
+        while (slash != std::string::npos) {
+            std::string parent = lower.substr(0, slash);
+            if (fileLowerPaths.count(parent) > 0) {
+                return false;
+            }
+            slash = lower.find('/', slash + 1);
+        }
+    }
+
     if (outTotalBytes) *outTotalBytes = total;
     return true;
 }
@@ -267,12 +326,20 @@ inline std::string makeComputerInfoMessage(const std::string& computerName,
                                            const std::string& osName = "Windows",
                                            uint16_t udpInputPort = 59621,
                                            bool supportsEdgeReturn = true,
-                                           int fileTransferVersion = 1) {
+                                           int fileTransferVersion = 2) {
     return "computerInfo:{\"name\":\"" + escapeJsonString(computerName) +
            "\",\"os\":\"" + escapeJsonString(osName) +
            "\",\"udpPort\":" + std::to_string(udpInputPort) +
            ",\"edgeReturn\":" + (supportsEdgeReturn ? "true" : "false") +
            ",\"fileTransfer\":" + std::to_string(fileTransferVersion) + "}\n";
+}
+
+inline std::string makeShelfRemoveMessage(const std::string& fileName) {
+    return "shelfRemove:{\"name\":\"" + escapeJsonString(fileName) + "\"}\n";
+}
+
+inline std::string makeShelfClearMessage() {
+    return "shelfClear:{}\n";
 }
 
 inline std::string makeFileChannelDownloadHeader(const std::string& token, const std::string& offerId) {
@@ -299,7 +366,11 @@ inline std::string makeFileChannelUploadHeader(const std::string& token,
     for (size_t i = 0; i < files.size(); ++i) {
         if (i > 0) out += ",";
         out += "{\"name\":\"" + escapeJsonString(files[i].name) +
-               "\",\"size\":" + std::to_string(files[i].size) + "}";
+               "\",\"size\":" + std::to_string(files[i].size);
+        if (files[i].isDir) {
+            out += ",\"isDir\":true";
+        }
+        out += "}";
     }
     out += "]}\n";
     return out;
@@ -385,9 +456,9 @@ inline RemoteInputMessage toRemoteInputMessage(const BinaryUdpPacket& pkt) {
     return msg;
 }
 
-/// Builds the clipboard sync message expected by DynamicHelper's SocketServer.handleClient()
+/// Builds a newline-framed multi-line-safe clipboard sync message for DynamicHelper
 inline std::string makeClipboardMessage(const std::string& text) {
-    return "clipboard:" + text;
+    return "clipboardSync:{\"text\":\"" + escapeJsonString(text) + "\"}\n";
 }
 
 namespace detail {
@@ -541,6 +612,40 @@ inline bool findObjectBounds(const std::string& s, size_t pos, size_t& objBegin,
     return false;
 }
 
+inline bool parseStringArrayAt(const std::string& s, size_t pos, std::vector<std::string>& out, size_t maxItems = 32) {
+    out.clear();
+    if (pos >= s.size() || s[pos] != '[') return false;
+    ++pos;
+    while (pos < s.size()) {
+        skipWhitespace(s, pos);
+        if (pos >= s.size()) return false;
+        if (s[pos] == ']') return true;
+        if (s[pos] != '"') return false;
+        std::string item;
+        if (!parseStringAt(s, pos, item)) return false;
+        if (out.size() < maxItems) {
+            out.push_back(std::move(item));
+        }
+        // Advance past the string token
+        ++pos;
+        while (pos < s.size()) {
+            if (s[pos] == '\\' && pos + 1 < s.size()) { pos += 2; continue; }
+            if (s[pos] == '"') { ++pos; break; }
+            ++pos;
+        }
+        skipWhitespace(s, pos);
+        if (pos < s.size() && s[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (pos < s.size() && s[pos] == ']') {
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 inline bool parseFileManifestArrayAt(const std::string& s, size_t pos, std::vector<FileManifestEntry>& out) {
     out.clear();
     if (pos >= s.size() || s[pos] != '[') return false;
@@ -563,6 +668,9 @@ inline bool parseFileManifestArrayAt(const std::string& s, size_t pos, std::vect
         if (!locateKey(s, objBegin, objEnd, "size", valPos) ||
             !parseUInt64At(s, valPos, entry.size)) {
             return false;
+        }
+        if (locateKey(s, objBegin, objEnd, "isDir", valPos)) {
+            entry.isDir = (s.compare(valPos, 4, "true") == 0);
         }
         out.push_back(std::move(entry));
 
@@ -725,6 +833,66 @@ inline std::optional<RemoteInputMessage> parseLine(const std::string& rawLine) {
         return msg;
     }
 
+    static constexpr const char* kClipboardSyncPrefix = "clipboardSync:";
+    static constexpr size_t kClipboardSyncPrefixLen = 14;
+    if (line.size() >= kClipboardSyncPrefixLen && line.compare(0, kClipboardSyncPrefixLen, kClipboardSyncPrefix) == 0) {
+        size_t objStart = kClipboardSyncPrefixLen;
+        detail::skipWhitespace(line, objStart);
+        if (objStart >= line.size() || line[objStart] != '{') return std::nullopt;
+        size_t valPos = 0;
+        std::string textVal;
+        if (detail::locateKey(line, objStart, line.size(), "text", valPos) &&
+            detail::parseStringAt(line, valPos, textVal)) {
+            RemoteInputMessage msg;
+            msg.kind = RemoteInputMessage::Kind::ClipboardSync;
+            msg.clipboardText = std::move(textVal);
+            return msg;
+        }
+        return std::nullopt;
+    }
+
+    static constexpr const char* kClipboardHistoryPrefix = "clipboardHistory:";
+    static constexpr size_t kClipboardHistoryPrefixLen = 17;
+    if (line.size() >= kClipboardHistoryPrefixLen && line.compare(0, kClipboardHistoryPrefixLen, kClipboardHistoryPrefix) == 0) {
+        size_t objStart = kClipboardHistoryPrefixLen;
+        detail::skipWhitespace(line, objStart);
+        if (objStart >= line.size() || line[objStart] != '{') return std::nullopt;
+        size_t valPos = 0;
+        RemoteInputMessage msg;
+        msg.kind = RemoteInputMessage::Kind::ClipboardHistory;
+        if (detail::locateKey(line, objStart, line.size(), "items", valPos) &&
+            detail::parseStringArrayAt(line, valPos, msg.clipboardHistoryItems, 25)) {
+            return msg;
+        }
+        return std::nullopt;
+    }
+
+    static constexpr const char* kShelfRemovePrefix = "shelfRemove:";
+    static constexpr size_t kShelfRemovePrefixLen = 12;
+    if (line.size() >= kShelfRemovePrefixLen && line.compare(0, kShelfRemovePrefixLen, kShelfRemovePrefix) == 0) {
+        size_t objStart = kShelfRemovePrefixLen;
+        detail::skipWhitespace(line, objStart);
+        if (objStart >= line.size() || line[objStart] != '{') return std::nullopt;
+        size_t valPos = 0;
+        std::string nameVal;
+        if (detail::locateKey(line, objStart, line.size(), "name", valPos) &&
+            detail::parseStringAt(line, valPos, nameVal) && !nameVal.empty()) {
+            RemoteInputMessage msg;
+            msg.kind = RemoteInputMessage::Kind::ShelfRemove;
+            msg.shelfFileName = std::move(nameVal);
+            return msg;
+        }
+        return std::nullopt;
+    }
+
+    static constexpr const char* kShelfClearPrefix = "shelfClear:";
+    static constexpr size_t kShelfClearPrefixLen = 11;
+    if (line.size() >= kShelfClearPrefixLen && line.compare(0, kShelfClearPrefixLen, kShelfClearPrefix) == 0) {
+        RemoteInputMessage msg;
+        msg.kind = RemoteInputMessage::Kind::ShelfClear;
+        return msg;
+    }
+
     static constexpr const char* kFileSessionPrefix = "fileSession:";
     static constexpr size_t kFileSessionPrefixLen = 12;
     if (line.size() >= kFileSessionPrefixLen && line.compare(0, kFileSessionPrefixLen, kFileSessionPrefix) == 0) {
@@ -743,7 +911,8 @@ inline std::optional<RemoteInputMessage> parseLine(const std::string& rawLine) {
         if (detail::locateKey(line, objStart, line.size(), "token", valPos)) {
             detail::parseStringAt(line, valPos, msg.fileSessionToken);
         }
-        if (msg.fileSessionVersion != 1 || !isValidUuidString(msg.fileSessionToken)) {
+        if ((msg.fileSessionVersion != 1 && msg.fileSessionVersion != 2) ||
+            !isValidUuidString(msg.fileSessionToken)) {
             return std::nullopt;
         }
         return msg;
@@ -763,6 +932,12 @@ inline std::optional<RemoteInputMessage> parseLine(const std::string& rawLine) {
             detail::parseStringAt(line, valPos, msg.fileOfferId);
         }
         if (!isValidUuidString(msg.fileOfferId)) return std::nullopt;
+        std::string targetVal;
+        if (detail::locateKey(line, objStart, line.size(), "target", valPos) &&
+            detail::parseStringAt(line, valPos, targetVal) &&
+            (targetVal == "shelf" || targetVal == "clipboard")) {
+            msg.fileOfferTarget = std::move(targetVal);
+        }
         if (!detail::locateKey(line, objStart, line.size(), "files", valPos) ||
             !detail::parseFileManifestArrayAt(line, valPos, msg.fileOfferFiles)) {
             return std::nullopt;
@@ -848,7 +1023,7 @@ inline std::optional<RemoteInputMessage> parseLine(const std::string& rawLine) {
 /// Bounded TCP stream line framer so partial or coalesced TCP segments are handled cleanly.
 class LineFramer {
 public:
-    static constexpr size_t kMaxLineBytes = 64 * 1024;
+    static constexpr size_t kMaxLineBytes = 512 * 1024;
 
     void feed(const char* data, size_t len, std::vector<std::string>& outLines) {
         if (!data || len == 0) return;

@@ -97,7 +97,10 @@ int runAgentLoop(DWORD sessionId, bool isConsoleMode) {
         stopEvt = CreateEventW(nullptr, TRUE, FALSE, evtName.c_str());
     }
     HANDLE reloadEvt = dh::ToastIPC::createCrossSessionEvent(dh::TrayUI::kReloadEventName);
-    HANDLE dragUploadEvt = dh::ToastIPC::createCrossSessionEvent(dh::ToastIPC::kDragUploadEventName);
+    HANDLE shelfCmdEvt = dh::ToastIPC::createCrossSessionEvent(dh::ShelfStore::kShelfCmdEventName);
+    // Pre-create Global\ notification events in SYSTEM context so non-admin TrayUI can OpenEventW them!
+    HANDLE toastEvt = dh::ToastIPC::createCrossSessionEvent(dh::ToastIPC::kToastEventName);
+    HANDLE shelfChangedEvt = dh::ToastIPC::createCrossSessionEvent(dh::ShelfStore::kShelfChangedEventName);
 
     dh::InputInjector injector(cfg, dataDir);
     injector.start();
@@ -105,7 +108,7 @@ int runAgentLoop(DWORD sessionId, bool isConsoleMode) {
     dh::NetworkClient client(cfg, injector, dataDir);
     if (!client.start()) {
         injector.stop();
-        if (dragUploadEvt) CloseHandle(dragUploadEvt);
+        if (shelfCmdEvt) CloseHandle(shelfCmdEvt);
         if (reloadEvt) CloseHandle(reloadEvt);
         if (stopEvt) CloseHandle(stopEvt);
         return 1;
@@ -118,8 +121,8 @@ int runAgentLoop(DWORD sessionId, bool isConsoleMode) {
             handles[count++] = stopEvt;
             const DWORD reloadIdx = reloadEvt ? count : 99;
             if (reloadEvt) handles[count++] = reloadEvt;
-            const DWORD dragIdx = dragUploadEvt ? count : 99;
-            if (dragUploadEvt) handles[count++] = dragUploadEvt;
+            const DWORD shelfIdx = shelfCmdEvt ? count : 99;
+            if (shelfCmdEvt) handles[count++] = shelfCmdEvt;
 
             DWORD res = WaitForMultipleObjects(count, handles, FALSE, INFINITE);
             if (res == WAIT_OBJECT_0) {
@@ -134,9 +137,9 @@ int runAgentLoop(DWORD sessionId, bool isConsoleMode) {
                     ", swapCmdCtrl=" + (updated.swapCommandAndControl ? "true" : "false") + ")");
                 injector.updateConfig(updated);
                 client.updateConfig(updated);
-            } else if (dragUploadEvt && res == WAIT_OBJECT_0 + dragIdx) {
-                if (auto req = dh::ToastIPC::consumeDragUploadRequest(dataDir)) {
-                    client.handleDragUploadRequest(*req);
+            } else if (shelfCmdEvt && res == WAIT_OBJECT_0 + shelfIdx) {
+                if (auto cmd = dh::ShelfStore::consumeCommand(dataDir)) {
+                    client.handleShelfCommand(*cmd);
                 }
             }
         }
@@ -150,7 +153,9 @@ int runAgentLoop(DWORD sessionId, bool isConsoleMode) {
     client.stop();
     injector.stop();
 
-    if (dragUploadEvt) CloseHandle(dragUploadEvt);
+    if (shelfChangedEvt) CloseHandle(shelfChangedEvt);
+    if (toastEvt) CloseHandle(toastEvt);
+    if (shelfCmdEvt) CloseHandle(shelfCmdEvt);
     if (reloadEvt) CloseHandle(reloadEvt);
     if (stopEvt) {
         CloseHandle(stopEvt);

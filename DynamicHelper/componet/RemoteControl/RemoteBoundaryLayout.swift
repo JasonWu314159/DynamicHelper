@@ -99,7 +99,7 @@ struct RemotePlacement: Codable, Equatable {
     }
 }
 
-struct RemoteBoundaryTarget: Codable, Equatable {
+struct RemoteBoundaryTarget: Codable, Hashable {
     var name: String
     var os: String
     var ip: String
@@ -111,7 +111,43 @@ struct RemoteBoundaryTarget: Codable, Equatable {
     }
 
     func matches(_ info: SocketServer.ClientInfo) -> Bool {
-        name == info.name && os == info.os && ip == info.ip
+        identifies(info) && ip == info.ip
+    }
+
+    func identifies(_ info: SocketServer.ClientInfo) -> Bool {
+        name == info.name && os == info.os
+    }
+}
+
+// The existing protocol has no stable device UUID. Use its advertised
+// name and OS, so changing IP addresses cannot bypass an explicit unpair.
+enum RemotePairingPolicy {
+    private static let key = "RemoteControl.blockedDevices"
+    private static let lock = NSLock()
+
+    private static func read() -> [RemoteBoundaryTarget] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([RemoteBoundaryTarget].self, from: data)) ?? []
+    }
+
+    static func blockedDevices() -> [RemoteBoundaryTarget] {
+        lock.lock()
+        defer { lock.unlock() }
+        return read()
+    }
+
+    static func isBlocked(name: String, os: String) -> Bool {
+        blockedDevices().contains { $0.name == name && $0.os == os }
+    }
+
+    static func setBlocked(_ blocked: Bool, target: RemoteBoundaryTarget) {
+        lock.lock()
+        defer { lock.unlock() }
+        var devices = read().filter { $0.name != target.name || $0.os != target.os }
+        if blocked { devices.append(target) }
+        if let data = try? JSONEncoder().encode(devices) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
     }
 }
 
@@ -172,7 +208,12 @@ final class RemoteBoundaryController: ObservableObject {
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.storageKey),
            let saved = try? JSONDecoder().decode(RemoteBoundaryConfiguration.self, from: data) {
-            configuration = saved
+            var restored = saved
+            if let target = restored.target, RemotePairingPolicy.isBlocked(name: target.name, os: target.os) {
+                restored.target = nil
+                restored.enabled = false
+            }
+            configuration = restored
         } else {
             configuration = RemoteBoundaryConfiguration()
         }
@@ -295,7 +336,7 @@ final class RemoteBoundaryController: ObservableObject {
                 self?.handleLocalMotion(event)
                 // The event which initiates a handoff is already in the local
                 // AppKit pipeline, so the newly installed Quartz tap cannot consume it.
-                return RemoteInputInterceptor.shared.isControling ? nil : event
+                return (RemoteInputInterceptor.shared.isControling || RemoteInputInterceptor.shared.isAcquiringInput) ? nil : event
             }
         }
     }
@@ -322,7 +363,7 @@ final class RemoteBoundaryController: ObservableObject {
     private func handleLocalMotion(_ event: NSEvent) {
         let interceptor = RemoteInputInterceptor.shared
         let now = ProcessInfo.processInfo.systemUptime
-        guard configuration.enabled, !isConfiguring, !interceptor.isControling,
+        guard configuration.enabled, !isConfiguring, !interceptor.isControling, !interceptor.isAcquiringInput,
               now >= cooldownUntil, NSEvent.pressedMouseButtons == 0,
               event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
               let target = configuration.target, let screen = hostScreen,

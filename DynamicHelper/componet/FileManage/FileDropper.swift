@@ -207,6 +207,7 @@ struct FileInfoView: View  {
                 let targetURL = file.storageURL
                 let targetFile = file
                 storedFiles.Files.removeAll { $0 == targetFile }
+                RemoteFileTransfer.shared.notifyShelfRemove(fileName: targetFile.fileName)
                 DispatchQueue.global(qos: .utility).async {
                     try? FileManager.default.removeItem(at: targetURL)
                 }
@@ -225,6 +226,7 @@ struct FileInfoView: View  {
 extension AppDelegate{
     func DeleteAllCopyFile() {
         fileStorage.Files.removeAll()
+        RemoteFileTransfer.shared.notifyShelfClear()
         let folder = FileStorage.storageFolder
         if FileManager.default.fileExists(atPath: folder.path) {
             try? FileManager.default.removeItem(at: folder)

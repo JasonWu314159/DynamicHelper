@@ -27,6 +27,7 @@
 #include "LanHelper.h"
 #include "Logger.h"
 #include "Protocol.h"
+#include "ShelfStore.h"
 #include "ToastIPC.h"
 
 namespace dh {
@@ -36,6 +37,7 @@ public:
     NetworkClient(const AppConfig& config, InputInjector& injector, const std::string& stateDir)
         : config_(config), injector_(injector), stateDir_(stateDir), fileTransfer_(stateDir) {
         loadLastMacIP();
+        ShelfStore::loadSnapshot(stateDir_, shelfFiles_, shelfClips_);
     }
 
     ~NetworkClient() { stop(); }
@@ -70,13 +72,26 @@ public:
         }
         wsaInitialized_ = true;
 
-        fileTransfer_.setDownloadCompleteCallback([this](const std::vector<std::wstring>& paths, DWORD clipSeq) {
-            injector_.enqueueCompletedDownload(paths, clipSeq);
+        fileTransfer_.setDownloadCompleteCallback([this](const std::string& target,
+                                                         const std::vector<std::wstring>& paths,
+                                                         DWORD clipSeq) {
+            if (target == "shelf") {
+                addShelfFilesFromRemote(paths);
+            } else {
+                injector_.enqueueCompletedDownload(paths, clipSeq);
+            }
         });
         fileTransfer_.start();
 
         injector_.setClipboardOutCallback([this](const std::string& text) {
+            addClipboardHistoryEntry(text);
             sendRawToMac(protocol::makeClipboardMessage(text));
+        });
+        injector_.setClipboardInCallback([this](const std::string& text) {
+            addClipboardHistoryEntry(text);
+        });
+        injector_.setClipboardHistoryCallback([this](const std::vector<std::string>& items) {
+            replaceClipboardHistory(items);
         });
         injector_.setClipboardFilesOutCallback([this](const std::vector<ValidatedLocalFile>& files) {
             fileTransfer_.enqueueUpload("clipboard", files);
@@ -84,7 +99,7 @@ public:
         injector_.setEdgeReturnCallback([this](ScreenEdge edge, double pos) {
             sendRawToMac(protocol::makeEdgeReturnMessage(edge, pos));
         });
-        injector_.setFileSessionCallback([this](const std::string& token) {
+        injector_.setFileSessionCallback([this](const std::string& token, int version) {
             std::string macIP;
             std::string boundIP;
             {
@@ -93,7 +108,7 @@ public:
                 boundIP = lastBoundLocalIP_;
             }
             const AppConfig cfg = currentConfig();
-            fileTransfer_.setActiveSession(macIP, cfg.tcpControlPort, boundIP, cfg.preferPhysicalLan, token);
+            fileTransfer_.setActiveSession(macIP, cfg.tcpControlPort, boundIP, cfg.preferPhysicalLan, token, version);
             {
                 std::lock_guard<std::mutex> lock(targetMutex_);
                 statusFileSessionActive_ = fileTransfer_.hasActiveSession();
@@ -101,17 +116,24 @@ public:
             writeStatusSnapshot();
         });
         injector_.setFileSessionClearCallback([this]() {
-            fileTransfer_.clearActiveSession();
+            fileTransfer_.clearActiveSession(false);
             {
                 std::lock_guard<std::mutex> lock(targetMutex_);
-                statusFileSessionActive_ = false;
+                statusFileSessionActive_ = fileTransfer_.hasActiveSession();
             }
             writeStatusSnapshot();
         });
         injector_.setFileOfferCallback([this](const std::string& offerId,
+                                               const std::string& target,
                                                const std::vector<FileManifestEntry>& files,
                                                DWORD clipSeq) {
-            fileTransfer_.enqueueDownloadOffer(offerId, files, clipSeq);
+            fileTransfer_.enqueueDownloadOffer(offerId, target, files, clipSeq);
+        });
+        injector_.setShelfRemoveCallback([this](const std::string& fileName) {
+            removeShelfFileLocal(fileName, false);
+        });
+        injector_.setShelfClearCallback([this]() {
+            clearShelfLocal(false);
         });
         injector_.setControlStateCallback([this](bool controlling, bool edgeEnabled, ScreenEdge returnEdge,
                                                  double minPos, double maxPos) {
@@ -133,23 +155,38 @@ public:
         return true;
     }
 
-    void handleDragUploadRequest(const DragUploadRequest& req) {
-        if (!fileTransfer_.hasActiveSession()) {
-            ToastIPC::publishToast(stateDir_, ToastTone::Warning,
-                                   "尚未進入遠端控制工作階段", "請先從 Mac 開始控制再拖放檔案", 3500);
-            return;
-        }
-        auto validated = ClipboardSync::validateLocalUploadFiles(req.paths);
-        if (!validated.has_value()) {
-            ToastIPC::publishToast(stateDir_, ToastTone::Warning,
-                                   "無法傳輸所選檔案", "僅支援 64 個以內的一般檔案（總計 ≤ 2 GiB）", 3800);
-            return;
-        }
-        if (req.edge != ScreenEdge::None) {
-            // Genuine edge-drag handoff: open fileChannel(action="drag") WITHOUT sending edgeReturn!
-            fileTransfer_.enqueueUpload("drag", *validated, req.edge, req.pos);
-        } else {
-            fileTransfer_.enqueueUpload("clipboard", *validated);
+    void handleShelfCommand(const ShelfCommand& cmd) {
+        switch (cmd.kind) {
+            case ShelfCommand::Kind::UploadFiles: {
+                auto batch = ClipboardSync::validateLocalUploadBatch(cmd.paths);
+                if (!batch.has_value()) {
+                    ToastIPC::publishToast(stateDir_, ToastTone::Warning,
+                                           "無法加入檔案區", "支援一般檔案與資料夾（≤ 1024 檔 / 2 GiB，不含捷徑）", 3800);
+                    return;
+                }
+                addShelfFilesLocal(batch->topLevelRoots);
+                if (fileTransfer_.hasActiveSession()) {
+                    fileTransfer_.enqueueUpload("shelf", batch->entries);
+                } else {
+                    ToastIPC::publishToast(stateDir_, ToastTone::Info,
+                                           "已加入 Windows 檔案區", "連線至 Mac 後可同步至動態島", 3200);
+                }
+                break;
+            }
+            case ShelfCommand::Kind::RemoveFile:
+                removeShelfFileLocal(cmd.fileName, true);
+                break;
+            case ShelfCommand::Kind::ClearShelf:
+                clearShelfLocal(true);
+                break;
+            case ShelfCommand::Kind::ClearClipboard: {
+                std::lock_guard<std::mutex> lock(shelfMutex_);
+                shelfClips_.clear();
+                ShelfStore::saveSnapshot(stateDir_, shelfFiles_, shelfClips_);
+                break;
+            }
+            default:
+                break;
         }
     }
 
@@ -169,11 +206,15 @@ public:
         fileTransfer_.stop();
 
         injector_.setClipboardOutCallback(nullptr);
+        injector_.setClipboardInCallback(nullptr);
+        injector_.setClipboardHistoryCallback(nullptr);
         injector_.setClipboardFilesOutCallback(nullptr);
         injector_.setEdgeReturnCallback(nullptr);
         injector_.setFileSessionCallback(nullptr);
         injector_.setFileSessionClearCallback(nullptr);
         injector_.setFileOfferCallback(nullptr);
+        injector_.setShelfRemoveCallback(nullptr);
+        injector_.setShelfClearCallback(nullptr);
         injector_.setControlStateCallback(nullptr);
         injector_.setConnected(false);
         writeStatusSnapshot();
@@ -648,7 +689,7 @@ private:
     }
 
     void cleanupTcpSession(SOCKET sock) {
-        fileTransfer_.clearActiveSession();
+        fileTransfer_.clearActiveSession(true);
         tcpConnected_.store(false, std::memory_order_relaxed);
         injector_.setConnected(false);
         {
@@ -698,11 +739,147 @@ private:
         return true;
     }
 
+    static uint64_t calculatePathTotalSize(const std::filesystem::path& p) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(p, ec)) {
+            uint64_t sz = std::filesystem::file_size(p, ec);
+            return ec ? 0 : sz;
+        }
+        uint64_t total = 0;
+        for (auto it = std::filesystem::recursive_directory_iterator(p, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (it->is_regular_file(ec) && !ec) {
+                uint64_t sz = it->file_size(ec);
+                if (!ec) total += sz;
+            }
+        }
+        return total;
+    }
+
+    void addShelfFilesFromRemote(const std::vector<std::wstring>& paths) {
+        if (paths.empty()) return;
+        std::string firstName;
+        {
+            std::lock_guard<std::mutex> lock(shelfMutex_);
+            for (const auto& p : paths) {
+                std::error_code ec;
+                const bool isDir = std::filesystem::is_directory(p, ec);
+                const uint64_t sz = calculatePathTotalSize(p);
+                std::string name = wideToUtf8(std::filesystem::path(p).filename().wstring());
+                if (firstName.empty()) firstName = name;
+                // Deduplicate by top-level name (case-insensitive)
+                std::string lower = protocol::toAsciiLower(name);
+                shelfFiles_.erase(
+                    std::remove_if(shelfFiles_.begin(), shelfFiles_.end(),
+                                   [&](const ShelfFileItem& it) { return protocol::toAsciiLower(it.name) == lower; }),
+                    shelfFiles_.end());
+                shelfFiles_.insert(shelfFiles_.begin(), ShelfFileItem{ name, p, sz, "Mac", isDir });
+            }
+            if (shelfFiles_.size() > 64) {
+                shelfFiles_.resize(64);
+            }
+            ShelfStore::saveSnapshot(stateDir_, shelfFiles_, shelfClips_);
+        }
+        const std::string sub = (paths.size() == 1)
+            ? (firstName + " · 點擊上方膠囊可拖出")
+            : (firstName + " 等 " + std::to_string(paths.size()) + " 項 · 點擊上方膠囊可拖出");
+        ToastIPC::publishToast(stateDir_, ToastTone::Success,
+                               "已從 Mac 動態島同步 " + std::to_string(paths.size()) + " 個項目",
+                               sub, 4000);
+    }
+
+    void addShelfFilesLocal(const std::vector<ValidatedLocalFile>& roots) {
+        std::lock_guard<std::mutex> lock(shelfMutex_);
+        for (const auto& f : roots) {
+            std::string lower = protocol::toAsciiLower(f.relPathUtf8);
+            shelfFiles_.erase(
+                std::remove_if(shelfFiles_.begin(), shelfFiles_.end(),
+                               [&](const ShelfFileItem& it) { return protocol::toAsciiLower(it.name) == lower; }),
+                shelfFiles_.end());
+            shelfFiles_.insert(shelfFiles_.begin(), ShelfFileItem{ f.relPathUtf8, f.fullPath, f.size, "Windows", f.isDir });
+        }
+        if (shelfFiles_.size() > 64) {
+            shelfFiles_.resize(64);
+        }
+        ShelfStore::saveSnapshot(stateDir_, shelfFiles_, shelfClips_);
+    }
+
+    void removeShelfFileLocal(const std::string& fileName, bool notifyMac) {
+        if (fileName.empty()) return;
+        std::string lower = protocol::toAsciiLower(fileName);
+        std::filesystem::path shelfRoot = stateDir_.empty()
+            ? std::filesystem::path("ShelfFiles")
+            : (std::filesystem::path(stateDir_) / "ShelfFiles");
+        {
+            std::lock_guard<std::mutex> lock(shelfMutex_);
+            for (const auto& it : shelfFiles_) {
+                if (protocol::toAsciiLower(it.name) == lower) {
+                    std::error_code ec;
+                    auto p = std::filesystem::path(it.localPath);
+                    if (p.wstring().find(shelfRoot.wstring()) == 0) {
+                        std::filesystem::remove_all(p, ec);
+                    }
+                }
+            }
+            shelfFiles_.erase(
+                std::remove_if(shelfFiles_.begin(), shelfFiles_.end(),
+                               [&](const ShelfFileItem& it) { return protocol::toAsciiLower(it.name) == lower; }),
+                shelfFiles_.end());
+            ShelfStore::saveSnapshot(stateDir_, shelfFiles_, shelfClips_);
+        }
+        if (notifyMac && tcpConnected_.load(std::memory_order_relaxed)) {
+            sendRawToMac(protocol::makeShelfRemoveMessage(fileName));
+        }
+    }
+
+    void clearShelfLocal(bool notifyMac) {
+        std::filesystem::path shelfRoot = stateDir_.empty()
+            ? std::filesystem::path("ShelfFiles")
+            : (std::filesystem::path(stateDir_) / "ShelfFiles");
+        {
+            std::lock_guard<std::mutex> lock(shelfMutex_);
+            shelfFiles_.clear();
+            std::error_code ec;
+            std::filesystem::remove_all(shelfRoot, ec);
+            ShelfStore::saveSnapshot(stateDir_, shelfFiles_, shelfClips_);
+        }
+        if (notifyMac && tcpConnected_.load(std::memory_order_relaxed)) {
+            sendRawToMac(protocol::makeShelfClearMessage());
+        }
+    }
+
+    void addClipboardHistoryEntry(const std::string& text) {
+        if (text.empty()) return;
+        std::lock_guard<std::mutex> lock(shelfMutex_);
+        shelfClips_.erase(std::remove(shelfClips_.begin(), shelfClips_.end(), text), shelfClips_.end());
+        shelfClips_.insert(shelfClips_.begin(), text);
+        if (shelfClips_.size() > ShelfStore::kMaxClipboardHistory) {
+            shelfClips_.resize(ShelfStore::kMaxClipboardHistory);
+        }
+        ShelfStore::saveSnapshot(stateDir_, shelfFiles_, shelfClips_);
+    }
+
+    void replaceClipboardHistory(const std::vector<std::string>& items) {
+        std::lock_guard<std::mutex> lock(shelfMutex_);
+        shelfClips_.clear();
+        for (const auto& s : items) {
+            if (!s.empty() && shelfClips_.size() < ShelfStore::kMaxClipboardHistory) {
+                shelfClips_.push_back(s);
+            }
+        }
+        ShelfStore::saveSnapshot(stateDir_, shelfFiles_, shelfClips_);
+    }
+
     std::mutex cfgMutex_;
     AppConfig config_;
     InputInjector& injector_;
     std::string stateDir_;
     FileTransferClient fileTransfer_;
+
+    std::mutex shelfMutex_;
+    std::vector<ShelfFileItem> shelfFiles_;
+    std::vector<std::string> shelfClips_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> tcpConnected_{false};

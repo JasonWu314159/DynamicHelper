@@ -31,14 +31,14 @@ class RemoteInputInterceptor {
     private var hiddenCursorDisplay: CGDirectDisplayID?
     private var mouseDisassociated = false
     private var localCursorOrigin: CGPoint?
-    private var localCursorAnchor: CGPoint?
-    private var lastCursorCorrection: TimeInterval = 0
-    private var cursorDriftLogged = false
+    private var activationTimer: Timer?
+    private var previousForegroundApp: NSRunningApplication?
+    private var activationCompletion: ((Bool) -> Void)?
     private var pressedModifiers: Set<UInt16> = []
     private var exitWatchdog: Timer?
     private var exitRequested = false
     private var isStarting = false
-    fileprivate var isAcquiringInput: Bool { isStarting && eventTap != nil }
+    var isAcquiringInput: Bool { isStarting }
     private var toggleShortcutArmed = false
     // TCP and UDP are independently ordered. Keep initial input behind the
     // TCP enter/boundary commands during the Windows entry cooldown.
@@ -53,7 +53,7 @@ class RemoteInputInterceptor {
     
     
     func setClientInfo(_ clientInfo: SocketServer.ClientInfo?) {
-        guard !isControling else { return }
+        guard !isControling, !isStarting else { return }
         self.clientInfo = clientInfo ?? self.clientInfo
     }
 
@@ -66,12 +66,10 @@ class RemoteInputInterceptor {
         return false
     }
 
-    func startContorl(edgeEntry: RemoteBoundaryEntry? = nil) -> Bool{
+    func startContorl(edgeEntry: RemoteBoundaryEntry? = nil, onActivated: ((Bool) -> Void)? = nil) -> Bool {
         guard !isControling, !isStarting, eventTap == nil else {
             return failStart("已有遠端控制工作階段。")
         }
-        isStarting = true
-        defer { isStarting = false }
         guard let ConnectSocket = self.ConnectSocket else {
             return failStart("尚未建立連線。")
         }
@@ -85,7 +83,8 @@ class RemoteInputInterceptor {
             candidate = clients.first(where: { $0.connectionID == clientInfo.connectionID })
                 ?? clients.first(where: { $0.ip == clientInfo.ip && $0.name == clientInfo.name && $0.os == clientInfo.os })
         }
-        guard let info = candidate, ConnectSocket.isAlive(info: info) else {
+        guard let info = candidate, !RemotePairingPolicy.isBlocked(name: info.name, os: info.os),
+              ConnectSocket.isAlive(info: info) else {
             return failStart("目標電腦已離線，請重新連線。")
         }
         // Input Monitoring alone only permits observation, not consuming taps.
@@ -95,7 +94,52 @@ class RemoteInputInterceptor {
             return failStart("缺少全域輸入控制（PostEvent）權限，請檢查「\(RemoteControlPermissions.controlPermissionName)」。")
         }
         clientInfo = info
+        lastStartError = nil
 
+        isStarting = true
+        exitRequested = false
+        rememberCurrentInputSource()
+        localCursorOrigin = edgeEntry?.quartzPoint ?? Self.localCursorPosition()
+        cancelReconnect()
+        stopFindingComputers()
+        if NSApp.isActive {
+            return finishStart(info: info, socket: ConnectSocket, edgeEntry: edgeEntry)
+        }
+        // Cursor disassociation is only reliable when this app owns focus.
+        // Wait for activation without blocking AppKit's main run loop.
+        previousForegroundApp = NSWorkspace.shared.frontmostApplication
+        activationCompletion = onActivated
+        NSApp.activate(ignoringOtherApps: true)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.75
+        let timer = Timer(timeInterval: 0.01, repeats: true) { [weak self] timer in
+            guard let self, self.isStarting else { timer.invalidate(); return }
+            if NSApp.isActive {
+                timer.invalidate()
+                self.activationTimer = nil
+                let completion = self.activationCompletion
+                self.activationCompletion = nil
+                let success = self.finishStart(info: info, socket: ConnectSocket, edgeEntry: edgeEntry)
+                completion?(success)
+            } else if ProcessInfo.processInfo.systemUptime >= deadline {
+                _ = self.failStart("無法取得前景焦點，已取消遠端控制。")
+                self.stopControl()
+            }
+        }
+        activationTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        return true
+    }
+
+    private func finishStart(info: SocketServer.ClientInfo, socket ConnectSocket: SocketServer,
+                             edgeEntry: RemoteBoundaryEntry?) -> Bool {
+        defer { isStarting = false }
+        guard isStarting, !exitRequested, NSApp.isActive,
+              !RemotePairingPolicy.isBlocked(name: info.name, os: info.os),
+              ConnectSocket.isAlive(info: info) else {
+            stopControl()
+            return failStart("未取得前景焦點或目標已離線。")
+        }
+        let permissions = RemoteControlPermissions.current()
         let eventTypes: [CGEventType] = [
             .keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .leftMouseUp,
@@ -109,9 +153,9 @@ class RemoteInputInterceptor {
 
         // Acquire the complete local filter before sending the remote handoff.
         guard installInputTap(mask: mask, permissions: permissions) else {
+            stopControl()
             return failStart("無法完整攔截本機鍵盤與滑鼠（PostEvent：\(permissions.canPost)，ListenEvent：\(permissions.canListen)）。請確認完整輸入權限並重新啟動 App。")
         }
-        rememberCurrentInputSource()
         _ = SwitchToABC()
         pressedModifiers.removeAll()
         let associateResult = CGAssociateMouseAndMouseCursorPosition(0)
@@ -120,7 +164,7 @@ class RemoteInputInterceptor {
             return failStart("無法分離本機游標（CGError \(associateResult.rawValue)）。")
         }
         mouseDisassociated = true
-        let origin = Self.localCursorPosition()
+        let origin = localCursorOrigin ?? Self.localCursorPosition()
         let display = edgeEntry?.displayID ?? NSScreen.screens.first(where: {
             $0.frame.contains(NSEvent.mouseLocation)
         }).flatMap(RemoteBoundaryController.displayID(for:)) ?? CGMainDisplayID()
@@ -140,11 +184,8 @@ class RemoteInputInterceptor {
             stopControl()
             return failStart("無法固定本機游標位置，未切換至 Windows。")
         }
-        localCursorAnchor = anchor
-        lastCursorCorrection = ProcessInfo.processInfo.systemUptime
-        cursorDriftLogged = false
 
-        guard let tap = eventTap, CGEvent.tapIsEnabled(tap: tap) else {
+        guard NSApp.isActive, !exitRequested, let tap = eventTap, CGEvent.tapIsEnabled(tap: tap) else {
             stopControl()
             return failStart("本機輸入攔截未能啟用，未切換至 Windows。")
         }
@@ -193,31 +234,6 @@ class RemoteInputInterceptor {
         let insetY = min(48, bounds.height / 2)
         return CGPoint(x: max(bounds.minX + insetX, min(bounds.maxX - insetX, point.x)),
                        y: max(bounds.minY + insetY, min(bounds.maxY - insetY, point.y)))
-    }
-
-    /// Cursor disassociation is documented for foreground apps. When running
-    /// as a background helper, the absolute cursor may drift even though the
-    /// event filter consumes input. Reassert the lock only when necessary.
-    private func checkLocalCursorLock() {
-        guard isControling, !exitRequested, let anchor = localCursorAnchor else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastCursorCorrection >= 0.1 else { return }
-        let point = Self.localCursorPosition()
-        guard hypot(point.x - anchor.x, point.y - anchor.y) > 2 else { return }
-        lastCursorCorrection = now
-        if !cursorDriftLogged {
-            print("遠端控制：偵測到本機游標漂移，重新固定游標（App active=\(NSApp.isActive)）")
-            cursorDriftLogged = true
-        }
-        // Warp does not post a mouse input event. Correct outside the event
-        // callback so raw relative movement remains available to Windows.
-        let association = CGAssociateMouseAndMouseCursorPosition(0)
-        let warp = CGWarpMouseCursorPosition(anchor)
-        guard association == .success, warp == .success else {
-            print("遠端控制：無法維持本機游標鎖定（\(association.rawValue), \(warp.rawValue)）")
-            requestEmergencyExit()
-            return
-        }
     }
 
     /// Quartz may silently clear event bits for which access is unavailable.
@@ -323,7 +339,7 @@ class RemoteInputInterceptor {
     }
 
     fileprivate func requestEmergencyExit() {
-        guard isControling, !exitRequested else { return }
+        guard (isControling || isAcquiringInput), !exitRequested else { return }
         exitRequested = true
         // Do not invalidate a Mach port from inside its own callback.
         DispatchQueue.main.async { [weak self] in
@@ -357,7 +373,9 @@ class RemoteInputInterceptor {
                 self.requestEmergencyExit()
                 return
             }
-            self.checkLocalCursorLock()
+            // If focus is taken away (e.g. a system dialog), release input
+            // instead of repeatedly taking focus back from the user.
+            if !NSApp.isActive { self.requestEmergencyExit() }
         }
         exitWatchdog = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -365,6 +383,7 @@ class RemoteInputInterceptor {
 
     func HandleInputEvent(_ event: CGEvent) {
         guard isControling, !exitRequested, !isSelfGenerated(event) else { return }
+        guard NSApp.isActive else { requestEmergencyExit(); return }
         guard let ConnectSocket = self.ConnectSocket else {
             showDisconnectedAlertAndStop()
             return
@@ -446,7 +465,12 @@ class RemoteInputInterceptor {
     }
 
     func stopControl() {
-        guard isControling || eventTap != nil || hiddenCursorDisplay != nil || mouseDisassociated else { return }
+        guard isControling || isStarting || eventTap != nil || hiddenCursorDisplay != nil || mouseDisassociated else { return }
+        let completion = activationCompletion
+        activationCompletion = nil
+        activationTimer?.invalidate()
+        activationTimer = nil
+        isStarting = false
         let wasControlling = isControling
         if wasControlling { RemoteFileTransfer.shared.end(peer: clientInfo) }
         isControling = false
@@ -472,8 +496,7 @@ class RemoteInputInterceptor {
             }
             IslandTypeManager.shared.OutsideChangeIslandType(to: lastTimeIslandType)
         }
-        let originalCursor = localCursorOrigin
-        localCursorAnchor = nil
+        let originalCursor = mouseDisassociated ? localCursorOrigin : nil
         localCursorOrigin = nil
         if mouseDisassociated {
             CGAssociateMouseAndMouseCursorPosition(1)
@@ -487,6 +510,38 @@ class RemoteInputInterceptor {
             hiddenCursorDisplay = nil
         }
         SwitchToCurrent()
+        let previous = previousForegroundApp
+        previousForegroundApp = nil
+        if NSApp.isActive, let previous, !previous.isTerminated,
+           previous.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            if #available(macOS 14.0, *) { NSApp.yieldActivation(to: previous) }
+            previous.activate(options: [])
+        }
+        completion?(false)
+    }
+
+    /// Remove the saved arrangement and reject new handshakes until the
+    /// user explicitly allows the device again.
+    func unpair(_ target: RemoteBoundaryTarget) {
+        RemotePairingPolicy.setBlocked(true, target: target)
+        cancelReconnect()
+        stopFindingComputers()
+        if target.identifies(clientInfo) {
+            stopControl()
+            clientInfo = SocketServer.ClientInfo(ip: "127.0.0.1", port: 8888, fd: 0)
+        }
+        let boundary = RemoteBoundaryController.shared
+        if let saved = boundary.configuration.target, saved.name == target.name, saved.os == target.os {
+            var config = boundary.configuration
+            config.enabled = false
+            config.target = nil
+            boundary.apply(config)
+        }
+        if let socket = ConnectSocket {
+            for client in socket.getConnectedClients().values where target.identifies(client) {
+                socket.disconnect(client)
+            }
+        }
     }
 
     private func cancelReconnect() {
@@ -499,22 +554,39 @@ class RemoteInputInterceptor {
     private func createSocketIfNeeded() {
         guard ConnectSocket == nil else { return }
         let socket = SocketServer()
+        socket.onConnect = { [weak socket] info in
+            guard let socket else { return }
+            RemoteFileTransfer.shared.attachPeer(info, socket: socket)
+        }
         socket.onDisconnect = { [weak self] info in
-            guard let self, self.isControling, self.clientInfo.connectionID == info.connectionID else { return }
-            self.showDisconnectedAlertAndStop()
+            RemoteFileTransfer.shared.detachPeer(info)
+            guard let self, (self.isControling || self.isAcquiringInput),
+                  self.clientInfo.connectionID == info.connectionID else { return }
+            if self.isControling { self.showDisconnectedAlertAndStop() }
+            else {
+                _ = self.failStart("目標電腦已離線。")
+                self.stopControl()
+            }
         }
         socket.onClipboard = { [weak self] info, text in
-            // A retained idle connection must not overwrite the Mac clipboard
-            // when the user has switched back to local work.
-            guard let self, self.isControling, self.clientInfo.connectionID == info.connectionID else { return }
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
+            guard let self else { return }
+            let isActiveControl = self.isControling && self.clientInfo.connectionID == info.connectionID
+            guard isActiveControl || info.supportsShelfSync else { return }
+            ClipboardManager.shared.recordReceivedText(
+                text,
+                sourceName: info.name + " (Windows)",
+                updatePasteboard: isActiveControl || info.supportsShelfSync)
         }
         socket.onEdgeReturn = { [weak self] info, edge, pos in
             guard let self, self.isControling, info.supportsEdgeReturn,
                   self.clientInfo.connectionID == info.connectionID else { return }
             RemoteBoundaryController.shared.handleRemoteEdgeReturn(edge: edge, pos: pos)
+        }
+        socket.onShelfRemove = { _, fileName in
+            fileStorage.removeRemoteSyncedFile(named: fileName)
+        }
+        socket.onShelfClear = { _ in
+            fileStorage.clearRemoteSyncedFiles()
         }
         ConnectSocket = socket
     }
@@ -556,7 +628,7 @@ class RemoteInputInterceptor {
 
     func ReconnectToLastComputer(DetectionTime: Double = 1, DetectionInterval: Double = 0.1,
                                  onFailure: (() -> Void)? = nil) {
-        guard !isControling else { return }
+        guard !isControling, !isStarting else { return }
         cancelReconnect()
         if startContorl() { return }
         guard CGPreflightPostEventAccess() else {
@@ -570,7 +642,7 @@ class RemoteInputInterceptor {
         let stopWork = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.cancelReconnect()
-            if !self.isControling && !self.startContorl() { onFailure?() }
+            if !self.isControling && !self.isStarting && !self.startContorl() { onFailure?() }
         }
         stopReconnectWorkItem = stopWork
         DispatchQueue.main.asyncAfter(deadline: .now() + DetectionTime, execute: stopWork)
@@ -648,7 +720,7 @@ func eventTapCallback(
         interceptor.handleTapDisabled()
         return Unmanaged.passUnretained(event)
     }
-    if interceptor.isControling, interceptor.isExitShortcut(type: type, event: event) {
+    if (interceptor.isControling || interceptor.isAcquiringInput), interceptor.isExitShortcut(type: type, event: event) {
         interceptor.requestEmergencyExit()
         return nil
     }
@@ -708,7 +780,7 @@ extension AppDelegate{
             modifiers: UInt32(cmdKey | optionKey | controlKey)
         ) { [weak self] in
             let interceptor = RemoteInputInterceptor.shared
-            if interceptor.isControling {
+            if interceptor.isControling || interceptor.isAcquiringInput {
                 interceptor.stopControl()
                 return
             }

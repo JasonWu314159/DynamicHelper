@@ -12,7 +12,7 @@ struct RemoteControlHint:View{
     
     var body: some View {
         HStack{
-            Text("按⌥+⌘+⎋結束").foregroundStyle(.white)
+            Text("按⌃⌥⌘+U結束").foregroundStyle(.white)
             Spacer()
             Text("遠端遙控中").foregroundStyle(.white)
             ZStack {
@@ -48,6 +48,8 @@ struct RemoteControlChooseView: View {
     @State private var permissions = RemoteControlPermissions.current()
     @State private var showPermissions = false
     @State private var showFileTransfers = false
+    @State private var blockedDevices = RemotePairingPolicy.blockedDevices()
+    @State private var awaitingActivation = false
 
     private var selectedClient: SocketServer.ClientInfo? {
         clients.first { draft.target?.matches($0) == true }
@@ -144,7 +146,7 @@ struct RemoteControlChooseView: View {
                         .disabled(draft.target == nil)
                     Button("立即控制") { connectNow() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(selectedClient == nil)
+                        .disabled(selectedClient == nil || awaitingActivation)
                 }
             }
             .padding(20)
@@ -253,6 +255,35 @@ struct RemoteControlChooseView: View {
                 }
             }
             Spacer(minLength: 0)
+            Button(role: .destructive) {
+                if let target = draft.target {
+                    RemoteInputInterceptor.shared.unpair(target)
+                    draft = boundary.configuration
+                    error = nil
+                    refreshClients()
+                }
+            } label: {
+                Label("解除配對", systemImage: "link.badge.minus")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderless)
+            .disabled(draft.target == nil)
+            .help("斷開連線並封鎖此電腦的自動重連")
+            if !blockedDevices.isEmpty {
+                Menu {
+                    ForEach(blockedDevices, id: \.self) { target in
+                        Button(target.name) {
+                            RemotePairingPolicy.setBlocked(false, target: target)
+                            refreshClients()
+                            startDiscovery()
+                        }
+                    }
+                } label: {
+                    Label("允許重新配對 (\(blockedDevices.count))", systemImage: "link")
+                }
+                .menuStyle(.borderlessButton)
+                .help("選擇要重新允許連線的電腦")
+            }
             Divider()
             localNetworkInfo
         }
@@ -342,7 +373,9 @@ struct RemoteControlChooseView: View {
             lanInterfaces = interfaces
             copiedLANAddress = nil
         }
+        blockedDevices = RemotePairingPolicy.blockedDevices()
         clients = (RemoteInputInterceptor.shared.ConnectSocket?.getConnectedClients().values.map { $0 } ?? [])
+            .filter { !RemotePairingPolicy.isBlocked(name: $0.name, os: $0.os) }
             .sorted { ($0.name, $0.ip) < ($1.name, $1.ip) }
         if draft.target == nil, clients.count == 1, let client = clients.first {
             draft.target = RemoteBoundaryTarget(client)
@@ -369,14 +402,23 @@ struct RemoteControlChooseView: View {
     }
 
     private func connectNow() {
-        guard let client = selectedClient else { return }
+        guard !awaitingActivation, let client = selectedClient else { return }
         applyConfiguration(close: false)
         RemoteInputInterceptor.shared.setClientInfo(client)
         permissions = RemoteControlPermissions.current()
-        if RemoteInputInterceptor.shared.startContorl() {
+        let interceptor = RemoteInputInterceptor.shared
+        awaitingActivation = true
+        let accepted = interceptor.startContorl(onActivated: { success in
+            awaitingActivation = false
+            if success { appDelegate.closeRemoteControlChooseWindow() }
+            else { error = interceptor.lastStartError ?? "遠端控制已取消。" }
+        })
+        if interceptor.isControling {
+            awaitingActivation = false
             appDelegate.closeRemoteControlChooseWindow()
-        } else {
-            error = RemoteInputInterceptor.shared.lastStartError ?? "無法接管電腦。"
+        } else if !accepted {
+            awaitingActivation = false
+            error = interceptor.lastStartError ?? "無法接管電腦。"
             if !permissions.canPost { showPermissions = true }
         }
     }

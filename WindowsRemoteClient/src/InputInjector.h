@@ -36,11 +36,15 @@ namespace dh {
 class InputInjector {
 public:
     using ClipboardOutCallback = std::function<void(const std::string&)>;
+    using ClipboardInCallback = std::function<void(const std::string&)>;
+    using ClipboardHistoryCallback = std::function<void(const std::vector<std::string>&)>;
     using ClipboardFilesOutCallback = std::function<void(const std::vector<ValidatedLocalFile>&)>;
     using EdgeReturnCallback = std::function<void(ScreenEdge, double)>;
-    using FileSessionCallback = std::function<void(const std::string&)>;
+    using FileSessionCallback = std::function<void(const std::string&, int)>;
     using FileSessionClearCallback = std::function<void()>;
-    using FileOfferCallback = std::function<void(const std::string&, const std::vector<FileManifestEntry>&, DWORD)>;
+    using FileOfferCallback = std::function<void(const std::string&, const std::string&, const std::vector<FileManifestEntry>&, DWORD)>;
+    using ShelfRemoveCallback = std::function<void(const std::string&)>;
+    using ShelfClearCallback = std::function<void()>;
     using ControlStateCallback = std::function<void(bool, bool, ScreenEdge, double, double)>;
 
     explicit InputInjector(const AppConfig& config, std::string stateDir = "")
@@ -54,6 +58,16 @@ public:
     void setClipboardOutCallback(ClipboardOutCallback cb) {
         std::lock_guard<std::mutex> lock(cbMutex_);
         clipboardOutCb_ = std::move(cb);
+    }
+
+    void setClipboardInCallback(ClipboardInCallback cb) {
+        std::lock_guard<std::mutex> lock(cbMutex_);
+        clipboardInCb_ = std::move(cb);
+    }
+
+    void setClipboardHistoryCallback(ClipboardHistoryCallback cb) {
+        std::lock_guard<std::mutex> lock(cbMutex_);
+        clipboardHistoryCb_ = std::move(cb);
     }
 
     void setClipboardFilesOutCallback(ClipboardFilesOutCallback cb) {
@@ -79,6 +93,16 @@ public:
     void setFileOfferCallback(FileOfferCallback cb) {
         std::lock_guard<std::mutex> lock(cbMutex_);
         fileOfferCb_ = std::move(cb);
+    }
+
+    void setShelfRemoveCallback(ShelfRemoveCallback cb) {
+        std::lock_guard<std::mutex> lock(cbMutex_);
+        shelfRemoveCb_ = std::move(cb);
+    }
+
+    void setShelfClearCallback(ShelfClearCallback cb) {
+        std::lock_guard<std::mutex> lock(cbMutex_);
+        shelfClearCb_ = std::move(cb);
     }
 
     void setControlStateCallback(ControlStateCallback cb) {
@@ -240,7 +264,9 @@ private:
                     edgePressure_ = 0.0;
                     const bool wasCtrl = isControlling_;
                     isControlling_ = false;
-                    fileSessionActive_ = false;
+                    if (fileSessionVersion_ < 2) {
+                        fileSessionActive_ = false;
+                    }
                     notifyFileSessionCleared();
                     notifyControlStateChanged();
                     if (wasCtrl) {
@@ -248,6 +274,27 @@ private:
                     }
                 } else if (msg.kind == RemoteInputMessage::Kind::ClipboardSync) {
                     handleIncomingClipboard(msg.clipboardText);
+                } else if (msg.kind == RemoteInputMessage::Kind::ClipboardHistory) {
+                    ClipboardHistoryCallback cb;
+                    {
+                        std::lock_guard<std::mutex> lock(cbMutex_);
+                        cb = clipboardHistoryCb_;
+                    }
+                    if (cb) cb(msg.clipboardHistoryItems);
+                } else if (msg.kind == RemoteInputMessage::Kind::ShelfRemove) {
+                    ShelfRemoveCallback cb;
+                    {
+                        std::lock_guard<std::mutex> lock(cbMutex_);
+                        cb = shelfRemoveCb_;
+                    }
+                    if (cb) cb(msg.shelfFileName);
+                } else if (msg.kind == RemoteInputMessage::Kind::ShelfClear) {
+                    ShelfClearCallback cb;
+                    {
+                        std::lock_guard<std::mutex> lock(cbMutex_);
+                        cb = shelfClearCb_;
+                    }
+                    if (cb) cb();
                 } else if (msg.kind == RemoteInputMessage::Kind::EdgeEnter) {
                     markControlStartedIfNeeded();
                     handleEdgeEnter(msg);
@@ -256,16 +303,15 @@ private:
                     handleBoundaryConfig(msg);
                     notifyControlStateChanged();
                 } else if (msg.kind == RemoteInputMessage::Kind::FileSession) {
-                    markControlStartedIfNeeded();
                     fileSessionActive_ = true;
-                    // Refresh baseline seq so historical Windows clipboard files are never auto-uploaded on enter
+                    fileSessionVersion_ = msg.fileSessionVersion;
+                    // Refresh baseline seq so historical Windows clipboard files are never auto-uploaded on connect
                     lastClipboardSeq_ = GetClipboardSequenceNumber();
-                    notifyFileSessionStarted(msg.fileSessionToken);
+                    notifyFileSessionStarted(msg.fileSessionToken, msg.fileSessionVersion);
                     notifyControlStateChanged();
                 } else if (msg.kind == RemoteInputMessage::Kind::FileOffer) {
-                    markControlStartedIfNeeded();
                     const DWORD clipSeq = GetClipboardSequenceNumber();
-                    notifyFileOffer(msg.fileOfferId, msg.fileOfferFiles, clipSeq);
+                    notifyFileOffer(msg.fileOfferId, msg.fileOfferTarget, msg.fileOfferFiles, clipSeq);
                 } else {
                     markControlStartedIfNeeded();
                     handleInputEvent(msg);
@@ -313,13 +359,13 @@ private:
         }
     }
 
-    void notifyFileSessionStarted(const std::string& token) {
+    void notifyFileSessionStarted(const std::string& token, int version) {
         FileSessionCallback cb;
         {
             std::lock_guard<std::mutex> lock(cbMutex_);
             cb = fileSessionCb_;
         }
-        if (cb) cb(token);
+        if (cb) cb(token, version);
     }
 
     void notifyFileSessionCleared() {
@@ -331,13 +377,14 @@ private:
         if (cb) cb();
     }
 
-    void notifyFileOffer(const std::string& offerId, const std::vector<FileManifestEntry>& files, DWORD clipSeq) {
+    void notifyFileOffer(const std::string& offerId, const std::string& target,
+                         const std::vector<FileManifestEntry>& files, DWORD clipSeq) {
         FileOfferCallback cb;
         {
             std::lock_guard<std::mutex> lock(cbMutex_);
             cb = fileOfferCb_;
         }
-        if (cb) cb(offerId, files, clipSeq);
+        if (cb) cb(offerId, target, files, clipSeq);
     }
 
     void handleCompletedDownload(const CompletedDownload& dl) {
@@ -367,6 +414,14 @@ private:
     }
 
     void handleIncomingClipboard(const std::string& text) {
+        if (text.empty()) return;
+        ClipboardInCallback inCb;
+        {
+            std::lock_guard<std::mutex> lock(cbMutex_);
+            inCb = clipboardInCb_;
+        }
+        if (inCb) inCb(text);
+
         if (!config_.syncClipboardToWindows) return;
         if (desktop_.isSecureDesktop()) {
             // Never touch clipboard while on Winlogon / Lock Screen
@@ -388,15 +443,18 @@ private:
 
         // Priority 1: CF_HDROP file clipboard (never send text paths if clipboard holds files!)
         if (ClipboardSync::hasFileList()) {
-            if (!isControlling_ || !fileSessionActive_) {
-                return; // Only sync user-initiated file copy during an active fileSession
+            if (!fileSessionActive_) {
+                return;
+            }
+            if (fileSessionVersion_ < 2 && !isControlling_) {
+                return;
             }
             auto paths = ClipboardSync::readFileList();
             if (!paths.has_value()) return;
             auto validated = ClipboardSync::validateLocalUploadFiles(*paths);
             if (!validated.has_value()) {
                 ToastIPC::publishToast(stateDir_, ToastTone::Warning,
-                                       "無法同步所選檔案", "僅支援 64 個以內的一般檔案（總計 ≤ 2 GiB）", 3800);
+                                       "無法同步所選項目", "支援檔案與資料夾（≤ 1024 檔 / 2 GiB，不含捷徑）", 3800);
                 return;
             }
             ClipboardFilesOutCallback cb;
@@ -425,9 +483,7 @@ private:
         }
         if (cb) {
             cb(*text);
-            if (isControlling_) {
-                ToastIPC::publishToast(stateDir_, ToastTone::Clipboard, "已同步剪貼簿至 Mac", "", 3000);
-            }
+            ToastIPC::publishToast(stateDir_, ToastTone::Clipboard, "已同步剪貼簿至 Mac", "", 3000);
         }
     }
 
@@ -971,16 +1027,21 @@ private:
 
     std::mutex cbMutex_;
     ClipboardOutCallback clipboardOutCb_;
+    ClipboardInCallback clipboardInCb_;
+    ClipboardHistoryCallback clipboardHistoryCb_;
     ClipboardFilesOutCallback clipboardFilesOutCb_;
     EdgeReturnCallback edgeReturnOutCb_;
     FileSessionCallback fileSessionCb_;
     FileSessionClearCallback fileSessionClearCb_;
     FileOfferCallback fileOfferCb_;
+    ShelfRemoveCallback shelfRemoveCb_;
+    ShelfClearCallback shelfClearCb_;
     ControlStateCallback controlStateCb_;
 
     // Accessed strictly on worker_
     bool isControlling_ = false;
     bool fileSessionActive_ = false;
+    int fileSessionVersion_ = 2;
     ULONGLONG lastClipboardPollTick_ = 0;
     bool edgeReturnEnabled_ = false;
     ScreenEdge edgeReturnSide_ = ScreenEdge::None;

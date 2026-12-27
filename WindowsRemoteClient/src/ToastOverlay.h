@@ -80,8 +80,9 @@ public:
         active_ = true;
 
         measurePillGeometry();
-        renderFrame(0.0f, 0);
-        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        renderFrame(0.05f, 0);
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(hwnd_, kAnimTimerId, 16, nullptr); // ~60fps only while visible
     }
 
@@ -231,7 +232,9 @@ private:
 
         HGDIOBJ oldBmp = SelectObject(memDc, hBmp);
         {
-            Gdiplus::Graphics g(memDc);
+            // Render directly into PixelFormat32bppPARGB (true premultiplied alpha required by UpdateLayeredWindow!)
+            Gdiplus::Bitmap pArgbBmp(bmpW, bmpH, bmpW * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+            Gdiplus::Graphics g(&pArgbBmp);
             g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
             g.Clear(Gdiplus::Color(0, 0, 0, 0));
@@ -297,9 +300,9 @@ private:
             }
         }
 
-        // Position at top-center of primary monitor (respecting taskbar/work area top)
+        // Position at top-center of primary monitor (expands smoothly right over the mini capsule handle)
         const int screenW = GetSystemMetrics(SM_CXSCREEN);
-        const int topMargin = static_cast<int>(std::lround(14.0f * scale));
+        const int topMargin = static_cast<int>(std::lround(4.0f * scale));
         POINT dstPt{ (screenW - bmpW) / 2, topMargin + yOffset };
         SIZE wndSize{ bmpW, bmpH };
         POINT srcPt{ 0, 0 };

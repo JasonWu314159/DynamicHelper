@@ -37,7 +37,7 @@ namespace dh {
 /// never sharing locks or bulk I/O with the control channel.
 class FileTransferClient {
 public:
-    using DownloadCompleteCallback = std::function<void(const std::vector<std::wstring>&, DWORD)>;
+    using DownloadCompleteCallback = std::function<void(const std::string& target, const std::vector<std::wstring>&, DWORD)>;
 
     explicit FileTransferClient(std::string stateDir)
         : stateDir_(std::move(stateDir)) {}
@@ -77,9 +77,11 @@ public:
                           uint16_t tcpPort,
                           const std::string& boundLocalIP,
                           bool preferPhysicalLan,
-                          const std::string& token) {
+                          const std::string& token,
+                          int version = 2) {
         std::lock_guard<std::mutex> lock(sessionMutex_);
         sessionActive_ = !macIP.empty() && protocol::isValidUuidString(token);
+        sessionVersion_ = version;
         sessionMacIP_ = macIP;
         sessionTcpPort_ = tcpPort;
         sessionBoundLocalIP_ = boundLocalIP;
@@ -87,9 +89,13 @@ public:
         sessionToken_ = token;
     }
 
-    /// Clears session token on release/disconnect without terminating an already-accepted transfer.
-    void clearActiveSession() {
+    /// Clears session token on disconnect (or on release for legacy V1 sessions) without
+    /// terminating an already-accepted in-flight transfer.
+    void clearActiveSession(bool forceDisconnect = true) {
         std::lock_guard<std::mutex> lock(sessionMutex_);
+        if (!forceDisconnect && sessionVersion_ >= 2) {
+            return; // V2 shelf-sync token stays valid for the lifetime of the TCP connection
+        }
         sessionActive_ = false;
         sessionToken_.clear();
     }
@@ -99,8 +105,9 @@ public:
         return sessionActive_ && !sessionToken_.empty();
     }
 
-    /// Enqueues an immediate background download for a Mac `fileOffer:`.
+    /// Enqueues an immediate background download for a Mac `fileOffer:` (`target` = "clipboard" or "shelf").
     bool enqueueDownloadOffer(const std::string& offerId,
+                              const std::string& target,
                               const std::vector<FileManifestEntry>& files,
                               DWORD clipboardSeqAtOffer) {
         if (!protocol::isValidUuidString(offerId) || !protocol::validateFileManifest(files)) {
@@ -127,6 +134,7 @@ public:
             job.kind = TransferJob::Kind::Download;
             job.session = std::move(snap);
             job.batchId = offerId;
+            job.target = (target == "shelf") ? "shelf" : "clipboard";
             job.manifest = files;
             job.clipboardSeqAtOffer = clipboardSeqAtOffer;
             queue_.push_back(std::move(job));
@@ -135,14 +143,11 @@ public:
         return true;
     }
 
-    /// Enqueues a Windows -> Mac file upload (`action` = "clipboard" or "drag").
-    /// Opens read handles up-front so an incoming `release:` cancelling OLE drag cannot disrupt upload.
+    /// Enqueues a Windows -> Mac file upload (`action` = "clipboard" or "shelf").
     bool enqueueUpload(const std::string& action,
-                       const std::vector<ValidatedLocalFile>& files,
-                       ScreenEdge dragEdge = ScreenEdge::None,
-                       double dragPos = 0.5) {
+                       const std::vector<ValidatedLocalFile>& files) {
         if (files.empty() || files.size() > protocol::kMaxFileTransferCount) return false;
-        if (action != "clipboard" && action != "drag") return false;
+        if (action != "clipboard" && action != "shelf") return false;
 
         SessionSnapshot snap = snapshotSession();
         if (!snap.valid) {
@@ -156,6 +161,11 @@ public:
         manifest.reserve(files.size());
 
         for (const auto& f : files) {
+            if (f.isDir) {
+                opened.push_back(OpenUploadFile{ INVALID_HANDLE_VALUE, f.relPathUtf8, 0, true });
+                manifest.push_back(FileManifestEntry{ f.relPathUtf8, 0, true });
+                continue;
+            }
             HANDLE h = CreateFileW(
                 f.fullPath.c_str(),
                 GENERIC_READ,
@@ -179,8 +189,8 @@ public:
             }
             const uint64_t exactSize =
                 (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | static_cast<uint64_t>(info.nFileSizeLow);
-            opened.push_back(OpenUploadFile{ h, f.basenameUtf8, exactSize });
-            manifest.push_back(FileManifestEntry{ f.basenameUtf8, exactSize });
+            opened.push_back(OpenUploadFile{ h, f.relPathUtf8, exactSize, false });
+            manifest.push_back(FileManifestEntry{ f.relPathUtf8, exactSize, false });
         }
 
         if (!protocol::validateFileManifest(manifest)) {
@@ -193,8 +203,6 @@ public:
         job.session = std::move(snap);
         job.batchId = generateUuidV4();
         job.action = action;
-        job.dragEdge = dragEdge;
-        job.dragPos = protocol::clampUnit(dragPos);
         job.manifest = std::move(manifest);
         job.openFiles = std::move(opened);
 
@@ -246,6 +254,7 @@ private:
         HANDLE handle = INVALID_HANDLE_VALUE;
         std::string name;
         uint64_t size = 0;
+        bool isDir = false;
     };
 
     struct TransferJob {
@@ -253,9 +262,8 @@ private:
         Kind kind = Kind::Download;
         SessionSnapshot session;
         std::string batchId;
+        std::string target = "clipboard"; // "clipboard" or "shelf"
         std::string action;
-        ScreenEdge dragEdge = ScreenEdge::None;
-        double dragPos = 0.5;
         std::vector<FileManifestEntry> manifest;
         std::vector<OpenUploadFile> openFiles;
         DWORD clipboardSeqAtOffer = 0;
@@ -283,22 +291,26 @@ private:
         return snap;
     }
 
-    std::filesystem::path receivedRootDir() const {
-        if (stateDir_.empty()) return std::filesystem::path("ReceivedFiles");
-        return std::filesystem::path(stateDir_) / "ReceivedFiles";
+    std::filesystem::path receivedRootDir(const std::string& target = "clipboard") const {
+        const std::string sub = (target == "shelf") ? "ShelfFiles" : "ReceivedFiles";
+        if (stateDir_.empty()) return std::filesystem::path(sub);
+        return std::filesystem::path(stateDir_) / sub;
     }
 
     void cleanupStaleStagingDirs() {
-        std::error_code ec;
-        auto root = receivedRootDir();
-        if (!std::filesystem::exists(root, ec)) return;
-        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-            if (!entry.is_directory()) continue;
-            std::string name = entry.path().filename().string();
-            if (name.rfind(".staging-", 0) == 0) {
-                std::filesystem::remove_all(entry.path(), ec);
+        auto cleanOne = [](const std::filesystem::path& root) {
+            std::error_code ec;
+            if (!std::filesystem::exists(root, ec)) return;
+            for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+                if (!entry.is_directory()) continue;
+                std::string name = entry.path().filename().string();
+                if (name.rfind(".staging-", 0) == 0) {
+                    std::filesystem::remove_all(entry.path(), ec);
+                }
             }
-        }
+        };
+        cleanOne(receivedRootDir("clipboard"));
+        cleanOne(receivedRootDir("shelf"));
     }
 
     void workerLoop() {
@@ -474,10 +486,38 @@ private:
         }
     };
 
+    static std::filesystem::path joinRelativePosixPath(const std::filesystem::path& base, const std::string& relPosix) {
+        std::filesystem::path out = base;
+        size_t start = 0;
+        while (start < relPosix.size()) {
+            size_t slash = relPosix.find('/', start);
+            std::string seg = (slash == std::string::npos)
+                ? relPosix.substr(start)
+                : relPosix.substr(start, slash - start);
+            out /= utf8ToWide(seg);
+            if (slash == std::string::npos) break;
+            start = slash + 1;
+        }
+        return out;
+    }
+
+    static std::vector<std::string> uniqueTopLevelRoots(const std::vector<FileManifestEntry>& files) {
+        std::vector<std::string> roots;
+        std::set<std::string> seenLower;
+        for (const auto& entry : files) {
+            std::string root = protocol::topLevelSegmentOf(entry.name);
+            if (seenLower.insert(protocol::toAsciiLower(root)).second) {
+                roots.push_back(std::move(root));
+            }
+        }
+        return roots;
+    }
+
     static std::string describeFileSummary(const std::vector<FileManifestEntry>& files) {
-        if (files.empty()) return "";
-        if (files.size() == 1) return files[0].name;
-        return files[0].name + " 等 " + std::to_string(files.size()) + " 個檔案";
+        auto roots = uniqueTopLevelRoots(files);
+        if (roots.empty()) return "";
+        if (roots.size() == 1) return roots[0];
+        return roots[0] + " 等 " + std::to_string(roots.size()) + " 個項目";
     }
 
     void executeDownload(const TransferJob& job) {
@@ -491,7 +531,7 @@ private:
             return;
         }
 
-        const auto root = receivedRootDir();
+        const auto root = receivedRootDir(job.target);
         const auto stagingDir = root / (".staging-" + job.batchId);
         const auto finalDir = root / job.batchId;
         std::error_code ec;
@@ -526,34 +566,46 @@ private:
                                describeFileSummary(job.manifest), 3500);
 
         std::vector<std::wstring> finalPaths;
-        finalPaths.reserve(job.manifest.size());
+        std::set<std::string> seenRootLower;
 
         for (const auto& entry : job.manifest) {
-            if (!protocol::isValidTransferBasename(entry.name)) {
-                failAndCleanup("檔名不合法");
+            if (!protocol::isValidTransferRelativePath(entry.name)) {
+                failAndCleanup("路徑不合法");
                 return;
             }
-            std::wstring baseW = utf8ToWide(entry.name);
-            std::filesystem::path stagingFile = stagingDir / baseW;
-            HANDLE hOut = CreateFileW(
-                stagingFile.wstring().c_str(),
-                GENERIC_WRITE,
-                0,
-                nullptr,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (hOut == INVALID_HANDLE_VALUE) {
-                failAndCleanup("無法建立暫存檔案");
-                return;
+            std::filesystem::path stagingTarget = joinRelativePosixPath(stagingDir, entry.name);
+            if (entry.isDir) {
+                std::filesystem::create_directories(stagingTarget, ec);
+                if (ec) {
+                    failAndCleanup("無法建立資料夾");
+                    return;
+                }
+            } else {
+                std::filesystem::create_directories(stagingTarget.parent_path(), ec);
+                HANDLE hOut = CreateFileW(
+                    stagingTarget.wstring().c_str(),
+                    GENERIC_WRITE,
+                    0,
+                    nullptr,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr);
+                if (hOut == INVALID_HANDLE_VALUE) {
+                    failAndCleanup("無法建立暫存檔案");
+                    return;
+                }
+                bool streamed = reader.streamExactToFile(hOut, entry.size);
+                CloseHandle(hOut);
+                if (!streamed) {
+                    failAndCleanup("串流接收中斷");
+                    return;
+                }
             }
-            bool streamed = reader.streamExactToFile(hOut, entry.size);
-            CloseHandle(hOut);
-            if (!streamed) {
-                failAndCleanup("串流接收中斷");
-                return;
+
+            std::string rootSeg = protocol::topLevelSegmentOf(entry.name);
+            if (seenRootLower.insert(protocol::toAsciiLower(rootSeg)).second) {
+                finalPaths.push_back((finalDir / utf8ToWide(rootSeg)).wstring());
             }
-            finalPaths.push_back((finalDir / baseW).wstring());
         }
 
         std::string doneLine;
@@ -586,7 +638,7 @@ private:
             cb = downloadCompleteCb_;
         }
         if (cb) {
-            cb(finalPaths, job.clipboardSeqAtOffer);
+            cb(job.target, finalPaths, job.clipboardSeqAtOffer);
         } else {
             ToastIPC::publishToast(stateDir_, ToastTone::Success,
                                    "已接收 " + std::to_string(finalPaths.size()) + " 個檔案",
@@ -596,7 +648,7 @@ private:
 
     void executeUpload(const TransferJob& job) {
         const std::string header = protocol::makeFileChannelUploadHeader(
-            job.session.token, job.batchId, job.action, job.manifest, job.dragEdge, job.dragPos);
+            job.session.token, job.batchId, job.action, job.manifest);
         if (header.size() > protocol::kMaxFileChannelHeaderBytes) {
             Logger::instance().warn("File upload header exceeds 64 KiB");
             return;
@@ -639,6 +691,7 @@ private:
 
         std::vector<uint8_t> chunkBuf(kChunkBytes);
         for (const auto& f : job.openFiles) {
+            if (f.isDir || f.size == 0) continue;
             uint64_t remaining = f.size;
             while (remaining > 0) {
                 const DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(remaining, chunkBuf.size()));
@@ -667,10 +720,13 @@ private:
         }
 
         closeDataSocket(sock);
-        Logger::instance().info("Uploaded " + std::to_string(job.openFiles.size()) +
-                                " file(s) to Mac (action=" + job.action + ", batch=" + job.batchId + ")");
+        const size_t rootCount = uniqueTopLevelRoots(job.manifest).size();
+        Logger::instance().info("Uploaded " + std::to_string(rootCount) +
+                                " item(s) to Mac (action=" + job.action + ", batch=" + job.batchId + ")");
         ToastIPC::publishToast(stateDir_, ToastTone::Success,
-                               "已傳輸 " + std::to_string(job.openFiles.size()) + " 個檔案至 Mac",
+                               (job.action == "shelf")
+                                   ? ("已同步 " + std::to_string(rootCount) + " 個項目至 Mac 動態島")
+                                   : ("已傳輸 " + std::to_string(rootCount) + " 個項目至 Mac"),
                                describeFileSummary(job.manifest), 3800);
     }
 
@@ -680,6 +736,7 @@ private:
 
     mutable std::mutex sessionMutex_;
     bool sessionActive_ = false;
+    int sessionVersion_ = 2;
     std::string sessionMacIP_;
     uint16_t sessionTcpPort_ = 59620;
     std::string sessionBoundLocalIP_;

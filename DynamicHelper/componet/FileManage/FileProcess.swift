@@ -199,6 +199,7 @@ class FileStorage: ObservableObject {
                 self.inFlightURLs.remove(url)
                 if !self.FileisExist(url: url) {
                     self.Files.append(entry)
+                    RemoteFileTransfer.shared.offerShelfFiles([entry.storageURL])
                 }
             }
         }
@@ -223,6 +224,30 @@ class FileStorage: ObservableObject {
                         self.Files[index].icon = icon
                     }
                 }
+            }
+        }
+    }
+
+    func removeRemoteSyncedFile(named fileName: String) {
+        let key = fileName.precomposedStringWithCanonicalMapping.lowercased()
+        let toRemove = Files.filter { $0.fileName.precomposedStringWithCanonicalMapping.lowercased() == key }
+        Files.removeAll { $0.fileName.precomposedStringWithCanonicalMapping.lowercased() == key }
+        let urls = toRemove.map { $0.storageURL }
+        if !urls.isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                for url in urls {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    func clearRemoteSyncedFiles() {
+        Files.removeAll()
+        let folder = FileStorage.storageFolder
+        DispatchQueue.global(qos: .utility).async {
+            if FileManager.default.fileExists(atPath: folder.path) {
+                try? FileManager.default.removeItem(at: folder)
             }
         }
     }

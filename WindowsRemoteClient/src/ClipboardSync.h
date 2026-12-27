@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <set>
 #include <string>
@@ -25,17 +26,24 @@ namespace dh {
 
 struct ValidatedLocalFile {
     std::wstring fullPath;
-    std::string basenameUtf8;
+    std::string relPathUtf8; // Relative POSIX path ("foo.pdf" or "MyFolder/sub/bar.png")
     uint64_t size = 0;
+    bool isDir = false;
+};
+
+struct ValidatedUploadBatch {
+    std::vector<ValidatedLocalFile> entries;      // Flattened manifest entries (files + empty dirs)
+    std::vector<ValidatedLocalFile> topLevelRoots; // Top-level user-selected files/folders for shelf display
+    uint64_t totalBytes = 0;
 };
 
 class ClipboardSync {
 public:
     /// Writes UTF-8 text into the current desktop's Windows clipboard (CF_UNICODETEXT).
     /// Must only be called when attached to the Default desktop (not Winlogon).
-    static bool writeUtf8Text(const std::string& utf8) {
+    static bool writeUtf8Text(const std::string& utf8, HWND ownerHwnd = nullptr) {
         const std::wstring wide = utf8ToWide(utf8);
-        if (!openClipboardWithRetry()) {
+        if (!openClipboardWithRetry(ownerHwnd)) {
             return false;
         }
 
@@ -74,13 +82,14 @@ public:
     /// If `expectedSeq` is provided and the user has copied newer content in the meantime,
     /// leaves the user's newer clipboard untouched and returns false.
     static bool writeFileList(const std::vector<std::wstring>& paths,
-                              std::optional<DWORD> expectedSeq = std::nullopt) {
+                              std::optional<DWORD> expectedSeq = std::nullopt,
+                              HWND ownerHwnd = nullptr) {
         if (paths.empty()) return false;
         if (expectedSeq.has_value() && GetClipboardSequenceNumber() != *expectedSeq) {
             return false;
         }
 
-        if (!openClipboardWithRetry()) {
+        if (!openClipboardWithRetry(ownerHwnd)) {
             return false;
         }
 
@@ -197,69 +206,172 @@ public:
         return paths;
     }
 
-    /// Validates local Windows paths for upload: regular readable files only, no directories,
-    /// no symlinks / reparse points, 1..64 files, <= 2 GiB total, valid unique basenames.
-    static std::optional<std::vector<ValidatedLocalFile>> validateLocalUploadFiles(
+    /// Validates local Windows files AND folders (recursively) for upload:
+    /// regular readable files & directories (including empty subdirectories),
+    /// strictly rejecting symlinks / reparse points / junctions at every level,
+    /// <= 1024 entries, <= 2 GiB total, valid unique relative paths.
+    static std::optional<ValidatedUploadBatch> validateLocalUploadBatch(
         const std::vector<std::wstring>& paths) {
         if (paths.empty() || paths.size() > protocol::kMaxFileTransferCount) {
             return std::nullopt;
         }
 
-        std::vector<ValidatedLocalFile> validated;
-        validated.reserve(paths.size());
-        std::set<std::string> seenLowerNames;
-        uint64_t totalBytes = 0;
+        ValidatedUploadBatch batch;
+        std::set<std::string> seenLowerRelPaths;
+        std::set<std::string> seenLowerRoots;
 
-        for (const auto& path : paths) {
-            if (path.empty()) return std::nullopt;
+        std::function<bool(const std::wstring&, const std::string&, size_t, uint64_t&)> walkDir;
+        walkDir = [&](const std::wstring& dirPath, const std::string& relPrefix, size_t depth, uint64_t& dirBytesOut) -> bool {
+            if (depth > protocol::kMaxFolderDepth) return false;
+            std::wstring pattern = dirPath + L"\\*";
+            WIN32_FIND_DATAW fd{};
+            HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+            if (hFind == INVALID_HANDLE_VALUE) {
+                return false;
+            }
+            bool hadChild = false;
+            bool ok = true;
+            do {
+                if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) {
+                    continue;
+                }
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                    (fd.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0) {
+                    ok = false;
+                    break;
+                }
+                std::string childName = wideToUtf8(fd.cFileName);
+                if (!protocol::isValidTransferBasename(childName)) {
+                    ok = false;
+                    break;
+                }
+                std::string childRel = relPrefix + "/" + childName;
+                if (!protocol::isValidTransferRelativePath(childRel)) {
+                    ok = false;
+                    break;
+                }
+                std::wstring childFull = dirPath + L"\\" + fd.cFileName;
+                hadChild = true;
 
-            // Open with FILE_FLAG_OPEN_REPARSE_POINT so symlinks/junctions are detected directly on the handle
-            HANDLE hFile = CreateFileW(
-                path.c_str(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                nullptr);
-            if (hFile == INVALID_HANDLE_VALUE) {
-                return std::nullopt;
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    uint64_t subBytes = 0;
+                    if (!walkDir(childFull, childRel, depth + 1, subBytes)) {
+                        ok = false;
+                        break;
+                    }
+                    dirBytesOut += subBytes;
+                } else {
+                    if (batch.entries.size() >= protocol::kMaxFileTransferCount) {
+                        ok = false;
+                        break;
+                    }
+                    HANDLE hFile = CreateFileW(
+                        childFull.c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                    if (hFile == INVALID_HANDLE_VALUE) { ok = false; break; }
+                    BY_HANDLE_FILE_INFORMATION info{};
+                    BOOL gotInfo = GetFileInformationByHandle(hFile, &info);
+                    CloseHandle(hFile);
+                    if (!gotInfo ||
+                        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+                        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                        (info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0) {
+                        ok = false;
+                        break;
+                    }
+                    const uint64_t fileSize =
+                        (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | static_cast<uint64_t>(info.nFileSizeLow);
+                    if (fileSize > protocol::kMaxFileTransferTotalBytes ||
+                        batch.totalBytes > protocol::kMaxFileTransferTotalBytes - fileSize) {
+                        ok = false;
+                        break;
+                    }
+                    if (!seenLowerRelPaths.insert(protocol::toAsciiLower(childRel)).second) {
+                        ok = false;
+                        break;
+                    }
+                    batch.totalBytes += fileSize;
+                    dirBytesOut += fileSize;
+                    batch.entries.push_back(ValidatedLocalFile{ childFull, std::move(childRel), fileSize, false });
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+
+            if (!ok) return false;
+            if (!hadChild) {
+                // Preserve empty directory explicitly in manifest
+                if (batch.entries.size() >= protocol::kMaxFileTransferCount) return false;
+                if (!seenLowerRelPaths.insert(protocol::toAsciiLower(relPrefix)).second) return false;
+                batch.entries.push_back(ValidatedLocalFile{ dirPath, relPrefix, 0, true });
+            }
+            return true;
+        };
+
+        for (const auto& rawPath : paths) {
+            if (rawPath.empty()) return std::nullopt;
+            // Trim trailing slash if any
+            std::wstring path = rawPath;
+            while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) {
+                path.pop_back();
             }
 
-            BY_HANDLE_FILE_INFORMATION info{};
-            BOOL gotInfo = GetFileInformationByHandle(hFile, &info);
-            CloseHandle(hFile);
-            if (!gotInfo) {
-                return std::nullopt;
-            }
-
-            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-                (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-                (info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0) {
-                return std::nullopt;
-            }
-
-            const uint64_t fileSize =
-                (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | static_cast<uint64_t>(info.nFileSizeLow);
-            if (fileSize > protocol::kMaxFileTransferTotalBytes ||
-                totalBytes > protocol::kMaxFileTransferTotalBytes - fileSize) {
+            DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) return std::nullopt;
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & FILE_ATTRIBUTE_DEVICE) != 0) {
                 return std::nullopt;
             }
 
             std::wstring baseW = std::filesystem::path(path).filename().wstring();
             std::string baseUtf8 = wideToUtf8(baseW);
-            if (!protocol::isValidTransferBasename(baseUtf8)) {
-                return std::nullopt;
-            }
-            if (!seenLowerNames.insert(protocol::toAsciiLower(baseUtf8)).second) {
-                return std::nullopt;
-            }
+            if (!protocol::isValidTransferBasename(baseUtf8)) return std::nullopt;
+            if (!seenLowerRoots.insert(protocol::toAsciiLower(baseUtf8)).second) return std::nullopt;
 
-            totalBytes += fileSize;
-            validated.push_back(ValidatedLocalFile{ path, std::move(baseUtf8), fileSize });
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                uint64_t folderBytes = 0;
+                if (!walkDir(path, baseUtf8, 1, folderBytes)) {
+                    return std::nullopt;
+                }
+                batch.topLevelRoots.push_back(ValidatedLocalFile{ path, baseUtf8, folderBytes, true });
+            } else {
+                if (batch.entries.size() >= protocol::kMaxFileTransferCount) return std::nullopt;
+                HANDLE hFile = CreateFileW(
+                    path.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (hFile == INVALID_HANDLE_VALUE) return std::nullopt;
+                BY_HANDLE_FILE_INFORMATION info{};
+                BOOL gotInfo = GetFileInformationByHandle(hFile, &info);
+                CloseHandle(hFile);
+                if (!gotInfo ||
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0) {
+                    return std::nullopt;
+                }
+                const uint64_t fileSize =
+                    (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | static_cast<uint64_t>(info.nFileSizeLow);
+                if (fileSize > protocol::kMaxFileTransferTotalBytes ||
+                    batch.totalBytes > protocol::kMaxFileTransferTotalBytes - fileSize) {
+                    return std::nullopt;
+                }
+                if (!seenLowerRelPaths.insert(protocol::toAsciiLower(baseUtf8)).second) return std::nullopt;
+                batch.totalBytes += fileSize;
+                ValidatedLocalFile item{ path, baseUtf8, fileSize, false };
+                batch.entries.push_back(item);
+                batch.topLevelRoots.push_back(std::move(item));
+            }
         }
 
-        return validated;
+        if (batch.entries.empty()) return std::nullopt;
+        return batch;
+    }
+
+    static std::optional<std::vector<ValidatedLocalFile>> validateLocalUploadFiles(
+        const std::vector<std::wstring>& paths) {
+        auto batch = validateLocalUploadBatch(paths);
+        if (!batch.has_value()) return std::nullopt;
+        return std::move(batch->entries);
     }
 
     /// Reads UTF-8 text from the current desktop's Windows clipboard if CF_UNICODETEXT is available.
@@ -295,9 +407,9 @@ public:
     }
 
 private:
-    static bool openClipboardWithRetry() {
+    static bool openClipboardWithRetry(HWND ownerHwnd = nullptr) {
         for (int attempt = 0; attempt < 5; ++attempt) {
-            if (OpenClipboard(nullptr)) {
+            if (OpenClipboard(ownerHwnd)) {
                 return true;
             }
             Sleep(10);

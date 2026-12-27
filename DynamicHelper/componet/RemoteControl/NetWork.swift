@@ -248,8 +248,8 @@ private final class ListenerWakeup {
     }
 }
 
-/// The new edge command has newline framing, unlike the legacy clipboard
-/// message. Drain complete commands before waiting for a clipboard burst.
+/// Newline-framed control commands from Windows (edgeReturn, shelfRemove, shelfClear).
+/// Drain complete commands before waiting for a legacy unframed clipboard burst.
 enum RemoteEdgeStream {
     struct Return: Decodable, Equatable {
         let edge: String
@@ -260,21 +260,38 @@ enum RemoteEdgeStream {
         }
     }
 
-    private static let prefix = Data("edgeReturn:".utf8)
-    private static let clipboardPrefix = Data("clipboard:".utf8)
-    private static let maxLineBytes = 512
+    struct ShelfRemovePayload: Decodable {
+        let name: String
+    }
 
-    /// Returns true when the remaining data is a fragmented edge command.
-    /// A clipboard may share a TCP read with an edge line; a complete, valid
-    /// command is recognized even after its unframed text. The legacy wire
-    /// format cannot distinguish literal command-shaped clipboard content.
+    struct ClipboardSyncPayload: Decodable {
+        let text: String
+    }
+
+    enum Command {
+        case edgeReturn(Return)
+        case shelfRemove(String)
+        case shelfClear
+        case clipboardSync(String)
+    }
+
+    private static let edgePrefix = Data("edgeReturn:".utf8)
+    private static let shelfRemovePrefix = Data("shelfRemove:".utf8)
+    private static let shelfClearPrefix = Data("shelfClear:".utf8)
+    private static let clipboardSyncPrefix = Data("clipboardSync:".utf8)
+    private static let allPrefixes = [edgePrefix, shelfRemovePrefix, shelfClearPrefix, clipboardSyncPrefix]
+    private static let clipboardPrefix = Data("clipboard:".utf8)
+    private static let maxLineBytes = 512 * 1024
+
     static func drain(_ pending: inout Data, onClipboard: (Data) -> Void,
-                      onReturn: (Return) -> Void) -> Bool {
+                      onCommand: (Command) -> Void) -> Bool {
         while !pending.isEmpty {
             while pending.first == 10 || pending.first == 13 { pending.removeFirst() }
             guard !pending.isEmpty else { return false }
-            if prefix.starts(with: pending), pending.count < prefix.count { return true }
-            if pending.starts(with: prefix) {
+            if allPrefixes.contains(where: { $0.starts(with: pending) && pending.count < $0.count }) {
+                return true
+            }
+            if allPrefixes.contains(where: { pending.starts(with: $0) }) {
                 guard let newline = pending.firstIndex(of: 10) else {
                     if pending.count <= maxLineBytes { return true }
                     pending.removeAll()
@@ -282,41 +299,59 @@ enum RemoteEdgeStream {
                 }
                 let line = pending.subdata(in: pending.startIndex..<newline)
                 pending.removeSubrange(pending.startIndex...newline)
-                if let value = parse(line) { onReturn(value) }
+                if let cmd = parse(line) { onCommand(cmd) }
                 continue
             }
             guard pending.starts(with: clipboardPrefix) else { return false }
-            var search = pending.index(pending.startIndex, offsetBy: clipboardPrefix.count)
+            let search = pending.index(pending.startIndex, offsetBy: clipboardPrefix.count)
             var foundCommand = false
-            while search < pending.endIndex,
-                  let marker = pending.range(of: prefix, in: search..<pending.endIndex) {
-                let body = marker.upperBound
-                if let newline = pending[body...].firstIndex(of: 10) {
-                    let line = pending.subdata(in: marker.lowerBound..<newline)
-                    if let value = parse(line) {
-                        onClipboard(pending.subdata(in: pending.startIndex..<marker.lowerBound))
-                        pending.removeSubrange(pending.startIndex...newline)
-                        onReturn(value)
-                        foundCommand = true
-                        break
+            for cmdPrefix in allPrefixes {
+                var pos = search
+                while pos < pending.endIndex,
+                      let marker = pending.range(of: cmdPrefix, in: pos..<pending.endIndex) {
+                    let body = marker.upperBound
+                    if let newline = pending[body...].firstIndex(of: 10) {
+                        let line = pending.subdata(in: marker.lowerBound..<newline)
+                        if let cmd = parse(line) {
+                            onClipboard(pending.subdata(in: pending.startIndex..<marker.lowerBound))
+                            pending.removeSubrange(pending.startIndex...newline)
+                            onCommand(cmd)
+                            foundCommand = true
+                            break
+                        }
+                    } else if pending.distance(from: marker.lowerBound, to: pending.endIndex) <= maxLineBytes {
+                        return true
                     }
-                } else if pending.distance(from: marker.lowerBound, to: pending.endIndex) <= maxLineBytes {
-                    // A distinct command prefix is present, but the newline
-                    // has not arrived yet. Do not consume it as clipboard.
-                    return true
+                    pos = body
                 }
-                search = body
+                if foundCommand { break }
             }
             if !foundCommand { return false }
         }
         return false
     }
 
-    private static func parse(_ line: Data) -> Return? {
-        guard line.count <= maxLineBytes, line.starts(with: prefix),
-              let value = try? JSONDecoder().decode(Return.self, from: Data(line.dropFirst(prefix.count))),
-              value.isValid else { return nil }
-        return value
+    private static func parse(_ line: Data) -> Command? {
+        guard line.count <= maxLineBytes else { return nil }
+        if line.starts(with: edgePrefix),
+           let value = try? JSONDecoder().decode(Return.self, from: Data(line.dropFirst(edgePrefix.count))),
+           value.isValid {
+            return .edgeReturn(value)
+        }
+        if line.starts(with: shelfRemovePrefix),
+           let payload = try? JSONDecoder().decode(ShelfRemovePayload.self, from: Data(line.dropFirst(shelfRemovePrefix.count))),
+           !payload.name.isEmpty {
+            return .shelfRemove(payload.name)
+        }
+        if line.starts(with: shelfClearPrefix) {
+            return .shelfClear
+        }
+        if line.starts(with: clipboardSyncPrefix),
+           let payload = try? JSONDecoder().decode(ClipboardSyncPayload.self, from: Data(line.dropFirst(clipboardSyncPrefix.count))),
+           !payload.text.isEmpty {
+            return .clipboardSync(payload.text)
+        }
+        return nil
     }
 }
 
@@ -329,6 +364,7 @@ class SocketServer {
         var udpPort: UInt16 = 0
         var supportsEdgeReturn = false
         var supportsFileTransfer = false
+        var supportsShelfSync = false
         // The peer may advertise UDP even when no safe local source bind exists.
         var fastInputAvailable = false
         let fd: Int32
@@ -364,9 +400,12 @@ class SocketServer {
     private let maxPendingWrites = 2048
 
     // Installed before start(); callbacks always execute on the main queue.
+    var onConnect: ((ClientInfo) -> Void)?
     var onDisconnect: ((ClientInfo) -> Void)?
     var onClipboard: ((ClientInfo, String) -> Void)?
     var onEdgeReturn: ((ClientInfo, String, Double) -> Void)?
+    var onShelfRemove: ((ClientInfo, String) -> Void)?
+    var onShelfClear: ((ClientInfo) -> Void)?
 
     init(port: UInt16 = 59620) {
         self.port = port
@@ -605,7 +644,7 @@ class SocketServer {
                 // The first line is bounded JSON; the rest is binary file data.
                 let fileMatch = min(pending.count, filePrefix.count)
                 if pending.prefix(fileMatch) == filePrefix.prefix(fileMatch) {
-                    guard pending.count <= 65536 else { break }
+                    guard pending.count <= 512 * 1024 else { break }
                     guard let newline = pending.firstIndex(of: 10) else { continue }
                     guard pending.starts(with: filePrefix),
                           let request = try? JSONDecoder().decode(RemoteFileTransfer.Request.self,
@@ -621,11 +660,14 @@ class SocketServer {
                 let prefixCount = handshakePrefix.count
                 guard let dict = (try? JSONSerialization.jsonObject(with: pending.subdata(in: prefixCount..<end))) as? [String: Any],
                       let name = dict["name"] as? String, !name.isEmpty,
-                      let os = dict["os"] as? String, !os.isEmpty else { break }
+                      let os = dict["os"] as? String, !os.isEmpty,
+                      !RemotePairingPolicy.isBlocked(name: name, os: os) else { break }
                 client.name = name
                 client.os = os
                 client.supportsEdgeReturn = dict["edgeReturn"] as? Bool ?? false
-                client.supportsFileTransfer = (dict["fileTransfer"] as? Int) == 1
+                let ftVer = dict["fileTransfer"] as? Int ?? 0
+                client.supportsFileTransfer = ftVer >= 1
+                client.supportsShelfSync = ftVer >= 2
                 if let value = dict["udpPort"] as? Int, (1...65535).contains(value) {
                     client.udpPort = UInt16(value)
                 }
@@ -634,7 +676,8 @@ class SocketServer {
                 let udpFD = client.udpPort > 0 ? (client.localInterface?.makeUDPSocket() ?? -1) : -1
                 client.fastInputAvailable = udpFD >= 0
                 lock.lock()
-                let current = connectedClients[fd]?.connectionID == info.connectionID
+                let current = connectedClients[fd]?.connectionID == info.connectionID &&
+                    !RemotePairingPolicy.isBlocked(name: name, os: os)
                 if current {
                     connectedClients[fd] = client
                     if udpFD >= 0 { udpSockets[client.connectionID] = udpFD }
@@ -645,13 +688,24 @@ class SocketServer {
                 guard current else { break }
                 pending.removeFirst(end)
                 hasHandshake = true
+                let connectedClient = client
+                DispatchQueue.main.async { [weak self] in self?.onConnect?(connectedClient) }
             }
 
-            if client.supportsEdgeReturn {
+            if client.supportsEdgeReturn || client.supportsShelfSync {
                 let sender = client
-                let fragmentedControl = RemoteEdgeStream.drain(&pending, onClipboard: deliverClipboard) { value in
+                let fragmentedControl = RemoteEdgeStream.drain(&pending, onClipboard: deliverClipboard) { cmd in
                     DispatchQueue.main.async { [weak self] in
-                        self?.onEdgeReturn?(sender, value.edge, value.pos)
+                        switch cmd {
+                        case .edgeReturn(let value):
+                            self?.onEdgeReturn?(sender, value.edge, value.pos)
+                        case .shelfRemove(let name):
+                            self?.onShelfRemove?(sender, name)
+                        case .shelfClear:
+                            self?.onShelfClear?(sender)
+                        case .clipboardSync(let text):
+                            self?.onClipboard?(sender, text)
+                        }
                     }
                 }
                 if fragmentedControl || pending.isEmpty { continue }
@@ -724,7 +778,7 @@ class SocketServer {
         lock.unlock()
     }
 
-    private func disconnect(_ info: ClientInfo) {
+    func disconnect(_ info: ClientInfo) {
         lock.lock()
         if connectedClients[info.fd]?.connectionID == info.connectionID {
             shutdown(info.fd, SHUT_RDWR)

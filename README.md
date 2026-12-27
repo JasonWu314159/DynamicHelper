@@ -1,74 +1,55 @@
 # DynamicHelper
 
-> 🌐 Select Language | 選擇語言:
-> [🇺🇸 English](README.en.md) | [🇹🇼 繁體中文](README.zh-Hant.md)
+[English](README.en.md) · [繁體中文](README.zh-Hant.md)
 
----
+![DynamicHelper app icon](icon_512x512.png)
 
-**DynamicHelper** is a dynamic floating window utility designed for **macOS**, inspired by the iPhone’s Dynamic Island. It integrates **battery monitoring, music playback detection, clipboard note storage, and multi-screen adaptive display**, delivering an efficient and non-intrusive desktop experience.
+DynamicHelper brings an iPhone-style Dynamic Island to macOS. Hover near the top of the display to open media controls, clipboard history, a file shelf, and system tools. It adapts to different displays and works across macOS Spaces.
 
-> 🖥️ Fully supports Apple Silicon and optimized for macOS Spaces.
+## Features
 
-## ✨ Features
+| Feature | What you can do |
+| --- | --- |
+| Media and power | View Now Playing, control playback, see an audio visualizer, and check charging status. |
+| CopyBook | Browse, pin, and paste clipboard history, including text, links, images, and files. |
+| File shelf | Drop files onto the island for quick access, preview them with Quick Look, or share them via AirDrop. |
+| Hardware dashboard | Check CPU, GPU, memory, disk, network, battery, and sensor readings. |
+| Clock and agenda | Set a countdown and view upcoming Calendar events and Reminders after granting access. |
+| Notification queue | Show selected app notifications on the island. The queue and message previews are opt-in. |
+| Smart Assistant | Summarize, translate, explain text or code, and ask questions through Apple's on-device model. |
+| Windows remote control | Use your Mac keyboard and mouse on a Windows PC. Arrange the displays, move the pointer across the edge, and share files or clipboard content. |
 
-## 🧊 IslandView: Always-on floating window
-- Always stays on top, even when switching Spaces
-- Immune to interference from apps or macOS gestures
-- Automatically resizes and repositions based on dynamic content
-- On notch-less devices/screens, activated by hovering the mouse to the top edge
+## Build and run on Mac
 
-## 🔋 BatteryView: Power status awareness
-- Shows charging status when plugged in
-- Automatically switches to other content when power is disconnected
+The app target is macOS 15.0. Use Xcode 16.4 or newer. To build the on-device AI feature, use Xcode 26 or newer with the Foundation Models SDK. The feature requires macOS 26 or newer and enabled Apple Intelligence on a supported Mac.
 
-### 📒 CopyBook: Scrollable clipboard content manager
-- Supports scroll-to-store, tap-to-paste, and right-click interactions
-- Automatically remembers last scroll position
-- Great for quick copies, quotes, or transient notes
+```bash
+git clone https://github.com/JasonWu314159/DynamicHelper.git
+cd DynamicHelper
+open DynamicHelper.xcodeproj
+```
 
-### 🎵 MediaStatusMonitor: Playback status detection
--  Detects whether Apple Music is currently playing
-- Future support planned for YouTube and Spotify
-- Integrated with IslandView for dynamic display
+1. Select the **DynamicHelper** scheme and **My Mac** in Xcode. Let Xcode resolve the Swift packages.
+2. If Xcode asks for signing, choose your team under **Signing & Capabilities** for the DynamicHelper target.
+3. Run with **⌘R**. Use the menu bar icon to open settings.
 
-### 🖥️ Multi-screen support and smart alignment
-- IslandView auto-scales and aligns based on content and screen
-- Automatically aligns to main display or built-in screen in multi-monitor setups
+Some features use private macOS APIs and may change behavior after a system update.
 
-### 🧩 Menu bar icon and controls
-- Many buttons support command+click or right-click hidden actions — try them!
+### Optional permissions
 
----
+- **Windows remote control** needs the input permissions shown in the remote-control setup window.
+- **Clock and agenda** asks for Calendar and Reminders access when you enable their respective views.
+- **Audio visualizer** may prompt for system audio capture.
+- **Notification queue** may require Full Disk Access to read system notifications. Message previews are off by default.
 
-## 🛠️ Installation
-   
-1. Open the project with Xcode 15 or later
+## Connect a Windows PC
 
-### Build using Xcode:
-    1.    Install Xcode 15+
-    2.    Clone the project:
-        ```
-        git clone https://github.com/JasonWu314159/DynamicHelper.git
-        cd DynamicHelper
-        open DynamicHelper.xcodeproj
-        ```
+1. Put both computers on the same trusted local network. Build and install the Windows x64 companion using the [Windows client guide](WindowsRemoteClient/README.md).
+2. On the Mac, open remote control from the island or press **⌃⌥⌘U**. Select your PC. Enable pointer crossing and arrange the displays if you want to switch at a screen edge.
+3. Press **⌥⌘Esc** or **⌃⌥⌘U** to return to the Mac while controlling Windows.
 
+Use matching builds for the shared file shelf and CopyBook text sync. The current implementation can start syncing existing shelf items and recent CopyBook text as soon as the Windows client connects. Use this feature on a trusted LAN only, and keep its ports off the public internet.
 
-2. Ensure system settings allow use of private APIs (for personal development only)
-3. Build and run the app to see IslandView floating window
-4. Alternatively, download prebuilt app from Releases (execution may not be guaranteed)
+## License
 
-> Note: Some features use macOS private APIs. This app is intended for personal experimentation only — not for App Store or public distribution.
-
----
-
-## 📄 License
-
-This project is developed for personal use only. No commercial use is authorized.
-You are welcome to use, modify, or share the project as long as it is not for commercial purposes.
-If you encounter issues or have suggestions, feel free to comment — improvements will be made based on your feedback.
-
----
-
-## 🧑‍💻 Developer Info
-- macOS / SwiftUI / System integration enthusiast
+DynamicHelper is developed for personal use. You may use, modify, and share it for non-commercial purposes.

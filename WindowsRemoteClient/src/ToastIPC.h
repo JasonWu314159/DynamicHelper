@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +62,14 @@ public:
         return CreateEventW(&sa, FALSE, FALSE, name);
     }
 
+    /// Used by non-elevated user-session TrayUI: opens the Global\ event created by the SYSTEM agent
+    /// (standard users lack SeCreateGlobalPrivilege, so CreateEventW("Global\\...") fails with ACCESS_DENIED).
+    static HANDLE openCrossSessionEvent(const wchar_t* name) {
+        HANDLE h = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name);
+        if (h) return h;
+        return createCrossSessionEvent(name);
+    }
+
     static const char* toneToString(ToastTone tone) {
         switch (tone) {
             case ToastTone::Success:   return "success";
@@ -82,8 +91,11 @@ public:
                              const std::string& title,
                              const std::string& subtitle = "",
                              int durationMs = 3500) {
-        static std::atomic<uint64_t> sSeq{1};
-        const uint64_t seq = sSeq.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<uint64_t> sBump{0};
+        const uint64_t epochMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        const uint64_t seq = epochMs * 1000ULL + (sBump.fetch_add(1, std::memory_order_relaxed) % 1000ULL);
 
         std::error_code ec;
         if (!stateDir.empty()) {

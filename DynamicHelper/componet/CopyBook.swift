@@ -142,6 +142,7 @@ final class ClipboardManager: ObservableObject {
     private var monitorTimer: Timer?
     private var sleepObservers: [NSObjectProtocol] = []
     private var isSleeping: Bool = false
+    private var suppressRemoteBroadcast: Bool = false
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private let storageQueue = DispatchQueue(label: "com.dynamichelper.copybook.storage", qos: .utility)
     private let thumbnailCache = NSCache<NSString, NSImage>()
@@ -188,6 +189,48 @@ final class ClipboardManager: ObservableObject {
     /// media/ because its existing image/RTF pruner does not track file URLs.
     static var receivedFilesDirectory: URL {
         baseDirectory.appendingPathComponent("ReceivedFiles", isDirectory: true)
+    }
+
+    /// Returns recent text/link/color entries suitable for syncing to Windows' Clipboard Shelf.
+    func recentSyncableTexts(limit: Int = 20) -> [String] {
+        var result: [String] = []
+        let maxPerItem = 2000
+        for entry in entries {
+            guard result.count < limit else { break }
+            let raw: String
+            switch entry.content {
+            case .text(let s): raw = s
+            case .richText(let plain, _): raw = plain
+            case .link(let urlString, _): raw = urlString
+            case .color(let hex, _, _, _, _, let rawText): raw = rawText ?? hex
+            case .image, .files: continue
+            }
+            if !raw.isEmpty {
+                result.append(raw.count > maxPerItem ? String(raw.prefix(maxPerItem)) : raw)
+            }
+        }
+        return result
+    }
+
+    /// Called on main when Windows pushes a text clipboard update.
+    /// Echo-suppressed so Mac never bounces the received text back to Windows.
+    func recordReceivedText(_ text: String, sourceName: String, updatePasteboard: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if updatePasteboard {
+            let board = NSPasteboard.general
+            board.clearContents()
+            board.setString(text, forType: .string)
+            lastChangeCount = board.changeCount
+        }
+        guard isAutoRecordEnabled else { return }
+        let bounded = text.count > Self.maxStoredTextLength ? String(text.prefix(Self.maxStoredTextLength)) : text
+        let hash = Self.sha256Hex("text:" + bounded)
+        suppressRemoteBroadcast = true
+        insertOrPromote(ClipboardEntry(content: .text(bounded),
+                                       sourceAppName: sourceName,
+                                       contentHash: hash))
+        suppressRemoteBroadcast = false
     }
 
     /// Called on main when a remotely copied batch completes. Respect the
@@ -297,8 +340,19 @@ final class ClipboardManager: ObservableObject {
         guard currentCount != lastChangeCount else { return }
         lastChangeCount = currentCount
 
-        guard isAutoRecordEnabled else { return }
-        capturePasteboard(pasteboard, ignorePrivacyMarkers: false)
+        if isAutoRecordEnabled {
+            capturePasteboard(pasteboard, ignorePrivacyMarkers: false)
+        } else {
+            // Even when CopyBook auto-record is paused, still sync newly copied plain text to connected Windows!
+            if let types = pasteboard.types,
+               (!ignoreConcealedItems || !types.contains(where: { Self.concealedTypes.contains($0) })),
+               !types.contains(.fileURL),
+               let text = pasteboard.string(forType: .string),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let bounded = text.count > Self.maxStoredTextLength ? String(text.prefix(Self.maxStoredTextLength)) : text
+                RemoteFileTransfer.shared.notifyClipboardText(bounded)
+            }
+        }
     }
 
     /// Manually capture whatever is currently on the system pasteboard.
@@ -558,6 +612,21 @@ final class ClipboardManager: ObservableObject {
         }
         showCopyToastIfHidden(for: activeEntry)
         scheduleAutoSaveIfNeeded()
+
+        if !suppressRemoteBroadcast {
+            switch activeEntry.content {
+            case .text(let s):
+                RemoteFileTransfer.shared.notifyClipboardText(s)
+            case .richText(let plain, _):
+                RemoteFileTransfer.shared.notifyClipboardText(plain)
+            case .link(let urlString, _):
+                RemoteFileTransfer.shared.notifyClipboardText(urlString)
+            case .color(let hex, _, _, _, _, let rawText):
+                RemoteFileTransfer.shared.notifyClipboardText(rawText ?? hex)
+            case .image, .files:
+                break
+            }
+        }
     }
 
     private func showCopyToastIfHidden(for entry: ClipboardEntry) {

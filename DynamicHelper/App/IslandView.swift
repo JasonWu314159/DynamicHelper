@@ -25,6 +25,7 @@ struct IslandView: View {
     @State private var notificationFadingOut = false
     @State private var notificationHoveredID: String?
     @State private var notificationReturnType: IslandTypeManager.IslandType?
+    @State private var systemAdjustmentPreview: SystemAdjustmentSnapshot?
     @State private var headphonePreview: HeadphoneConnection?
     @State private var notificationQueue = IslandNotificationQueue()
     @State private var notificationDismissWork: DispatchWorkItem?
@@ -76,6 +77,10 @@ struct IslandView: View {
                             ClockCountdownCompactView()
                         case .onNotification:
                             notificationContent
+                        case .onSystemAdjustment:
+                            if let systemAdjustmentPreview {
+                                SystemAdjustmentView(snapshot: systemAdjustmentPreview)
+                            }
                         case .onHeadphones:
                             if let headphonePreview {
                                 HeadphoneConnectionView(connection: headphonePreview)
@@ -189,11 +194,13 @@ struct IslandView: View {
                     notifications.didDiscard(notificationQueue.clear(keepingAcknowledgements: true))
                 }
                 .onChange(of: notificationPreview) { previous, current in
+                    island.isNotificationAwaitingAcknowledgement = current?.requiresAcknowledgement == true
                     if let previous, previous.id != current?.id {
                         notifications.didEndPresentation(id: previous.id)
                     }
                 }
                 .onDisappear {
+                    island.isNotificationAwaitingAcknowledgement = false
                     notifications.didEndPresentation()
                     HeadphoneConnectionMonitor.shared.stop()
                     headphonePreview = nil
@@ -538,7 +545,9 @@ struct IslandView: View {
             HeadphoneDiagnostics.log("QUEUE id=\(headphones.id) current=\(current) activeHint=\(String(describing: activeCompactHint)) canPresent=\(canPresentCompactHint)")
         }
         guard current.level < IslandTypeManager.StandardSizeLevel else { return }
+        if hint.type == .onSystemAdjustment && SystemAdjustmentController.remoteActive { return }
         if activeCompactHint == hint.type {
+            if let adjustment = hint.systemAdjustment { systemAdjustmentPreview = adjustment }
             if let headphones = hint.headphones { headphonePreview = headphones }
             scheduleCompactHintDismissal(hint)
             return
@@ -616,7 +625,9 @@ struct IslandView: View {
         guard canPresentCompactHint else { return false }
         pendingCompactHints.removeAll {
             ($0.type == .onMusicChanging && (!musicCompact || !musicMonitor.isPlaying)) ||
-            ($0.type == .onHeadphones && !InteractionPreferences.enabled(InteractionPreferences.headphoneToast))
+            ($0.type == .onHeadphones && !InteractionPreferences.enabled(InteractionPreferences.headphoneToast)) ||
+            ($0.type == .onSystemAdjustment && (SystemAdjustmentController.remoteActive ||
+                ($0.systemAdjustment.map { !SystemAdjustmentController.enabled($0.kind) } ?? true)))
         }
         configureNotificationQueue()
         notifications.didDiscard(notificationQueue.remove { !notifications.allows($0) })
@@ -629,6 +640,7 @@ struct IslandView: View {
         guard !pendingCompactHints.isEmpty else { return false }
         let hint = pendingCompactHints.removeFirst()
         activeCompactHint = hint.type
+        if let adjustment = hint.systemAdjustment { systemAdjustmentPreview = adjustment }
         if let headphones = hint.headphones {
             HeadphoneDiagnostics.log("SHOW id=\(headphones.id) detected=\(headphones.device.kind)")
             headphonePreview = headphones
@@ -750,6 +762,10 @@ struct IslandView: View {
     }
 
     func refreshWindowSize(_ change: IslandTypeManager.outsideChangeInfo) {
+        if SystemAdjustmentController.remoteActive {
+            pendingCompactHints.removeAll { $0.type == .onSystemAdjustment }
+            if activeCompactHint == .onSystemAdjustment { cancelCompactHint() }
+        }
         let layout = currentActivityLayout()
         let type = resolveEffectiveType(change.type, layout: layout)
         let effectiveCurrentType = pendingTargetType ?? island.getNowIslandType()

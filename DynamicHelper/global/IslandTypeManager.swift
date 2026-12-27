@@ -26,6 +26,7 @@ class IslandTypeManager: ObservableObject {
         case onCharge
         case onCopy
         case onHeadphones
+        case onSystemAdjustment
         case gameMode
         case exten
         case Music
@@ -38,7 +39,7 @@ class IslandTypeManager: ObservableObject {
         // Size/animation levels are independent of compact presentation priority.
         var isTransientHint: Bool {
             switch self {
-            case .onNotification, .onLogin, .onMusicChanging, .onCharge, .onCopy, .onHeadphones: return true
+            case .onNotification, .onLogin, .onMusicChanging, .onCharge, .onCopy, .onHeadphones, .onSystemAdjustment: return true
             default: return false
             }
         }
@@ -59,7 +60,7 @@ class IslandTypeManager: ObservableObject {
             case .onMusicPlaying, .onLogin, .onMusicChanging: return IslandTypeManager.StandardSizeLevel - 4
             case .gameMode: return IslandTypeManager.StandardSizeLevel - 3
             case .compactActivities, .RemoteControl, .onNotification: return IslandTypeManager.StandardSizeLevel - 2
-            case .onCharge, .onCopy, .onHeadphones: return IslandTypeManager.StandardSizeLevel - 1
+            case .onCharge, .onCopy, .onHeadphones, .onSystemAdjustment: return IslandTypeManager.StandardSizeLevel - 1
             case .exten, .Drop, .Clock, .Hardware, .Music: return IslandTypeManager.StandardSizeLevel
             case .ForceFocus: return IslandTypeManager.StandardSizeLevel + 1
             case .onCountdown: return IslandTypeManager.StandardSizeLevel - 5
@@ -96,6 +97,7 @@ class IslandTypeManager: ObservableObject {
         .onCharge:(width:210,height:1,downRadius:13,upRadius:8),
         .onCopy:(width:220,height:1,downRadius:13,upRadius:8),
         .onHeadphones:(width:132,height:0,downRadius:13,upRadius:8),
+        .onSystemAdjustment:(width:70,height:10,downRadius:13,upRadius:8),
         .RemoteControl:(width:186,height:1,downRadius:13,upRadius:8),
         .gameMode:(width:300,height:1,downRadius:13,upRadius:8),
         .exten:(width:410,height:168,downRadius:25,upRadius:20),
@@ -114,6 +116,8 @@ class IslandTypeManager: ObservableObject {
     
     @Published private(set) var compactLayout = CompactActivityLayout.empty
     @Published private(set) var trackBannerVisible = false
+    // An acknowledged timer owns the compact surface until the user confirms it.
+    var isNotificationAwaitingAcknowledgement = false
     static let trackBannerHeight: CGFloat = 18
 
     func setTrackBannerVisible(_ visible: Bool) {
@@ -135,14 +139,16 @@ class IslandTypeManager: ObservableObject {
         let duration: TimeInterval
         var queuedAt = Date()
         var headphones: HeadphoneConnection? = nil
+        var systemAdjustment: SystemAdjustmentSnapshot? = nil
     }
 
     // Producers publish a hint; the view owns arbitration and its visible lifetime.
     let compactHintPublisher = PassthroughSubject<CompactHint, Never>()
 
-    func showCompactHint(_ type: IslandType, duration: TimeInterval, headphones: HeadphoneConnection? = nil) {
+    func showCompactHint(_ type: IslandType, duration: TimeInterval, headphones: HeadphoneConnection? = nil,
+                         systemAdjustment: SystemAdjustmentSnapshot? = nil) {
         guard type.isTransientHint, type != .onNotification, duration > 0 else { return }
-        let send = { self.compactHintPublisher.send(CompactHint(type: type, duration: duration, headphones: headphones)) }
+        let send = { self.compactHintPublisher.send(CompactHint(type: type, duration: duration, headphones: headphones, systemAdjustment: systemAdjustment)) }
         if Thread.isMainThread { send() }
         else { DispatchQueue.main.async(execute: send) }
     }

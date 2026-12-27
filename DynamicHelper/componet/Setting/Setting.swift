@@ -54,7 +54,7 @@ struct SettingsView: View {
                     Label("時鐘與行事曆", systemImage: "clock")
                 }
                 NavigationLink(value: "CopyBook"){
-                    Label("剪貼簿", systemImage: "document.on.clipboard")
+                    Label("剪貼簿與檔案", systemImage: "document.on.clipboard")
                 }
                 NavigationLink(value: "Notifications") {
                     Label("通知", systemImage: "bell.badge")

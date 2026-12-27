@@ -31,6 +31,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         getSettings()
         Task { @MainActor in AppUpdateController.shared.start() }
         ClipboardManager.shared.startMonitoring()
+        StorageRetentionCoordinator.shared.start()
         islandView = IslandView(
             hoverState: HoverState.IslandHoverState,
             appDelegate: self
@@ -71,6 +72,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.contentView = hostView
         window.orderFrontRegardless()
         space.windows.insert(window)
+        SystemAdjustmentController.shared.start()
         startKeepAliveTimer()
         preventAppNap()
     }
@@ -113,6 +115,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(token)
             loginObserverToken = nil
         }
+        SystemAdjustmentController.shared.stop()
         HotKeyManager.shared.unregisterHotKey()
         SystemAudioSpectrumEngine.shared.shutdownImmediately()
         NetworkSpeedTester.shared.stopTest(resetToIdle: false)
@@ -122,6 +125,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         RemoteInputInterceptor.shared.ConnectSocket?.stop()
         screenMonitor = nil
+        StorageRetentionCoordinator.shared.stop()
         ClipboardManager.shared.handleAppWillTerminate()
         DeleteAllCopyFile()
         space.destroy()

@@ -103,11 +103,12 @@ class VolumeFunc {
     }
     
     
-    static func setSystemVolume(_ volume: Float32) {
+    @discardableResult
+    static func setSystemVolume(_ volume: Float32) -> Bool {
         guard let dev = defaultOutputDevice(),
               let path = probeVolumePath(dev) else {
             // 外接 HDMI/DP 多半會走到這裡：沒有硬體音量
-            return
+            return false
         }
         let v = max(0, min(1, volume))
         let size = UInt32(MemoryLayout<Float32>.size)
@@ -121,12 +122,13 @@ class VolumeFunc {
                 mElement: kAudioObjectPropertyElementMain
             )
             var vv = v
-            _ = AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &vv)
-            return
+            if AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &vv) == noErr { return true }
         }
         
         // 退到左右聲道：至少寫到一個即可
-        for ch in path.channels {
+        var success = false
+        let channels: [UInt32] = path.useVirtualMaster ? [1, 2] : path.channels
+        for ch in channels {
             if isSettable(dev, kAudioDevicePropertyVolumeScalar,
                           kAudioDevicePropertyScopeOutput, ch) {
                 var addr = AudioObjectPropertyAddress(
@@ -135,37 +137,41 @@ class VolumeFunc {
                     mElement: ch
                 )
                 var vv = v
-                _ = AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &vv)
+                if AudioObjectSetPropertyData(dev, &addr, 0, nil, size, &vv) == noErr { success = true }
             }
         }
+        return success
     }
     
     
-    static func isSystemMuted() -> Bool {
+    static func isSystemMuted() -> Bool { systemMuteState() ?? false }
+
+    static func systemMuteState() -> Bool? {
+        guard let dev = defaultOutputDevice() else { return nil }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard hasProperty(dev, addr.mSelector, addr.mScope, addr.mElement) else { return nil }
+        var m: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &m) == noErr ? (m != 0) : nil
+    }
+    
+    
+    @discardableResult
+    static func setSystemMute(_ mute: Bool) -> Bool {
         guard let dev = defaultOutputDevice() else { return false }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        guard hasProperty(dev, addr.mSelector, addr.mScope, addr.mElement) else { return false }
-        var m: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &m) == noErr ? (m != 0) : false
-    }
-    
-    
-    static func setSystemMute(_ mute: Bool) {
-        guard let dev = defaultOutputDevice() else { return }
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
         guard hasProperty(dev, addr.mSelector, addr.mScope, addr.mElement),
-              isSettable(dev, addr.mSelector, addr.mScope, addr.mElement) else { return }
+              isSettable(dev, addr.mSelector, addr.mScope, addr.mElement) else { return false }
         var m: UInt32 = mute ? 1 : 0
-        _ = AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &m)
+        return AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &m) == noErr
     }
     
     

@@ -674,6 +674,27 @@ final class ClipboardManager: ObservableObject {
         scheduleAutoSaveIfNeeded()
     }
 
+    // Auto-expiry affects CopyBook history only, not the current system
+    // pasteboard, external file references, or pinned records.
+    func expireHistory(hours: Int, now: Date = Date()) {
+        let expired = entries.filter {
+            !$0.isPinned && StorageRetentionPolicy.isExpired($0.createdAt, hours: hours, now: now)
+        }
+        guard !expired.isEmpty else { return }
+        let ids = Set(expired.map(\.id))
+        entries.removeAll { ids.contains($0.id) }
+        let remainingMedia = Set(entries.compactMap { $0.content.associatedMediaFileName })
+        for entry in expired {
+            if let fileName = entry.content.associatedMediaFileName, !remainingMedia.contains(fileName) {
+                deleteMediaFileAsync(fileName)
+            }
+            thumbnailCache.removeObject(forKey: Self.thumbnailKey(for: entry))
+        }
+        if let toastEntry, ids.contains(toastEntry.id) { self.toastEntry = nil }
+        if let lastCopiedEntryID, ids.contains(lastCopiedEntryID) { self.lastCopiedEntryID = nil }
+        scheduleAutoSaveIfNeeded()
+    }
+
     func remove(_ entry: ClipboardEntry) {
         guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
         let removed = entries.remove(at: index)
@@ -1114,7 +1135,8 @@ final class ClipboardManager: ObservableObject {
 
     private func deleteMediaFileAsync(_ fileName: String) {
         storageQueue.async {
-            let url = Self.mediaDirectory.appendingPathComponent(fileName)
+            let url = Self.mediaDirectory.appendingPathComponent(fileName).standardizedFileURL
+            guard StorageRetentionPolicy.owns(url, within: Self.mediaDirectory) else { return }
             try? FileManager.default.removeItem(at: url)
         }
     }

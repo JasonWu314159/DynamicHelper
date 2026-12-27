@@ -28,48 +28,44 @@ class FileStorage: ObservableObject {
     var lastScrollFileID:UUID? = nil
     
     struct FileEntry: Identifiable, Equatable {
-        let id: UUID = UUID()
+        let id: UUID
         let RealUrl: URL
         let fileName: String
-        private let importedStorageURL: URL?
+        let addedAt = Date()
+        let storageURL: URL
         
         var isClicked: Bool = false
         
         var icon: NSImage = NSImage()
         
 
-        var storageURL: URL {
-            importedStorageURL ?? FileStorage.storageFolder.appendingPathComponent(fileName)
-        }
-        
-        init(url: URL) {
-//            assert(!Thread.isMainThread)
-            
+        init?(url: URL) {
+            let entryID = UUID()
+            self.id = entryID
             self.RealUrl = url
             self.fileName = url.lastPathComponent
-            self.importedStorageURL = nil
+            // Separate copies by entry, so expiring one file cannot delete
+            // a different file with the same name or a newly re-added item.
+            let folder = FileStorage.storageFolder.appendingPathComponent("local-\(entryID.uuidString)", isDirectory: true)
+            self.storageURL = folder.appendingPathComponent(fileName)
+            guard StorageRetentionPolicy.owns(storageURL, within: FileStorage.storageFolder) else { return nil }
             do {
-                try FileManager.default.createDirectory(
-                at: storageURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
-            }catch{
-                print("can't create directory")
-            }
-            do{
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 try FileManager.default.copyItem(at: url, to: storageURL)
-            }catch{
-                print("can't copyItem from \(url) to \(storageURL)")
+            } catch {
+                try? FileManager.default.removeItem(at: folder)
+                return nil
             }
-            print("storageURL:\(storageURL)")
             icon = FileStorage.FileEntry.getIcon(url: storageURL)
         }
-        
+
         /// The remote receiver has already atomically stored this file in a
         /// unique batch directory inside CopiedItems. Do not copy it again.
         fileprivate init(alreadyStored url: URL) {
+            id = UUID()
             RealUrl = url
             fileName = url.lastPathComponent
-            importedStorageURL = url
+            storageURL = url
             icon = NSImage(systemSymbolName: "doc", accessibilityDescription: nil) ?? NSImage()
         }
 
@@ -146,6 +142,7 @@ class FileStorage: ObservableObject {
     @Published var Files: [FileEntry] = []
     var lastScrollPos: CGFloat = 0
     private var inFlightURLs: Set<URL> = []
+    private var expiryProtectedUntil: [UUID: Date] = [:]
     
     init(){
 //        appendFileEntry
@@ -197,7 +194,7 @@ class FileStorage: ObservableObject {
             let entry = FileEntry(url: url)
             DispatchQueue.main.async {
                 self.inFlightURLs.remove(url)
-                if !self.FileisExist(url: url) {
+                if let entry, !self.FileisExist(url: url) {
                     self.Files.append(entry)
                     RemoteFileTransfer.shared.offerShelfFiles([entry.storageURL])
                 }
@@ -223,6 +220,41 @@ class FileStorage: ObservableObject {
                     if let index = self.Files.firstIndex(where: { $0.id == entry.id }) {
                         self.Files[index].icon = icon
                     }
+                }
+            }
+        }
+    }
+
+    func protectFromExpiry(id: UUID) {
+        expiryProtectedUntil[id] = Date().addingTimeInterval(60)
+    }
+
+    func expireShelf(hours: Int, now: Date = Date()) {
+        // A provider can read an imported file after the drop completes.
+        // Do not remove shelf copies during mouse drags or active transfers.
+        guard NSEvent.pressedMouseButtons == 0, !RemoteFileTransfer.shared.isTransferInProgress else { return }
+        expiryProtectedUntil = expiryProtectedUntil.filter { $0.value > now }
+        let expired = Files.filter {
+            (expiryProtectedUntil[$0.id] ?? .distantPast) <= now &&
+            StorageRetentionPolicy.isExpired($0.addedAt, hours: hours, now: now)
+        }
+        guard !expired.isEmpty else { return }
+        let ids = Set(expired.map(\.id))
+        Files.removeAll { ids.contains($0.id) }
+        if let lastScrollFileID, ids.contains(lastScrollFileID) { self.lastScrollFileID = nil }
+        let remainingURLs = Set(Files.map { $0.storageURL.standardizedFileURL })
+        let root = Self.storageFolder
+        // Do not use RealUrl here: local shelf items point to original files.
+        // Expiry is local; it does not issue remove commands to Windows.
+        let urls = Set(expired.map { $0.storageURL.standardizedFileURL }).subtracting(remainingURLs)
+        DispatchQueue.global(qos: .utility).async {
+            for url in urls where StorageRetentionPolicy.owns(url, within: root) {
+                try? FileManager.default.removeItem(at: url)
+                let parent = url.deletingLastPathComponent()
+                if parent.lastPathComponent.hasPrefix("local-"),
+                   StorageRetentionPolicy.owns(parent, within: root),
+                   (try? FileManager.default.contentsOfDirectory(atPath: parent.path).isEmpty) == true {
+                    try? FileManager.default.removeItem(at: parent)
                 }
             }
         }

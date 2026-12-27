@@ -15,6 +15,10 @@ struct FundationSetting: View {
     @AppStorage(InteractionPreferences.powerToast) private var powerToast = true
     @AppStorage(InteractionPreferences.headphoneToast) private var headphoneToast = true
 
+    @AppStorage(InteractionPreferences.volumeHUD) private var volumeHUD = true
+    @AppStorage(InteractionPreferences.brightnessHUD) private var brightnessHUD = true
+    @ObservedObject private var systemAdjustment = SystemAdjustmentController.shared
+
     @ObservedObject private var updates = AppUpdateController.shared
 
     @State private var homeViewType = IslandTypeManager.shared.defaultWindowType
@@ -116,6 +120,18 @@ struct FundationSetting: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("音量與亮度提示") {
+                Toggle("以動態島取代系統音量提示", isOn: $volumeHUD)
+                Toggle("以動態島取代系統亮度提示", isOn: $brightnessHUD)
+                Text(systemAdjustment.status)
+                    .font(.caption).foregroundStyle(.secondary)
+                if volumeHUD || brightnessHUD {
+                    Button("授權／重新連接按鍵攔截") { systemAdjustment.requestPermissions() }
+                    Text("遠端控制期間不會顯示本機動態島提示。未支援的硬體、展開中的大窗和等待確認的計時通知保留系統原生操作。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
             Section("軟體更新") {
                 LabeledContent("目前版本") {
                     Text("\(updates.currentVersion) (\(updates.currentBuild))")
@@ -170,6 +186,8 @@ struct FundationSetting: View {
             ScreenMonitor.invalidateCache()
             screens = getAllScreenInfo()
         }
+        .onChange(of: volumeHUD) { _, _ in systemAdjustment.refresh() }
+        .onChange(of: brightnessHUD) { _, _ in systemAdjustment.refresh() }
         .onChange(of: appearance) { _, _ in
             guard !IslandTypeManager.hasNotch else { return }
             IslandTypeManager.shared.OutsideChangeIslandType(to: .hide, Animate: false, EnforceChange: true)
@@ -183,5 +201,7 @@ struct FundationSetting: View {
         unlockAnimation = true
         powerToast = true
         headphoneToast = true
+        volumeHUD = true
+        brightnessHUD = true
     }
 }

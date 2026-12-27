@@ -48,6 +48,7 @@ enum IslandAppearance: String, CaseIterable, Identifiable {
         case .onMusicChanging: return CGSize(width: 210, height: 56)
         case .onCharge: return CGSize(width: 225, height: 34)
         case .onCopy: return CGSize(width: 210, height: 34)
+        case .onSystemAdjustment: return CGSize(width: 210, height: 44)
         case .onHeadphones: return CGSize(width: 150, height: 32)
         case .RemoteControl: return CGSize(width: 230, height: 34)
         case .gameMode: return CGSize(width: 440, height: 34)

@@ -131,6 +131,7 @@ struct FileInfoView: View  {
             .padding(.horizontal,6)
             .onDrag {
                 let f = file
+                storedFiles.protectFromExpiry(id: f.id)
                 let provider = FileStorage.createUnifiedItemProvider(for: f.RealUrl)
                 if NSEvent.modifierFlags.contains(.command) {
                     let targetStorageURL = f.storageURL

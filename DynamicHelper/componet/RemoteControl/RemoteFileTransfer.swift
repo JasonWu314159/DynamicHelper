@@ -53,6 +53,12 @@ final class RemoteFileTransfer: ObservableObject {
     private let lock = NSLock()
     private var session: Session?
     private var busy = false
+    // Read-only status for local shelf retention; no protocol changes.
+    var isTransferInProgress: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return busy
+    }
     // UI and pasteboard are main-thread only.
     @Published private(set) var status = "尚未傳輸檔案"
     @Published private(set) var received: [URL] = []

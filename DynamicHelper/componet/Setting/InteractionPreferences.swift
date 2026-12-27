@@ -4,6 +4,8 @@ import Foundation
 enum InteractionPreferences {
     static let unlockAnimation = "Island.event.unlockAnimation"
     static let powerToast = "Island.event.powerToast"
+    static let volumeHUD = "Island.event.volumeHUD"
+    static let brightnessHUD = "Island.event.brightnessHUD"
     static let headphoneToast = "Island.event.headphoneToast"
     static let animation = "Island.animation"
     static let idleCapsule = "Island.idleCapsule"

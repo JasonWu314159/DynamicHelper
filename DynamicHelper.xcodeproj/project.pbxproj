@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D48000012FE1000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = D48000022FE1000000000002 /* Sparkle */; };
 		9608965F2E3C695800263E9E /* LaunchAtLogin in Frameworks */ = {isa = PBXBuildFile; productRef = 9608965E2E3C695800263E9E /* LaunchAtLogin */; };
 		962613872E83057800A7A343 /* Inspect in Frameworks */ = {isa = PBXBuildFile; productRef = 962613862E83057800A7A343 /* Inspect */; };
 		9661989F2E96690E001351AD /* mediaremote-adapter.pl in Resources */ = {isa = PBXBuildFile; fileRef = 9661989C2E96690E001351AD /* mediaremote-adapter.pl */; };
@@ -63,6 +64,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				962613872E83057800A7A343 /* Inspect in Frameworks */,
+				D48000012FE1000000000001 /* Sparkle in Frameworks */,
 				966198A22E9669E1001351AD /* MediaRemoteAdapter.framework in Frameworks */,
 				9608965F2E3C695800263E9E /* LaunchAtLogin in Frameworks */,
 				966C14212DF5A19100FD1497 /* libIOReport.tbd in Frameworks */,
@@ -130,6 +132,7 @@
 			packageProductDependencies = (
 				9608965E2E3C695800263E9E /* LaunchAtLogin */,
 				962613862E83057800A7A343 /* Inspect */,
+				D48000022FE1000000000002 /* Sparkle */,
 			);
 			productName = DynamicHelper;
 			productReference = 966C13A52DF5A15C00FD1497 /* DynamicHelper.app */;
@@ -162,6 +165,7 @@
 			packageReferences = (
 				9608965D2E3C695800263E9E /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */,
 				962613852E83057800A7A343 /* XCRemoteSwiftPackageReference "SwiftUI-Inspect" */,
+				D48000032FE1000000000003 /* XCRemoteSwiftPackageReference "Sparkle" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 966C13A62DF5A15C00FD1497 /* Products */;
@@ -439,6 +443,14 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		D48000032FE1000000000003 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.11.1;
+			};
+		};
 		9608965D2E3C695800263E9E /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/sindresorhus/LaunchAtLogin-Modern";
@@ -458,6 +470,11 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		D48000022FE1000000000002 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D48000032FE1000000000003 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
 		9608965E2E3C695800263E9E /* LaunchAtLogin */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 9608965D2E3C695800263E9E /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */;

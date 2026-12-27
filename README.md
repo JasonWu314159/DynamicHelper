@@ -50,6 +50,10 @@ Some features use private macOS APIs and may change behavior after a system upda
 
 Use matching builds for the shared file shelf and CopyBook text sync. The current implementation can start syncing existing shelf items and recent CopyBook text as soon as the Windows client connects. Use this feature on a trusted LAN only, and keep its ports off the public internet.
 
+## GitHub software updates
+
+See [RELEASING.md](RELEASING.md) for signing setup and release packaging.
+
 ## License
 
 DynamicHelper is developed for personal use. You may use, modify, and share it for non-commercial purposes.

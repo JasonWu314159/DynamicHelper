@@ -29,6 +29,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Clean any orphaned CopiedItems left behind if a previous session crashed or force-quit
         DeleteAllCopyFile()
         getSettings()
+        Task { @MainActor in AppUpdateController.shared.start() }
         ClipboardManager.shared.startMonitoring()
         islandView = IslandView(
             hoverState: HoverState.IslandHoverState,

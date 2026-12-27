@@ -1,0 +1,3 @@
+# Local build and signed distribution artifacts
+/.build/
+/dist/

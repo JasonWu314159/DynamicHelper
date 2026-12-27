@@ -50,6 +50,10 @@ open DynamicHelper.xcodeproj
 
 共享檔案拖曳區與 CopyBook 文字同步需要兩端使用相互對應的新版。現行版本可能在 Windows 用戶端連線時立即同步檔案架上的項目和近期 CopyBook 文字。請僅在受信任的區域網路使用，並避免將連接埠對外開放。
 
+## GitHub 軟體更新
+
+發布與簽章設定請見 [RELEASING.md](RELEASING.md)。
+
 ## 授權
 
 DynamicHelper 為個人用途開發，歡迎在非商業用途下使用、修改與分享。

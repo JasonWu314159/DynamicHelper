@@ -15,6 +15,8 @@ struct FundationSetting: View {
     @AppStorage(InteractionPreferences.powerToast) private var powerToast = true
     @AppStorage(InteractionPreferences.headphoneToast) private var headphoneToast = true
 
+    @ObservedObject private var updates = AppUpdateController.shared
+
     @State private var homeViewType = IslandTypeManager.shared.defaultWindowType
     @State private var selectedScreenPosition = defaultWindowPos
     @State private var screens = getAllScreenInfo()
@@ -114,11 +116,29 @@ struct FundationSetting: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("其他") {
-                LabeledContent("版本") {
-                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
+            Section("軟體更新") {
+                LabeledContent("目前版本") {
+                    Text("\(updates.currentVersion) (\(updates.currentBuild))")
                         .foregroundStyle(.secondary)
                 }
+                if updates.installationAvailable {
+                    Toggle("自動檢查更新", isOn: Binding(
+                        get: { updates.automaticallyChecks },
+                        set: { updates.setAutomaticChecks($0) }
+                    ))
+                }
+                Button("檢查更新…") { updates.checkForUpdates() }
+                    .disabled(!updates.canCheckForUpdates)
+                if !updates.status.isEmpty {
+                    Text(updates.status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Link("GitHub Releases", destination: GitHubReleaseLookup.releasesURL)
+            }
+
+            Section("其他") {
                 LabeledContent("耳機 3D 模型") {
                     VStack(alignment: .trailing, spacing: 3) {
                         Link("Taohid Animation", destination: URL(string: "https://sketchfab.com/3d-models/apple-airpods-realistic-3d-model-df042b48654d4deebe120f4527c2d2cc")!)
@@ -139,6 +159,7 @@ struct FundationSetting: View {
         .formStyle(.grouped)
         .navigationTitle("基本設定")
         .onAppear {
+            updates.start()
             homeViewType = IslandTypeManager.shared.defaultWindowType
             selectedScreenPosition = defaultWindowPos
             screens = getAllScreenInfo()

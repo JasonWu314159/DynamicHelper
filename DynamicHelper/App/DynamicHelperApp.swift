@@ -10,6 +10,7 @@ import SwiftUI
 @main
 struct DynamicHelperApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @ObservedObject private var updates = AppUpdateController.shared
     var body: some Scene {
         MenuBarExtra("DynamicHelper", systemImage: "macbook.gen2") {
             Text("動態劉海")
@@ -17,6 +18,11 @@ struct DynamicHelperApp: App {
                 appDelegate.showSettingsWindow()
             }
             .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
+            Button("檢查更新…") {
+                updates.checkForUpdates()
+                if !updates.installationAvailable { appDelegate.showSettingsWindow() }
+            }
+            .disabled(!updates.canCheckForUpdates)
             Divider()
             Button("重啟動態劉海") {
                 guard let bundleIdentifier = Bundle.main.bundleIdentifier else { return }

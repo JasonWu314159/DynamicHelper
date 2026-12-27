@@ -4,13 +4,29 @@
 <dict>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>用於即時分析系統音訊頻譜並顯示於動態劉海</string>
-    <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>在時鐘分頁顯示你的行事曆與即將到來的行程；本功能不修改行事曆資料。</string>
-    <key>NSRemindersFullAccessUsageDescription</key>
-    <string>在時鐘分頁顯示未完成的提醒事項；本功能不修改提醒事項。</string>
-    <key>NSCalendarsUsageDescription</key>
-    <string>用於在時鐘分頁顯示行事曆。</string>
-    <key>NSRemindersUsageDescription</key>
-    <string>用於在時鐘分頁顯示提醒事項。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>在時鐘分頁顯示你的行事曆與即將到來的行程；本功能不修改行事曆資料。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>用於在時鐘分頁顯示行事曆。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>在時鐘分頁顯示未完成的提醒事項；本功能不修改提醒事項。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>用於在時鐘分頁顯示提醒事項。</string>
+	<key>SUAllowsPackageUpdates</key>
+	<false/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/JasonWu314159/DynamicHelper/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>UrA1fYvw8/112/Oe+Q5/7QrPNBE4whN32kRhhoe6jgE=</string>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>

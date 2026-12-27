@@ -1,6 +1,6 @@
 // SmartAssistantTools.swift
 // On-demand system snapshots and a closed, user-selected command list.
-// No timers, shell execution, external services, or dependency on the hardware dashboard.
+// No shell execution, external services, or dependency on the hardware dashboard.
 
 import SwiftUI
 import AppKit
@@ -225,6 +225,7 @@ private struct SmartAssistantCommandsView: View {
             TextField("搜尋功能或輸入問題…", text: $query).textFieldStyle(.roundedBorder)
             ScrollView {
                 VStack(spacing: 6) {
+                    MacWarmupCommand(query: query)
                     ForEach(matches) { item in
                         Button { item.action() } label: {
                             HStack(spacing: 11) {
@@ -267,7 +268,7 @@ private struct SmartAssistantCommandsView: View {
                     }
                 }
             }
-            Text("指令只會開啟你明確點選的 App 或資料夾；AI 問答不具有系統操作權限。")
+            Text("快速指令由你手動執行；AI 問答不具有系統操作權限。")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(20)
         .onChange(of: query) { _, _ in searchTask?.cancel(); isSearching = false; recentPDFs = nil; searchError = nil }
@@ -275,7 +276,7 @@ private struct SmartAssistantCommandsView: View {
     }
 }
 
-/// One isolated window for read-only tools; switching tools does not affect the island or clipboard.
+/// One window for diagnostics and commands; switching tools does not affect the island or clipboard.
 @MainActor
 final class SmartAssistantToolWindow: NSWindowController, NSWindowDelegate {
     private static var current: SmartAssistantToolWindow?

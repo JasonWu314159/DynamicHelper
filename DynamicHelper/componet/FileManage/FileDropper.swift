@@ -129,39 +129,35 @@ struct FileInfoView: View  {
             }
             .clipped()
             .padding(.horizontal,6)
-            .onDrag {
-                let f = file
-                storedFiles.protectFromExpiry(id: f.id)
-                let provider = FileStorage.createUnifiedItemProvider(for: f.RealUrl)
-                if NSEvent.modifierFlags.contains(.command) {
-                    let targetStorageURL = f.storageURL
-                    storedFiles.Files.removeAll { $0 == file }
-                    // An imported remote file is itself the provider source.
-                    // Keep its bytes until the shelf is cleaned, since the
-                    // destination can request its representation asynchronously.
-                    if f.RealUrl.standardizedFileURL != targetStorageURL.standardizedFileURL {
-                        DispatchQueue.global(qos: .utility).async {
-                            try? FileManager.default.removeItem(at: targetStorageURL)
+            .overlay {
+                ShelfDragSource(file: file, onClick: { flags in
+                    let c = file.isClicked
+                    if flags.contains(.command) {
+                        NSWorkspace.shared.open(file.RealUrl)
+                    } else if flags.contains(.option) {
+                        NSWorkspace.shared.activateFileViewerSelecting([file.RealUrl])
+                    } else if !flags.contains(.shift) {
+                        for i in storedFiles.Files.indices {
+                            storedFiles.Files[i].isClicked = false
                         }
                     }
-                }
-                return provider
-            }
-            .onTapGesture {
-                let c = file.isClicked
-                if NSEvent.modifierFlags.contains(.command) {
-                    NSWorkspace.shared.open(file.RealUrl)
-                }
-                else if NSEvent.modifierFlags.contains(.option) {
-                    NSWorkspace.shared.activateFileViewerSelecting([file.RealUrl])
-                }else if NSEvent.modifierFlags.contains(.shift) {
-                    
-                }else{
-                    for i in 0..<storedFiles.Files.count {
-                        storedFiles.Files[i].isClicked = false
+                    file.isClicked = !c
+                }, onStart: {
+                    storedFiles.protectFromExpiry(id: file.id)
+                }, onFinish: { dragged, remove, operation in
+                    storedFiles.protectFromExpiry(id: dragged.id)
+                    guard remove, !operation.isEmpty else { return }
+                    storedFiles.Files.removeAll { $0.id == dragged.id }
+                    // A received remote file is itself the source. Keep its
+                    // bytes until shelf cleanup, even after a successful drop.
+                    if dragged.RealUrl.standardizedFileURL != dragged.storageURL.standardizedFileURL {
+                        DispatchQueue.global(qos: .utility).async {
+                            try? FileManager.default.removeItem(at: dragged.storageURL)
+                        }
                     }
-                }
-                file.isClicked = !c
+                }, onRemove: {
+                    removeEntry()
+                })
             }
             
             if(isHovered){
@@ -194,26 +190,6 @@ struct FileInfoView: View  {
                 }
             }
         }
-        .contextMenu {
-            Button("打開") {
-                NSWorkspace.shared.open(file.RealUrl)
-            }
-            Divider()
-            Button("顯示於Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([file.RealUrl])
-            }
-            Divider()
-            Button("移除") {
-                isExist = false
-                let targetURL = file.storageURL
-                let targetFile = file
-                storedFiles.Files.removeAll { $0 == targetFile }
-                RemoteFileTransfer.shared.notifyShelfRemove(fileName: targetFile.fileName)
-                DispatchQueue.global(qos: .utility).async {
-                    try? FileManager.default.removeItem(at: targetURL)
-                }
-            }
-        }
         .onHover{ hovering in
             isHovered = hovering
             if isExist {
@@ -221,6 +197,16 @@ struct FileInfoView: View  {
             }
         }
     }
+    private func removeEntry() {
+        isExist = false
+        let targetFile = file
+        storedFiles.Files.removeAll { $0.id == targetFile.id }
+        RemoteFileTransfer.shared.notifyShelfRemove(fileName: targetFile.fileName)
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: targetFile.storageURL)
+        }
+    }
+
 }
 
 

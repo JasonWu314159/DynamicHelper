@@ -56,7 +56,6 @@ class FileStorage: ObservableObject {
                 try? FileManager.default.removeItem(at: folder)
                 return nil
             }
-            icon = FileStorage.FileEntry.getIcon(url: storageURL)
         }
 
         /// The remote receiver has already atomically stored this file in a
@@ -69,54 +68,40 @@ class FileStorage: ObservableObject {
             icon = NSImage(systemSymbolName: "doc", accessibilityDescription: nil) ?? NSImage()
         }
 
-        static func getIcon(url u: URL) -> NSImage {
-            let ext = u.pathExtension.lowercased()
-            let isImage = ["png", "jpg", "jpeg", "heic", "bmp", "gif", "tiff"].contains(ext)
-            
-            if isImage, let fullImage = loadUncroppedImage(for: u, size: NSSize(width: 64, height: 64)) {
-                return fullImage
-            } else if let thumbnail = generateThumbnail(for: u, size: NSSize(width: 64, height: 64)) {
-                return thumbnail
-            } else {
-                // NSWorkspace.shared.icon is an AppKit API; fetch safely on main thread
-                let icon: NSImage
-                if Thread.isMainThread {
-                    icon = NSWorkspace.shared.icon(forFile: u.path)
-                } else {
-                    icon = DispatchQueue.main.sync {
-                        NSWorkspace.shared.icon(forFile: u.path)
+        // A lightweight placeholder is available immediately. No icon
+        // server or Quick Look IPC is permitted on the import/drag path.
+        static func placeholder(for url: URL) -> NSImage {
+            let type = UTType(filenameExtension: url.pathExtension)
+            let symbol: String
+            if url.hasDirectoryPath { symbol = "folder.fill" }
+            else if ShelfThumbnailPolicy.isArchive(url) { symbol = "doc.zipper" }
+            else if type?.conforms(to: .image) == true { symbol = "photo" }
+            else { symbol = "doc" }
+            return NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                ?? NSImage(systemSymbolName: "doc", accessibilityDescription: nil) ?? NSImage()
+        }
+
+        static func requestThumbnail(for url: URL, completion: @escaping (NSImage) -> Void) {
+            let type = UTType(filenameExtension: url.pathExtension)
+            // Archives only need a generic archive glyph. Generating a ZIP
+            // thumbnail provides no useful preview and can invoke extensions.
+            guard ShelfThumbnailPolicy.shouldRequestThumbnail(url) else { return }
+            let size = CGSize(width: 64, height: 64)
+            DispatchQueue.global(qos: .utility).async {
+                if type?.conforms(to: .image) == true,
+                   let image = loadUncroppedImage(for: url, size: size) {
+                    DispatchQueue.main.async { completion(image) }
+                    return
+                }
+                let request = QLThumbnailGenerator.Request(fileAt: url, size: size, scale: 2.0,
+                                                            representationTypes: .all)
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { thumbnail, _ in
+                    guard let cgImage = thumbnail?.cgImage else { return }
+                    DispatchQueue.main.async {
+                        completion(NSImage(cgImage: cgImage, size: size))
                     }
                 }
-                icon.size = NSSize(width: 64, height: 64)
-                return icon
             }
-        }
-        
-        static func generateThumbnail(for url: URL, size: CGSize) -> NSImage? {
-            let request = QLThumbnailGenerator.Request(fileAt: url, size: size, scale: 2.0, representationTypes: .all)
-
-            final class ThumbnailBox {
-                let lock = NSLock()
-                var image: NSImage?
-            }
-            let box = ThumbnailBox()
-            let semaphore = DispatchSemaphore(value: 0)
-
-            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { thumbnail, _ in
-                if let cgImage = thumbnail?.cgImage {
-                    let rendered = NSImage(cgImage: cgImage, size: size)
-                    box.lock.lock()
-                    box.image = rendered
-                    box.lock.unlock()
-                }
-                semaphore.signal()
-            }
-
-            _ = semaphore.wait(timeout: .now() + 1.0)
-            box.lock.lock()
-            let result = box.image
-            box.lock.unlock()
-            return result
         }
 
         static func loadUncroppedImage(for url: URL, size: CGSize) -> NSImage? {
@@ -194,8 +179,10 @@ class FileStorage: ObservableObject {
             let entry = FileEntry(url: url)
             DispatchQueue.main.async {
                 self.inFlightURLs.remove(url)
-                if let entry, !self.FileisExist(url: url) {
+                if var entry, !self.FileisExist(url: url) {
+                    entry.icon = FileEntry.placeholder(for: entry.storageURL)
                     self.Files.append(entry)
+                    self.requestThumbnail(for: entry)
                     RemoteFileTransfer.shared.offerShelfFiles([entry.storageURL])
                 }
             }
@@ -210,18 +197,20 @@ class FileStorage: ObservableObject {
         let newEntries = urls.filter {
             $0.resolvingSymlinksInPath().path.hasPrefix(root) &&
                 FileManager.default.fileExists(atPath: $0.path) && !FileisExist(url: $0)
-        }.map { FileEntry(alreadyStored: $0) }
+        }.map { url -> FileEntry in
+            var entry = FileEntry(alreadyStored: url)
+            entry.icon = FileEntry.placeholder(for: url)
+            return entry
+        }
         Files.append(contentsOf: newEntries)
         if let last = newEntries.last { lastScrollFileID = last.id }
-        DispatchQueue.global(qos: .utility).async {
-            for entry in newEntries {
-                let icon = FileEntry.getIcon(url: entry.RealUrl)
-                DispatchQueue.main.async {
-                    if let index = self.Files.firstIndex(where: { $0.id == entry.id }) {
-                        self.Files[index].icon = icon
-                    }
-                }
-            }
+        for entry in newEntries { requestThumbnail(for: entry) }
+    }
+
+    private func requestThumbnail(for entry: FileEntry) {
+        FileEntry.requestThumbnail(for: entry.storageURL) { [weak self] icon in
+            guard let self, let index = self.Files.firstIndex(where: { $0.id == entry.id }) else { return }
+            self.Files[index].icon = icon
         }
     }
 
@@ -232,7 +221,8 @@ class FileStorage: ObservableObject {
     func expireShelf(hours: Int, now: Date = Date()) {
         // A provider can read an imported file after the drop completes.
         // Do not remove shelf copies during mouse drags or active transfers.
-        guard NSEvent.pressedMouseButtons == 0, !RemoteFileTransfer.shared.isTransferInProgress else { return }
+        guard !ShelfDragSession.shared.isDragging, NSEvent.pressedMouseButtons == 0,
+              !RemoteFileTransfer.shared.isTransferInProgress else { return }
         expiryProtectedUntil = expiryProtectedUntil.filter { $0.value > now }
         let expired = Files.filter {
             (expiryProtectedUntil[$0.id] ?? .distantPast) <= now &&
@@ -288,56 +278,6 @@ class FileStorage: ObservableObject {
         return self.Files.contains(where: { $0.RealUrl == url })
     }
     
-    static func createUnifiedItemProvider(for srcURL: URL) -> NSItemProvider {
-        let provider = NSItemProvider()
-        provider.suggestedName = srcURL.lastPathComponent
-        
-        // ---- A) file-url / url ----
-        provider.registerObject(srcURL as NSURL, visibility: .all)
-        
-        // ---- B) data (loaded lazily only when receiver requests raw bytes) ----
-        let isRegularFile = (try? srcURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
-        if isRegularFile {
-            provider.registerDataRepresentation(forTypeIdentifier: UTType.data.identifier, visibility: .all) { completion in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    do {
-                        let data = try Data(contentsOf: srcURL, options: .mappedIfSafe)
-                        completion(data, nil)
-                    } catch {
-                        completion(nil, error)
-                    }
-                }
-                return nil
-            }
-            
-            // ---- C) image（若為影像檔）----
-            if let type = UTType(filenameExtension: srcURL.pathExtension),
-               type.conforms(to: .image) {
-                let typeID = type.identifier
-                provider.registerDataRepresentation(forTypeIdentifier: typeID, visibility: .all) { completion in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        do {
-                            let data = try Data(contentsOf: srcURL, options: .mappedIfSafe)
-                            completion(data, nil)
-                        } catch {
-                            completion(nil, error)
-                        }
-                    }
-                    return nil
-                }
-            }
-        }
-        
-        // ---- D) file representation（直接提供既有檔案 URL，避免每次拖出都在 /tmp 累積無主暫存檔）----
-        let promisedType = (UTType(filenameExtension: srcURL.pathExtension) ?? .data).identifier
-        provider.registerFileRepresentation(forTypeIdentifier: promisedType,
-                                            fileOptions: [],
-                                            visibility: .all) { completion in
-            completion(srcURL, false, nil)
-            return nil
-        }
-        return provider
-    }
 
 }
 

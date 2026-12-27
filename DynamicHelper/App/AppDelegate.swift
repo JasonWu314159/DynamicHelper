@@ -97,7 +97,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func startKeepAliveTimer() {
         keepAliveTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
+            guard let self = self, !ShelfDragSession.shared.isDragging else { return }
             self.window?.orderFrontRegardless()
         }
         timer.tolerance = 60

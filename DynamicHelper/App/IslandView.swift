@@ -11,6 +11,8 @@ import Combine
 
 struct IslandView: View {
     @ObservedObject var island = IslandTypeManager.shared
+    @ObservedObject private var shelfDrag = ShelfDragSession.shared
+    @State private var deferredShelfChange: IslandTypeManager.outsideChangeInfo?
     @ObservedObject private var musicMonitor = MusicPlaybackMonitor.shared
     @ObservedObject private var frontAppMonitor = FrontAppMonitor.shared
     @AppStorage(InteractionPreferences.activityPriority) private var activityPriority = CompactActivityKind.defaultOrderString
@@ -294,11 +296,27 @@ struct IslandView: View {
                 .onChange(of: island.isLock) { _, locked in
                     if !locked { advanceCompactHints() }
                 }
+                .onChange(of: shelfDrag.isDragging) { _, dragging in
+                    dragPollWorkItem?.cancel()
+                    dragPollWorkItem = nil
+                    guard !dragging else { return }
+                    hoverState.isDragger = false
+                    ViewSpace.AirDrop.isHovering = false
+                    ViewSpace.FileDrop.isHovering = false
+                    hoverState.isHovering = CGRect(x: 0, y: 0, width: windowWidth, height: windowHeight).contains(pointerInIsland())
+                    if let change = deferredShelfChange {
+                        deferredShelfChange = nil
+                        refreshWindowSize(change)
+                    } else if !island.isLock && !isContextMenuOpen {
+                        onHoverEvent(nil)
+                    }
+                    advanceCompactHints()
+                }
                 .onChange(of: hoverState.isDragger) {
                     if hoverState.isDragger {
                         dragPollStartUptime = ProcessInfo.processInfo.systemUptime
                         getMousePosition()
-                        onDraggerEvent(hoverState.isDragger)
+                        if !shelfDrag.isDragging { onDraggerEvent(hoverState.isDragger) }
                     } else {
                         dragPollWorkItem?.cancel()
                         dragPollWorkItem = nil
@@ -309,6 +327,7 @@ struct IslandView: View {
                     refreshWindowSize(change)
                 }
                 .onHover { hovering in
+                    if shelfDrag.isDragging { return }
                     if notificationPreview != nil {
                         hoverState.isHovering = hovering
                         handleNotificationHover(hovering)
@@ -350,6 +369,9 @@ struct IslandView: View {
     func getMousePosition() {
         dragPollWorkItem?.cancel()
         dragPollWorkItem = nil
+        // Outgoing drags use AppKit's native position callback, never a
+        // separate 20 Hz WindowServer mouse-position polling loop.
+        guard !shelfDrag.isDragging else { return }
         
         // Safety guard: if an external drag was aborted (e.g. Esc / Space switch) and SwiftUI left isDragger stuck true,
         // release it once mouse button is no longer held or after 15s so the 20Hz loop can never spin forever.
@@ -535,7 +557,7 @@ struct IslandView: View {
 
     private var canPresentCompactHint: Bool {
         let current = pendingTargetType ?? island.getNowIslandType()
-        return current.level < IslandTypeManager.StandardSizeLevel &&
+        return !shelfDrag.isDragging && current.level < IslandTypeManager.StandardSizeLevel &&
             !island.isLock && !hoverState.isDragger && !isContextMenuOpen
     }
 
@@ -604,6 +626,7 @@ struct IslandView: View {
     // the notification queue's original order, capacity, age and filtering.
     @discardableResult
     private func advanceCompactHints() -> Bool {
+        guard !shelfDrag.isDragging else { return false }
         let allowsNotificationPlayback = IslandNotificationPreferences.allowsPlayback(
             music: musicMonitor.isPlaying, game: frontAppMonitor.isFrontAppGame)
         if !allowsNotificationPlayback {
@@ -762,6 +785,14 @@ struct IslandView: View {
     }
 
     func refreshWindowSize(_ change: IslandTypeManager.outsideChangeInfo) {
+        // A native drag owns the source view and window until its end callback.
+        // Do not remove the view or resize the overlay during cross-process handoff.
+        if shelfDrag.isDragging {
+            if change.Enforce || change.type.level >= IslandTypeManager.StandardSizeLevel {
+                deferredShelfChange = change
+            }
+            return
+        }
         if SystemAdjustmentController.remoteActive {
             pendingCompactHints.removeAll { $0.type == .onSystemAdjustment }
             if activeCompactHint == .onSystemAdjustment { cancelCompactHint() }
@@ -897,6 +928,7 @@ struct IslandView: View {
     }
     
     func onHoverEvent(_ hovering: Bool? = nil) {
+        if shelfDrag.isDragging { return }
         if notificationPreview != nil { return }
         let localPoint = pointerInIsland()
         let WindowRect = NSRect(

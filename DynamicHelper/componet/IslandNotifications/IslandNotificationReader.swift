@@ -1,5 +1,6 @@
 // Reads recently delivered notifications locally, without copying databases or logging content.
 import Foundation
+import CoreFoundation
 import SQLite3
 
 struct IslandNotification: Equatable {
@@ -25,6 +26,9 @@ final class IslandNotificationReader {
     private let database: URL
     private let remoteRoot: URL
     private var remoteVersions: [URL: Date] = [:]
+    #if DEBUG
+    private var diagnosedRemoteIconApps = Set<String>()
+    #endif
 
     init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         database = home.appendingPathComponent("Library/Group Containers/group.com.apple.usernoted/db2/db")
@@ -107,6 +111,13 @@ final class IslandNotificationReader {
                       date >= since, date <= Date().addingTimeInterval(2) else { continue }
                 let app = Self.clean(event["bundleIdentifier"]) ?? url.deletingLastPathComponent().lastPathComponent
                 let id = Self.clean(event["identifier"]) ?? Self.clean(item["AppNotificationIdentifier"]) ?? ""
+                #if DEBUG
+                if diagnosedRemoteIconApps.insert(app).inserted {
+                    let origin = Self.clean(event["bundleIdentifier"]) != nil ? "event" : "folder"
+                    let shape = UUID(uuidString: app) != nil ? "UUID" : app.contains(".") ? "bundle-like" : "other"
+                    print("[DH-REMOTE-ICON] source=\(origin), id-shape=\(shape), length=\(app.count); notification metadata: \(Self.iconFieldSummary(item))")
+                }
+                #endif
                 // Use only explicit application-name metadata, not sender or title.
                 let sourceName = Self.companionDisplayName(event: event, item: item)
                 result.append(IslandNotification(id: "remote-\(app)-\(id)-\(date.timeIntervalSinceReferenceDate)",
@@ -119,6 +130,44 @@ final class IslandNotificationReader {
         remoteVersions = remoteVersions.filter { present.contains($0.key) }
         return result
     }
+
+    #if DEBUG
+    // Only field names and data shapes are logged. Never print field values,
+    // notification text, attachment paths, App IDs or decoded image bytes.
+    private static func iconFieldSummary(_ item: [String: Any]) -> String {
+        var fields = Set<String>()
+        var budget = 512
+        func visit(_ value: Any, depth: Int) {
+            guard depth < 8, budget > 0 else { return }
+            budget -= 1
+            if let dictionary = value as? [String: Any] {
+                for (key, child) in dictionary {
+                    if key.localizedCaseInsensitiveContains("icon"), key.count <= 64,
+                       key.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+                           (48...57).contains($0) || $0 == 95 }) {
+                        let shape: String
+                        switch child {
+                        case let data as Data: shape = "data(\(data.count) bytes)"
+                        case is String: shape = "string"
+                        case let number as NSNumber: shape = CFGetTypeID(number) == CFBooleanGetTypeID() ? "boolean" : "number"
+                        case is Date: shape = "date"
+                        case is [String: Any]: shape = "dictionary"
+                        case is [Any]: shape = "array"
+                        default: shape = "other"
+                        }
+                        fields.insert("\(key):\(shape)")
+                    }
+                    if child is [String: Any] || child is [Any] { visit(child, depth: depth + 1) }
+                    if budget <= 0 { break }
+                }
+            } else if let values = value as? [Any] {
+                for child in values.prefix(32) { visit(child, depth: depth + 1) }
+            }
+        }
+        visit(item, depth: 0)
+        return fields.isEmpty ? "no icon fields" : fields.sorted().joined(separator: ", ")
+    }
+    #endif
 
     static func companionDisplayName(event: [String: Any], item: [String: Any]) -> String? {
         let names = [event["appDisplayName"], event["applicationDisplayName"], event["appName"],

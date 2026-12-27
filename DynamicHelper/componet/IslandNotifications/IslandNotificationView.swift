@@ -4,8 +4,13 @@ import AppKit
 
 struct IslandNotificationView: View {
     let notification: IslandNotification
+    @ObservedObject private var remoteIcons = IslandRemoteIconStore.shared
     var onConfirm: (() -> Void)? = nil
     var onOpen: ((URL) -> Void)? = nil
+
+    private var isPhoneNotification: Bool {
+        !notification.requiresAcknowledgement && notification.id.hasPrefix("remote-")
+    }
 
     private func symbol(for url: URL?) -> some View {
         Group {
@@ -17,6 +22,9 @@ struct IslandNotificationView: View {
                             .font(.system(size: 30, weight: .medium))
                             .foregroundStyle(.orange)
                     }
+            } else if isPhoneNotification || url == nil,
+                      let icon = remoteIcons.image(for: IslandNotificationAppIdentity.identifiers(for: notification)) {
+                Image(nsImage: icon).resizable().scaledToFit()
             } else if let url {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                     .resizable()
@@ -33,6 +41,18 @@ struct IslandNotificationView: View {
             }
         }
         .frame(width: 60, height: 60)
+        .overlay(alignment: .bottomTrailing) {
+            if isPhoneNotification {
+                Image(systemName: "iphone")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .frame(width: 21, height: 21)
+                    .background(.gray, in: Circle())
+                    .padding(.trailing, 1)
+                    .padding(.bottom, 1)
+                    .allowsHitTesting(false)
+            }
+        }
         .accessibilityHidden(true)
     }
 
@@ -44,6 +64,8 @@ struct IslandNotificationView: View {
                 .foregroundStyle(.white.opacity(0.70))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                .accessibilityLabel(isPhoneNotification ? "\(identity.name)，來自 iPhone" :
+                                    (notification.requiresAcknowledgement ? "計時器" : identity.name))
         }
         .frame(width: 80)
     }
@@ -113,6 +135,7 @@ struct IslandNotificationView: View {
 
 struct IslandNotificationSettings: View {
     @ObservedObject private var monitor = IslandNotificationMonitor.shared
+    @ObservedObject private var remoteIcons = IslandRemoteIconStore.shared
     @AppStorage(IslandNotificationMonitor.enabledKey) private var enabled = false
     @AppStorage(IslandNotificationMonitor.previewKey) private var preview = false
     @AppStorage(IslandNotificationPreferences.hideNativeBannerKey) private var hideNativeBanner = false
@@ -172,6 +195,10 @@ struct IslandNotificationSettings: View {
                     }
                 }
                 LabeledContent("狀態", value: monitor.status)
+                LabeledContent("iPhone 圖示", value: remoteIcons.status)
+                Button("重新檢查本機 iPhone 圖示快取") {
+                    remoteIcons.request(monitor.knownApps.flatMap(\.identifiers), force: true)
+                }.disabled(remoteIcons.isScanning)
             }
             Section("播放與優先級") {
                 Toggle("播放音樂時顯示通知", isOn: $duringMusic)
@@ -214,6 +241,8 @@ struct IslandNotificationSettings: View {
                                 if let url = IslandNotificationAppIdentity.applicationURL(for: app.identifiers) {
                                     Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                                         .resizable().scaledToFit().frame(width: 28, height: 28)
+                                } else if let icon = remoteIcons.image(for: app.identifiers) {
+                                    Image(nsImage: icon).resizable().scaledToFit().frame(width: 28, height: 28)
                                 } else {
                                     Image(systemName: "bell.fill")
                                         .foregroundStyle(.secondary)

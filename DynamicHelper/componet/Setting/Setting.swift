@@ -59,6 +59,9 @@ struct SettingsView: View {
                 NavigationLink(value: "Notifications") {
                     Label("通知", systemImage: "bell.badge")
                 }
+                NavigationLink(value: "Permissions") {
+                    Label("權限管理", systemImage: "hand.raised")
+                }
                 NavigationLink(value: "SmartAssistant") {
                     Label("Smart Assistant", systemImage: "sparkles")
                 }
@@ -81,6 +84,8 @@ struct SettingsView: View {
                     CopyBookSetting()
                 case "Notifications":
                     IslandNotificationSettings()
+                case "Permissions":
+                    PermissionSettings()
                 case "SmartAssistant":
                     SmartAssistantSettings()
                 default:

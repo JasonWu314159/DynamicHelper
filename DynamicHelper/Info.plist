@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>用於讀取 Apple Music 播放資訊及控制歌曲播放。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用於尋找及連接區域網路中的 Windows 裝置，提供遠端控制與剪貼簿、檔案同步功能。</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>用於即時分析系統音訊頻譜並顯示於動態劉海</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>

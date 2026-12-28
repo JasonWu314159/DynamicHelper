@@ -254,6 +254,7 @@ enum IslandRemoteIconScanner {
 final class IslandRemoteIconStore: ObservableObject {
     static let shared = IslandRemoteIconStore()
     @Published private(set) var images: [String: NSImage] = [:]
+    @Published private(set) var registeredRemoteIDs: Set<String> = []
     @Published private(set) var status = "尚未檢查本機 iPhone 圖示快取"
     @Published private(set) var isScanning = false
     private let queue = DispatchQueue(label: "DynamicHelper.RemoteNotificationIcons", qos: .utility)
@@ -265,6 +266,10 @@ final class IslandRemoteIconStore: ObservableObject {
 
     func image(for identifiers: [String]) -> NSImage? {
         identifiers.lazy.compactMap { self.images[IslandNotificationAppIdentity.normalize($0)] }.first
+    }
+
+    func hasRemoteIdentity(for identifiers: [String]) -> Bool {
+        identifiers.contains { registeredRemoteIDs.contains(IslandNotificationAppIdentity.normalize($0)) } || image(for: identifiers) != nil
     }
 
     // Main-thread caller. No disk/IPC work runs in the notification view or
@@ -326,6 +331,7 @@ final class IslandRemoteIconStore: ObservableObject {
                     updated[id] = NSImage(cgImage: image, size: NSSize(width: CGFloat(image.width), height: CGFloat(image.height)))
                 }
                 if !resolvedIcons.isEmpty { self.images = updated }
+                self.registeredRemoteIDs.formUnion(placeholderURLs.keys)
                 self.status = summary
                 print("[DH-REMOTE-ICON] \(summary); targets=\(ids.count)")
                 self.isScanning = false

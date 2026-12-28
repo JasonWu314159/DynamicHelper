@@ -210,3 +210,30 @@ precondition(alarmQueue.enqueue([alarm], now: queuedAt) == [alarm])
 precondition(alarmQueue.clear(keepingAcknowledgements: true).isEmpty)
 precondition(alarmQueue.dequeue(now: queuedAt.addingTimeInterval(3600)) == alarm)
 print("PASS: manual acknowledgement bypasses capacity/expiry and retained notifications preserve FIFO.")
+
+// Source badges survive restarts and never reset per-app preferences.
+let oldCatalogueJSON = """
+[{"id":"example.app","name":"Example","identifiers":["example.app"],"enabled":false,"previewHidden":true}]
+"""
+var badgeCatalogue = IslandNotificationAppCatalog(data: Data(oldCatalogueJSON.utf8))
+precondition(badgeCatalogue.apps.count == 1)
+precondition(badgeCatalogue.apps[0].receivedRemoteNotification == nil)
+let mirroredExample = IslandNotification(id: "remote-example", appIdentifier: "example.app", title: nil, body: nil, date: Date())
+precondition(badgeCatalogue.recordRemoteSources([mirroredExample]))
+precondition(!badgeCatalogue.recordRemoteSources([mirroredExample]))
+precondition(badgeCatalogue.apps[0].receivedRemoteNotification == true)
+precondition(!badgeCatalogue.apps[0].enabled && badgeCatalogue.apps[0].hidesPreview)
+precondition(!badgeCatalogue.recordRemoteSources([duo]))
+let restoredBadgeCatalogue = IslandNotificationAppCatalog(data: badgeCatalogue.encoded())
+precondition(restoredBadgeCatalogue.apps == badgeCatalogue.apps)
+let fakeResolve: (IslandNotification) -> IslandNotificationAppIdentity = {
+    .init(id: $0.appIdentifier, name: "Example", identifiers: [$0.appIdentifier], url: nil)
+}
+var freshBadgeCatalogue = IslandNotificationAppCatalog()
+precondition(freshBadgeCatalogue.record([duo], resolve: fakeResolve))
+precondition(freshBadgeCatalogue.apps[0].receivedRemoteNotification == true)
+precondition(freshBadgeCatalogue.record([notification], resolve: fakeResolve))
+precondition(freshBadgeCatalogue.apps.first(where: { $0.id == notification.appIdentifier })?.receivedRemoteNotification == nil)
+precondition(freshBadgeCatalogue.record([mirroredExample], resolve: fakeResolve))
+precondition(freshBadgeCatalogue.apps.first(where: { $0.id == notification.appIdentifier })?.receivedRemoteNotification == true)
+print("PASS: legacy catalogue decoding, mirrored source flags, persistence and preference preservation.")

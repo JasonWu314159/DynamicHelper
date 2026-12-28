@@ -2,6 +2,20 @@
 import SwiftUI
 import AppKit
 
+private struct PhoneNotificationBadge: View {
+    let size: CGFloat
+
+    var body: some View {
+        Image(systemName: "iphone")
+            .font(.system(size: size * 2 / 3, weight: .semibold))
+            .foregroundStyle(.black)
+            .frame(width: size, height: size)
+            .background(.gray, in: Circle())
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 struct IslandNotificationView: View {
     let notification: IslandNotification
     @ObservedObject private var remoteIcons = IslandRemoteIconStore.shared
@@ -47,14 +61,9 @@ struct IslandNotificationView: View {
         .frame(width: 60, height: 60)
         .overlay(alignment: .bottomTrailing) {
             if isPhoneNotification {
-                Image(systemName: "iphone")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.black)
-                    .frame(width: 21, height: 21)
-                    .background(.gray, in: Circle())
+                PhoneNotificationBadge(size: 21)
                     .padding(.trailing, 1)
                     .padding(.bottom, 1)
-                    .allowsHitTesting(false)
             }
         }
         .accessibilityHidden(true)
@@ -160,6 +169,25 @@ struct IslandNotificationSettings: View {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private func appIcon(_ app: IslandNotificationApp, url: URL?, isPhone: Bool) -> some View {
+        Group {
+            if isPhone, let icon = remoteIcons.image(for: app.identifiers) {
+                Image(nsImage: icon).resizable().scaledToFit()
+            } else if let url {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().scaledToFit()
+            } else if let icon = remoteIcons.image(for: app.identifiers) {
+                Image(nsImage: icon).resizable().scaledToFit()
+            } else {
+                Image(systemName: "bell.fill").foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 28, height: 28)
+        .overlay(alignment: .bottomTrailing) {
+            if isPhone { PhoneNotificationBadge(size: 12) }
+        }
+        .accessibilityHidden(true)
+    }
+
     var body: some View {
         Form {
             Section("通知") {
@@ -242,18 +270,15 @@ struct IslandNotificationSettings: View {
                             set: { monitor.setAppEnabled($0, id: app.id) }
                         )) {
                             HStack(spacing: 10) {
-                                if let url = IslandNotificationAppIdentity.applicationURL(for: app.identifiers) {
-                                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
-                                        .resizable().scaledToFit().frame(width: 28, height: 28)
-                                } else if let icon = remoteIcons.image(for: app.identifiers) {
-                                    Image(nsImage: icon).resizable().scaledToFit().frame(width: 28, height: 28)
-                                } else {
-                                    Image(systemName: "bell.fill")
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 28, height: 28)
-                                }
+                                let url = IslandNotificationAppIdentity.applicationURL(for: app.identifiers)
+                                // Older catalogues lack source metadata. A registered
+                                // remote placeholder provides positive evidence.
+                                let isPhone = app.receivedRemoteNotification == true ||
+                                    remoteIcons.hasRemoteIdentity(for: app.identifiers)
+                                appIcon(app, url: url, isPhone: isPhone)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(app.name)
+                                        .accessibilityLabel(isPhone ? "\(app.name)，來自 iPhone" : app.name)
                                     Text(app.id)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -288,6 +313,10 @@ struct IslandNotificationSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { remoteIcons.request(monitor.knownApps.flatMap(\.identifiers)) }
+        .onChange(of: monitor.knownApps.flatMap(\.identifiers)) { _, ids in
+            remoteIcons.request(ids)
+        }
         .onChange(of: enabled) { _, _ in monitor.reload() }
         .onChange(of: hideNativeBanner) { _, enabled in monitor.nativeBannerPreferenceChanged(enabled) }
         .onChange(of: nativeBannerMode) { _, _ in monitor.nativeBannerPreferenceChanged(hideNativeBanner) }

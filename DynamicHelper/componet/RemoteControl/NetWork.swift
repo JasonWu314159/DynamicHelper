@@ -8,6 +8,25 @@
 import Foundation
 import Darwin
 
+/// Best effort: a driver/AP may ignore or remap these markings. Failure must
+/// not prevent a valid LAN connection or fall back to another interface.
+enum RemoteInputQoS {
+    static func configure(_ fd: Int32, interactive: Bool = true) {
+        var service = Int32(interactive ? NET_SERVICE_TYPE_VO : NET_SERVICE_TYPE_BE)
+        var tos: Int32 = interactive ? 0xB8 : 0
+        let length = socklen_t(MemoryLayout<Int32>.size)
+        let serviceResult = setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service, length)
+        let serviceError = serviceResult < 0 ? errno : 0
+        let tosResult = setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, length)
+        let tosError = tosResult < 0 ? errno : 0
+        #if DEBUG
+        if serviceError != 0 || tosError != 0 {
+            print("遠端控制：socket QoS 設定未完全成功（service errno=\(serviceError), TOS errno=\(tosError)）")
+        }
+        #endif
+    }
+}
+
 /// A usable IPv4 endpoint on a physical LAN interface. Keep the address in
 /// network byte order so bind(), getsockname(), and broadcast arithmetic agree.
 struct RemoteLANInterface: Hashable {
@@ -106,6 +125,7 @@ struct RemoteLANInterface: Hashable {
             guard setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one,
                              socklen_t(MemoryLayout<Int32>.size)) == 0 else { return -1 }
         }
+        if !broadcast { RemoteInputQoS.configure(fd) }
         let flags = fcntl(fd, F_GETFL, 0)
         guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return -1 }
         keep = true
@@ -175,48 +195,6 @@ class UDPBroadcaster: NSObject {
     }
 }
 
-
-/// Windows fast-input wire format. All multibyte fields use network byte order.
-struct RemoteUDPInputPacket {
-    enum Kind: UInt8 { case mouseMove = 1, scroll = 2 }
-
-    let kind: Kind
-    let dx: Int64
-    let dy: Int64
-    var scrollX: Double = 0
-    var scrollY: Double = 0
-    var continuous = false
-
-    private static func scaledScroll(_ value: Double) -> Int16 {
-        guard value.isFinite else { return 0 }
-        return Int16(max(Double(Int16.min), min(Double(Int16.max), (value * 10).rounded())))
-    }
-
-    func encode(sequence: UInt32) -> Data {
-        var bytes = Data()
-        bytes.reserveCapacity(18)
-        func appendU32(_ value: UInt32) {
-            bytes.append(UInt8(truncatingIfNeeded: value >> 24))
-            bytes.append(UInt8(truncatingIfNeeded: value >> 16))
-            bytes.append(UInt8(truncatingIfNeeded: value >> 8))
-            bytes.append(UInt8(truncatingIfNeeded: value))
-        }
-        func appendI16(_ value: Int16) {
-            let bits = UInt16(bitPattern: value)
-            bytes.append(UInt8(truncatingIfNeeded: bits >> 8))
-            bytes.append(UInt8(truncatingIfNeeded: bits))
-        }
-        appendU32(0x44484D56)
-        appendU32(sequence)
-        bytes.append(kind.rawValue)
-        bytes.append(kind == .scroll && continuous ? 1 : 0)
-        appendI16(Int16(clamping: dx))
-        appendI16(Int16(clamping: dy))
-        appendI16(kind == .scroll ? Self.scaledScroll(scrollX) : 0)
-        appendI16(kind == .scroll ? Self.scaledScroll(scrollY) : 0)
-        return bytes
-    }
-}
 
 /// One pipe per listener generation. The queue retains this object until its
 /// blocking poll exits; stop() never closes a descriptor being polled.
@@ -389,12 +367,18 @@ class SocketServer {
     private var listenerWakeup: ListenerWakeup?
     private let listenerQueueKey = DispatchSpecificKey<UInt8>()
     private var connectedClients: [Int32: ClientInfo] = [:]
+    private var closingClients: Set<UUID> = []
     private let lock = NSLock()
     private let listenerQueue = DispatchQueue(label: "com.jason.DynamicHelper.remote.listener", qos: .utility)
     private let sendQueue = DispatchQueue(label: "com.jason.DynamicHelper.remote.tcp", qos: .userInteractive)
-    // Per-connection cache, rather than sharing an unbound socket across NICs.
-    // Access/close only under lock, including sendFastInput().
-    private var udpSockets: [UUID: Int32] = [:]
+    // Socket ownership and sequence numbers are independent of the TCP lock.
+    // Lifecycle operations acquire lock -> udpLock; UDP sends never acquire lock.
+    private struct UDPPeer {
+        let fd: Int32
+        let address: sockaddr_in
+    }
+    private let udpLock = NSLock()
+    private var udpPeers: [UUID: UDPPeer] = [:]
     private var udpSequence: UInt32 = 0
     private var pendingWrites: [UUID: Int] = [:]
     private let maxPendingWrites = 2048
@@ -538,6 +522,7 @@ class SocketServer {
             let intSize = socklen_t(MemoryLayout<Int32>.size)
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, intSize)
             setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &one, intSize)
+            RemoteInputQoS.configure(clientFD)
             setsockopt(clientFD, SOL_SOCKET, SO_KEEPALIVE, &one, intSize)
             var idle: Int32 = 5
             var interval: Int32 = 1
@@ -620,7 +605,8 @@ class SocketServer {
             lock.lock()
             let removed = connectedClients[fd]?.connectionID == info.connectionID
                 ? connectedClients.removeValue(forKey: fd) : nil
-            if let udpFD = udpSockets.removeValue(forKey: info.connectionID) { close(udpFD) }
+            removeUDPPeer(info.connectionID)
+            closingClients.remove(info.connectionID)
             close(fd) // read loop owns this descriptor
             lock.unlock()
             if let removed {
@@ -650,6 +636,8 @@ class SocketServer {
                           let request = try? JSONDecoder().decode(RemoteFileTransfer.Request.self,
                               from: Data(pending.dropFirst(filePrefix.count).prefix(newline - pending.startIndex - filePrefix.count))) else { break }
                     pending.removeSubrange(pending.startIndex...newline)
+                    // Bulk transfers must not contend in the voice queue.
+                    RemoteInputQoS.configure(fd, interactive: false)
                     RemoteFileTransfer.shared.handle(fd: fd, ip: info.ip, request: request, buffered: pending)
                     break
                 }
@@ -673,14 +661,24 @@ class SocketServer {
                 }
                 // Set up once, off the input callback thread. No matching physical
                 // interface or failed bind means TCP fallback, not unbound UDP.
-                let udpFD = client.udpPort > 0 ? (client.localInterface?.makeUDPSocket() ?? -1) : -1
+                var address = sockaddr_in()
+                address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                address.sin_family = UInt8(AF_INET)
+                address.sin_port = client.udpPort.bigEndian
+                let hasAddress = client.udpPort > 0 && inet_pton(AF_INET, client.ip, &address.sin_addr) == 1
+                let udpFD = hasAddress ? (client.localInterface?.makeUDPSocket() ?? -1) : -1
                 client.fastInputAvailable = udpFD >= 0
                 lock.lock()
                 let current = connectedClients[fd]?.connectionID == info.connectionID &&
+                    !closingClients.contains(info.connectionID) &&
                     !RemotePairingPolicy.isBlocked(name: name, os: os)
                 if current {
                     connectedClients[fd] = client
-                    if udpFD >= 0 { udpSockets[client.connectionID] = udpFD }
+                    if udpFD >= 0 {
+                        udpLock.lock()
+                        udpPeers[client.connectionID] = UDPPeer(fd: udpFD, address: address)
+                        udpLock.unlock()
+                    }
                 } else if udpFD >= 0 {
                     close(udpFD)
                 }
@@ -732,12 +730,15 @@ class SocketServer {
     func sendResponseAsync(_ message: String, to info: ClientInfo) -> Bool {
         let bytes = Data((message + "\n").utf8)
         lock.lock()
-        guard connectedClients[info.fd]?.connectionID == info.connectionID else {
+        guard connectedClients[info.fd]?.connectionID == info.connectionID,
+              !closingClients.contains(info.connectionID) else {
             lock.unlock()
             return false
         }
         let pending = pendingWrites[info.connectionID, default: 0]
         guard pending < maxPendingWrites else {
+            closingClients.insert(info.connectionID)
+            removeUDPPeer(info.connectionID)
             shutdown(info.fd, SHUT_RDWR)
             lock.unlock()
             return false
@@ -781,39 +782,40 @@ class SocketServer {
     func disconnect(_ info: ClientInfo) {
         lock.lock()
         if connectedClients[info.fd]?.connectionID == info.connectionID {
+            closingClients.insert(info.connectionID)
+            removeUDPPeer(info.connectionID)
             shutdown(info.fd, SHUT_RDWR)
         }
         lock.unlock()
     }
 
-    /// Return false only when the UDP path is unavailable, allowing TCP fallback.
-    /// UDP congestion may drop movement; do not accumulate stale movement in TCP.
+    // Safe to call while holding the TCP lock; never acquires it itself.
+    private func removeUDPPeer(_ id: UUID) {
+        udpLock.lock()
+        if let peer = udpPeers.removeValue(forKey: id) { close(peer.fd) }
+        udpLock.unlock()
+    }
+
+    /// Return false only when UDP is unavailable, allowing TCP fallback.
+    /// Congestion may drop movement; don't enqueue stale deltas in TCP.
     @discardableResult
     func sendFastInput(_ packet: RemoteUDPInputPacket, to info: ClientInfo) -> Bool {
-        guard info.udpPort > 0, info.localInterfaceIndex > 0 else { return false }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = info.udpPort.bigEndian
-        guard inet_pton(AF_INET, info.ip, &addr.sin_addr) == 1 else { return false }
-        lock.lock()
-        guard connectedClients[info.fd]?.connectionID == info.connectionID,
-              let udpFD = udpSockets[info.connectionID] else {
-            lock.unlock()
-            return false
-        }
+        udpLock.lock()
+        defer { udpLock.unlock() }
+        guard let peer = udpPeers[info.connectionID] else { return false }
         udpSequence &+= 1
-        let data = packet.encode(sequence: udpSequence)
-        let sent = data.withUnsafeBytes { raw in
-            withUnsafePointer(to: &addr) {
+        var address = peer.address
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: RemoteUDPInputPacket.byteCount) { bytes in
+            packet.encode(sequence: udpSequence, into: bytes)
+            let sent = withUnsafePointer(to: &address) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    sendto(udpFD, raw.baseAddress, raw.count, MSG_DONTWAIT, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    sendto(peer.fd, bytes.baseAddress, bytes.count, MSG_DONTWAIT, $0,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
+            let error = errno
+            return sent == bytes.count || (sent < 0 && (error == EWOULDBLOCK || error == EAGAIN || error == ENOBUFS))
         }
-        let err = errno
-        lock.unlock()
-        return sent == data.count || (sent < 0 && (err == EWOULDBLOCK || err == EAGAIN || err == ENOBUFS))
     }
 
     func getConnectedClients() -> [Int32: ClientInfo] {
@@ -829,11 +831,14 @@ class SocketServer {
         listenerCompletion = nil
         listenerWakeup?.signal()
         listenerWakeup = nil
-        for udpFD in udpSockets.values { close(udpFD) }
-        udpSockets.removeAll()
+        udpLock.lock()
+        for peer in udpPeers.values { close(peer.fd) }
+        udpPeers.removeAll()
+        udpLock.unlock()
         // Each reader closes its own FD after shutdown wakes read().
         for fd in connectedClients.keys { shutdown(fd, SHUT_RDWR) }
         connectedClients.removeAll()
+        closingClients.removeAll()
         lock.unlock()
         // Explicit stop/refresh must not return while the old listener is still
         // accepting connections. Avoid waiting on the listener from itself.

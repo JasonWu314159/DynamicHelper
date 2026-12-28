@@ -10,6 +10,8 @@ struct IslandNotificationApp: Codable, Identifiable, Equatable {
     var enabled: Bool
     // Optional preserves decoding of catalogues saved by older builds.
     var previewHidden: Bool? = nil
+    // Only positive source evidence is persisted. Older catalogues decode as unknown.
+    var receivedRemoteNotification: Bool? = nil
     var hidesPreview: Bool { previewHidden == true }
 }
 
@@ -86,7 +88,10 @@ struct IslandNotificationAppCatalog {
         for notification in notifications {
             let sourceIDs = Set(IslandNotificationAppIdentity.identifiers(for: notification))
             guard !sourceIDs.isEmpty else { continue }
-            if apps.contains(where: { sourceIDs.isSubset(of: Set($0.identifiers)) }) { continue }
+            if let index = apps.firstIndex(where: { sourceIDs.isSubset(of: Set($0.identifiers)) }) {
+                if notification.id.hasPrefix("remote-") { apps[index].receivedRemoteNotification = true }
+                continue
+            }
             let identity = resolve(notification)
             var identifiers = sourceIDs.union(identity.identifiers).union([identity.id])
             let matching = apps.filter { !identifiers.isDisjoint(with: $0.identifiers) || identifiers.contains($0.id) }
@@ -96,12 +101,30 @@ struct IslandNotificationAppCatalog {
                 name: identity.url != nil ? identity.name : (matching.first?.name ?? identity.name),
                 identifiers: identifiers.sorted(),
                 enabled: matching.isEmpty ? defaultEnabled : matching.allSatisfy(\.enabled),
-                previewHidden: matching.contains(where: \.hidesPreview)
+                previewHidden: matching.contains(where: \.hidesPreview),
+                receivedRemoteNotification: notification.id.hasPrefix("remote-") || matching.contains(where: { $0.receivedRemoteNotification == true }) ? true : nil
             )
             apps.removeAll { matched in matching.contains(where: { $0.id == matched.id }) }
             apps.append(entry)
         }
         return previous != apps
+    }
+
+    // A duplicate mirrored notification may not be admitted for playback.
+    // Mark existing identities without creating or merging app preferences.
+    @discardableResult
+    mutating func recordRemoteSources(_ notifications: [IslandNotification]) -> Bool {
+        var changed = false
+        for notification in notifications where notification.id.hasPrefix("remote-") {
+            let sourceIDs = Set(IslandNotificationAppIdentity.identifiers(for: notification))
+            guard !sourceIDs.isEmpty else { continue }
+            for index in apps.indices where apps[index].receivedRemoteNotification != true &&
+                (!sourceIDs.isDisjoint(with: apps[index].identifiers) || sourceIDs.contains(apps[index].id)) {
+                apps[index].receivedRemoteNotification = true
+                changed = true
+            }
+        }
+        return changed
     }
 
     @discardableResult

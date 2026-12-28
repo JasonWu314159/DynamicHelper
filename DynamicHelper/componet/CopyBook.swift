@@ -144,6 +144,7 @@ final class ClipboardManager: ObservableObject {
     private var isSleeping: Bool = false
     private var suppressRemoteBroadcast: Bool = false
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastObservedPlainText: SHA256.Digest?
     private let storageQueue = DispatchQueue(label: "com.dynamichelper.copybook.storage", qos: .utility)
     private let thumbnailCache = NSCache<NSString, NSImage>()
     private var pendingSaveWorkItem: DispatchWorkItem?
@@ -218,9 +219,16 @@ final class ClipboardManager: ObservableObject {
         guard !trimmed.isEmpty else { return }
         if updatePasteboard {
             let board = NSPasteboard.general
+            let incoming = RemoteClipboardEchoPolicy.fingerprint(text)
+            // If DeskIn has already delivered this value, never write it
+            // again. Leave a pending local change available to the monitor
+            // rather than discarding it or stripping its rich representations.
+            let current = Self.clipboardTextFingerprint(board)
+            guard RemoteClipboardEchoPolicy.needsPasteboardWrite(incoming: incoming, current: current) else { return }
             board.clearContents()
             board.setString(text, forType: .string)
             lastChangeCount = board.changeCount
+            lastObservedPlainText = incoming
         }
         guard isAutoRecordEnabled else { return }
         let bounded = text.count > Self.maxStoredTextLength ? String(text.prefix(Self.maxStoredTextLength)) : text
@@ -236,7 +244,11 @@ final class ClipboardManager: ObservableObject {
     /// existing recording settings even if the pasteboard has changed since
     /// the transfer began.
     func recordReceivedFiles(_ urls: [URL], sourceName: String, pasteboardUpdated: Bool) {
-        if pasteboardUpdated { lastChangeCount = NSPasteboard.general.changeCount }
+        if pasteboardUpdated {
+            lastChangeCount = NSPasteboard.general.changeCount
+            lastObservedPlainText = nil
+            RemoteFileTransfer.shared.noteNonTextClipboard()
+        }
         guard isAutoRecordEnabled else { return }
         let paths = urls.map { $0.standardizedFileURL.path }
         guard !paths.isEmpty else { return }
@@ -331,11 +343,35 @@ final class ClipboardManager: ObservableObject {
 
     // MARK: - Capture & Polling
 
+    private static func clipboardTextFingerprint(_ pasteboard: NSPasteboard, plainOnly: Bool = false,
+                                                  respectPrivacy: Bool = false) -> SHA256.Digest? {
+        let types = Set(pasteboard.types ?? [])
+        guard !types.contains(.fileURL),
+              !types.contains(NSPasteboard.PasteboardType("NSFilenamesPboardType")) else { return nil }
+        if respectPrivacy && !types.isDisjoint(with: concealedTypes) { return nil }
+        if plainOnly && !types.isDisjoint(with: [.rtf, .png, .tiff, jpegType, heicType, gifType, .color, .URL]) {
+            return nil
+        }
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return nil }
+        return RemoteClipboardEchoPolicy.fingerprint(text)
+    }
+
     private func pollPasteboard() {
         let pasteboard = NSPasteboard.general
         let currentCount = pasteboard.changeCount
         guard currentCount != lastChangeCount else { return }
         lastChangeCount = currentCount
+
+        let fingerprint = Self.clipboardTextFingerprint(pasteboard, plainOnly: true, respectPrivacy: ignoreConcealedItems)
+        let previous = lastObservedPlainText
+        lastObservedPlainText = fingerprint
+        // DeskIn may rewrite the identical plain text and advance changeCount.
+        // Suppress repeat history/toast/sends only for an already-synced value.
+        if let fingerprint, fingerprint == previous,
+           RemoteFileTransfer.shared.isSynchronizedClipboardText(fingerprint) { return }
+        if fingerprint == nil && Self.clipboardTextFingerprint(pasteboard, respectPrivacy: ignoreConcealedItems) == nil {
+            RemoteFileTransfer.shared.noteNonTextClipboard()
+        }
 
         if isAutoRecordEnabled {
             capturePasteboard(pasteboard, ignorePrivacyMarkers: false)
@@ -802,6 +838,7 @@ final class ClipboardManager: ObservableObject {
 
         // Sync changeCount immediately so our own write does not re-trigger monitoring
         lastChangeCount = pasteboard.changeCount
+        lastObservedPlainText = Self.clipboardTextFingerprint(pasteboard, plainOnly: true, respectPrivacy: ignoreConcealedItems)
 
         if didWrite {
             triggerFeedback(for: entry.id, label: plainTextOnly ? "已複製純文字" : "已複製")

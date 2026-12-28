@@ -264,8 +264,11 @@ final class IslandNotificationMonitor: ObservableObject {
                 let remoteIDs = (remote ?? []).flatMap(IslandNotificationAppIdentity.identifiers(for:))
                 if !remoteIDs.isEmpty { IslandRemoteIconStore.shared.request(remoteIDs) }
                 // Discover sources even when they are disabled. Only display allowed apps.
-                if self.catalogue.record(deliveries, defaultEnabled: IslandNotificationPreferences.newAppsEnabled) {
-                    self.saveCatalogue()
+                let catalogueChanged = self.catalogue.record(deliveries, defaultEnabled: IslandNotificationPreferences.newAppsEnabled)
+                // Deduplicated mirrored deliveries still provide source metadata.
+                let sourceChanged = self.catalogue.recordRemoteSources(remote ?? [])
+                if catalogueChanged || sourceChanged { self.saveCatalogue() }
+                if catalogueChanged {
                     // A newly discovered alias may inherit a muted preference.
                     self.appFilterChanged.send(())
                 }

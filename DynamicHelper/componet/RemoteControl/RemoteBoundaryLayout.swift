@@ -255,6 +255,8 @@ final class RemoteBoundaryController: ObservableObject {
             activePlacement = newValue.placement
             activeDisplayID = hostScreen.flatMap(Self.displayID(for:))
             activeReturnEnabled = canReturn(for: interceptor.clientInfo)
+        } else if interceptor.isControling {
+            interceptor.updateLegacyReturnEnabled(newValue.estimatedReturn && activeReturnEnabled)
         }
     }
 
@@ -422,15 +424,12 @@ final class RemoteBoundaryController: ObservableObject {
         ))
     }
 
-    /// Returns true when an edge-initiated remote session should return to Mac.
-    func shouldReturn(dx: Int64, dy: Int64, canReturn: Bool) -> Bool {
-        guard !RemoteInputInterceptor.shared.clientInfo.supportsEdgeReturn,
-              configuration.estimatedReturn, activeReturnEnabled,
-              let placement = activePlacement, var state = travel else { return false }
-        let result = state.update(inwardDelta: placement.edge.inwardDelta(dx: Double(dx), dy: Double(dy)),
-                                  at: ProcessInfo.processInfo.systemUptime, canReturn: canReturn)
-        travel = state
-        return result
+    /// Main-thread snapshot: legacy motion estimation is owned by the input
+    /// worker for the lifetime of this session, not shared with AppKit.
+    func legacyReturnSnapshot(for client: SocketServer.ClientInfo) -> (RemoteEdge, RemoteBoundaryTravel)? {
+        guard !client.supportsEdgeReturn, configuration.estimatedReturn, activeReturnEnabled,
+              let placement = activePlacement, let travel else { return nil }
+        return (placement.edge, travel)
     }
 
     /// The caller has already verified that this notification belongs to

@@ -3,6 +3,7 @@
 import AppKit
 import SwiftUI
 import Darwin
+import CryptoKit
 
 final class RemoteFileTransfer: ObservableObject {
     static let shared = RemoteFileTransfer()
@@ -48,6 +49,7 @@ final class RemoteFileTransfer: ObservableObject {
         weak var socket: SocketServer?
         var pendingOffers: [UUID: Offer] = [:]
         var acceptedUploads: Set<UUID> = []
+        var clipboardEcho = RemoteClipboardEchoPolicy()
     }
 
     private let lock = NSLock()
@@ -129,6 +131,7 @@ final class RemoteFileTransfer: ObservableObject {
         let urls = (NSPasteboard.general.readObjects(forClasses: [NSURL.self],
                         options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
         guard !urls.isEmpty else { return false }
+        noteNonTextClipboard()
         enqueueOffer(urls: urls, target: "clipboard", expectedToken: token, peer: peer, socket: socket)
         return true
     }
@@ -181,16 +184,47 @@ final class RemoteFileTransfer: ObservableObject {
         _ = sendControl("shelfClear:", [:], peer: peer, socket: socket)
     }
 
+    // All clipboard callers are on main. Synchronization metadata is scoped
+    // to the existing connection; no new wire fields or content logs.
+    func noteSynchronizedClipboardText(_ text: String, from peer: SocketServer.ClientInfo) {
+        let fingerprint = RemoteClipboardEchoPolicy.fingerprint(text)
+        lock.lock()
+        if session?.peer.connectionID == peer.connectionID {
+            session?.clipboardEcho.noteSynchronized(fingerprint)
+        }
+        lock.unlock()
+    }
+
+    func isSynchronizedClipboardText(_ fingerprint: SHA256.Digest) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return session?.clipboardEcho.synchronizedFingerprint == fingerprint
+    }
+
+    func noteNonTextClipboard() {
+        lock.lock()
+        session?.clipboardEcho.reset()
+        lock.unlock()
+    }
+
     func notifyClipboardText(_ text: String) {
         guard !text.isEmpty else { return }
+        let fingerprint = RemoteClipboardEchoPolicy.fingerprint(text)
         lock.lock()
-        guard let current = session, current.version >= 2, let socket = current.socket else {
+        guard let current = session, current.version >= 2, let socket = current.socket,
+              session?.clipboardEcho.shouldSend(fingerprint) == true else {
             lock.unlock()
             return
         }
         let peer = current.peer
         lock.unlock()
-        _ = sendControl("clipboardSync:", ["text": text], peer: peer, socket: socket)
+        if !sendControl("clipboardSync:", ["text": text], peer: peer, socket: socket) {
+            lock.lock()
+            if session?.token == current.token && session?.clipboardEcho.synchronizedFingerprint == fingerprint {
+                session?.clipboardEcho.reset()
+            }
+            lock.unlock()
+        }
     }
 
     private static func collectEntries(from rootURLs: [URL]) throws -> (items: [Item], urls: [URL], rootCount: Int) {

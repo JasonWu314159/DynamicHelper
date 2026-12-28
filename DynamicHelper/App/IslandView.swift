@@ -175,9 +175,13 @@ struct IslandView: View {
                     notifications.start()
                     enqueueCountdownCompletions(countdown.pendingCompletions)
                     HeadphoneConnectionMonitor.shared.start()
+                    AgendaReminderCoordinator.shared.start()
                 }
                 .onReceive(island.compactHintPublisher) { hint in
                     enqueueCompactHint(hint)
+                }
+                .onReceive(AgendaReminderCoordinator.shared.notifications) { batch in
+                    enqueueNotifications(batch)
                 }
                 .onReceive(notifications.events) { batch in
                     enqueueNotifications(batch)
@@ -205,6 +209,7 @@ struct IslandView: View {
                     island.isNotificationAwaitingAcknowledgement = false
                     notifications.didEndPresentation()
                     HeadphoneConnectionMonitor.shared.stop()
+                    AgendaReminderCoordinator.shared.stop()
                     headphonePreview = nil
                     notificationQueue.clear()
                     notificationDismissWork?.cancel()
@@ -690,6 +695,7 @@ struct IslandView: View {
         // during the existing resize, not after the animation has already settled.
         if let notificationPreview, notificationPreview.id == notification.id {
             notifications.didPresent(notificationPreview)
+            if notificationPreview.isAgendaReminder { AgendaReminderCoordinator.shared.didPresent(notificationPreview) }
         }
         startNotificationTimerIfNeeded()
         return true

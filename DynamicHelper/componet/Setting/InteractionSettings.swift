@@ -144,6 +144,10 @@ struct ClockPreferenceSettings: View {
     @AppStorage(InteractionPreferences.clockDate) private var date = true
     @AppStorage(InteractionPreferences.clockDefaultTab) private var defaultTab = "last"
     @AppStorage(InteractionPreferences.agendaDays) private var agendaDays = 30
+    @AppStorage(AgendaReminderPreferences.enabledKey) private var agendaEnabled = false
+    @AppStorage(AgendaReminderPreferences.dailyKey) private var agendaDaily = true
+    @AppStorage(AgendaReminderPreferences.upcomingKey) private var agendaUpcoming = true
+    @AppStorage(AgendaReminderPreferences.adaptiveKey) private var agendaAdaptive = true
 
     var body: some View {
         Form {
@@ -165,7 +169,17 @@ struct ClockPreferenceSettings: View {
                     ForEach([7, 14, 30, 60], id: \.self) { Text("\($0) 天").tag($0) }
                 }
             }
+            Section("行程智慧提醒") {
+                Toggle("啟用行程智慧提醒", isOn: $agendaEnabled)
+                Toggle("每天休息後首次使用時顯示今日行程", isOn: $agendaDaily).disabled(!agendaEnabled)
+                Toggle("提醒即將開始的行程", isOn: $agendaUpcoming).disabled(!agendaEnabled)
+                Toggle("使用 Apple Intelligence 智慧調整提醒時間", isOn: $agendaAdaptive)
+                    .disabled(!agendaEnabled || !agendaUpcoming)
+                Text("每日摘要依據至少 3 小時的鎖定、睡眠或未使用時間判斷新的一天，不會在午夜自動跳出。需在權限管理中允許行事曆完整取用。此功能會直接在瀏海顯示行程名稱，不受系統通知預覽開關限制。預設提前 60 分鐘提醒；本機 AI 可以依行程性質提早至 90 或 120 分鐘。無法使用 AI 時仍會正常提醒。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Button("恢復此頁預設值") {
+                agendaEnabled = false; agendaDaily = true; agendaUpcoming = true; agendaAdaptive = true
                 seconds = true; smooth = true; shichen = true; date = true
                 defaultTab = "last"; agendaDays = 30
             }

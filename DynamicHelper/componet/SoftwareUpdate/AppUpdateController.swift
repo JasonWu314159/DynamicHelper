@@ -15,11 +15,14 @@ final class AppUpdateController: ObservableObject {
     @Published private(set) var automaticallyChecks = false
     @Published private(set) var installationAvailable = false
     @Published private(set) var status: String = ""
+    @Published private(set) var availableRelease: GitHubReleaseLookup.Release?
+    @Published private(set) var availableHistory: GitHubReleaseLookup.History?
 
     private var started = false
     private var checkingRelease = false
     #if canImport(Sparkle)
-    private var updaterController: SPUStandardUpdaterController?
+    private var updater: SPUUpdater?
+    private var userDriver: ReleaseNotesUpdateDriver?
     private var subscriptions = Set<AnyCancellable>()
     #endif
 
@@ -51,21 +54,28 @@ final class AppUpdateController: ObservableObject {
             status = "更新資訊網址不正確，已停用安裝。"
             return
         }
-        let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
-        updaterController = controller
-        controller.updater.publisher(for: \.canCheckForUpdates)
+        let driver = ReleaseNotesUpdateDriver(hostBundle: .main, delegate: nil)
+        let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: nil)
+        do {
+            try updater.start()
+        } catch {
+            status = "無法啟用 Sparkle：\(error.localizedDescription)。僅能檢查 GitHub 版本。"
+            return
+        }
+        userDriver = driver
+        self.updater = updater
+        updater.publisher(for: \.canCheckForUpdates)
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.canCheckForUpdates = $0 }
             .store(in: &subscriptions)
-        controller.updater.publisher(for: \.automaticallyChecksForUpdates)
+        updater.publisher(for: \.automaticallyChecksForUpdates)
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.automaticallyChecks = $0 }
             .store(in: &subscriptions)
-        controller.startUpdater()
         // Check on launch when enabled, then let Sparkle manage the hourly
-        // schedule. The standard user driver presents updates for confirmation.
-        if controller.updater.automaticallyChecksForUpdates {
-            controller.updater.checkForUpdatesInBackground()
+        // schedule. The user driver presents updates for confirmation.
+        if updater.automaticallyChecksForUpdates {
+            updater.checkForUpdatesInBackground()
         }
         installationAvailable = true
         status = ""
@@ -77,13 +87,15 @@ final class AppUpdateController: ObservableObject {
     func checkForUpdates() {
         start()
         #if canImport(Sparkle)
-        if let updater = updaterController?.updater {
+        if let updater {
             if updater.canCheckForUpdates { updater.checkForUpdates() }
             return
         }
         #endif
         guard !checkingRelease else { return }
         checkingRelease = true
+        availableRelease = nil
+        availableHistory = nil
         canCheckForUpdates = false
         status = "正在檢查 GitHub Releases…"
         Task { [weak self] in
@@ -99,9 +111,14 @@ final class AppUpdateController: ObservableObject {
                     self.status = "最新正式版：\(release.tagName)。請前往 GitHub 確認版本。"
                     return
                 }
-                self.status = installed < available
-                    ? "GitHub 有新版 \(release.tagName)。目前此建置僅能檢查版本，請前往發布頁面下載。"
-                    : "目前版本 \(self.currentVersion) 已是最新正式版或更新。"
+                if installed < available {
+                    self.availableRelease = release
+                    self.status = "GitHub 有新版 \(release.tagName)。目前此建置僅能檢查版本，請前往發布頁面下載。"
+                    self.availableHistory = try? await GitHubReleaseLookup.history(
+                        from: self.currentVersion, through: release.tagName, knownTarget: release)
+                } else {
+                    self.status = "目前版本 \(self.currentVersion) 已是最新正式版或更新。"
+                }
             } catch {
                 self.status = "無法檢查更新：\(error.localizedDescription)"
             }
@@ -110,7 +127,7 @@ final class AppUpdateController: ObservableObject {
 
     func setAutomaticChecks(_ enabled: Bool) {
         #if canImport(Sparkle)
-        guard installationAvailable, let updater = updaterController?.updater else { return }
+        guard installationAvailable, let updater else { return }
         updater.automaticallyChecksForUpdates = enabled
         automaticallyChecks = updater.automaticallyChecksForUpdates
         #endif

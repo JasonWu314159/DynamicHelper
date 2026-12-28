@@ -2,6 +2,7 @@
 import Foundation
 import AppKit
 import Combine
+import EventKit
 
 final class IslandNotificationMonitor: ObservableObject {
     static let shared = IslandNotificationMonitor()
@@ -288,7 +289,7 @@ final class IslandNotificationMonitor: ObservableObject {
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
               IslandNotificationPreferences.hideNativeBanner,
               !IslandNotificationPreferences.hideAllNativeBanners else { return }
-        let eligible = admitted.filter { !$0.requiresAcknowledgement && !$0.id.hasPrefix("test-") && allows($0) }.map { sanitized($0) }
+        let eligible = admitted.filter { !$0.requiresAcknowledgement && !$0.isAgendaReminder && !$0.id.hasPrefix("test-") && allows($0) }.map { sanitized($0) }
         bannerManager.present(eligible)
     }
 
@@ -299,7 +300,7 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func didPresent(_ notification: IslandNotification) {
-        guard !notification.requiresAcknowledgement else { return }
+        guard !notification.requiresAcknowledgement, !notification.isAgendaReminder else { return }
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
               IslandNotificationPreferences.hideNativeBanner,
               !IslandNotificationPreferences.hideAllNativeBanners, allows(notification) else { return }
@@ -350,13 +351,30 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func sanitized(_ notification: IslandNotification) -> IslandNotification {
+        if notification.isAgendaReminder {
+            if notification.id.hasPrefix("agenda-event-"), let start = notification.agendaDeadline {
+                let minutes = max(1, Int(ceil(start.timeIntervalSinceNow / 60)))
+                let formatter = DateFormatter()
+                formatter.dateFormat = "HH:mm"
+                return IslandNotification(id: notification.id, appIdentifier: notification.appIdentifier,
+                    title: notification.title, body: "\(minutes) 分鐘後開始 · \(formatter.string(from: start))",
+                    date: notification.date, sourceDisplayName: notification.sourceDisplayName, agendaDeadline: start)
+            }
+            return notification
+        }
         if notification.requiresAcknowledgement || notification.id.hasPrefix("test-") { return notification }
         return !UserDefaults.standard.bool(forKey: Self.previewKey) || catalogue.hidesPreview(notification)
             ? notification.withoutPreview() : notification
     }
 
     func allows(_ notification: IslandNotification) -> Bool {
-        notification.requiresAcknowledgement || catalogue.allows(notification)
+        if notification.isAgendaReminder {
+            let preferences = AgendaReminderPreferences.current
+            return preferences.enabled && EKEventStore.authorizationStatus(for: .event) == .fullAccess &&
+                (notification.agendaDeadline.map { $0 > Date() } ?? false) &&
+                (notification.id.hasPrefix("agenda-daily-") ? preferences.daily : preferences.upcoming)
+        }
+        return notification.requiresAcknowledgement || catalogue.allows(notification)
     }
 
     func test() {

@@ -33,7 +33,7 @@ macOS 正式版透過 Sparkle 2 使用 GitHub Releases 下載、驗證簽章及�
 - `dist/github/4.0.1/DynamicHelper-4.0.1.zip`
 - `dist/github/4.0.1/appcast.xml`
 
-在公開 GitHub repository 建立 tag 為 **4.0.1** 的 Release（不要加 v），先使用 Draft，上傳上述兩個檔案，再發布為正式版。可另外填寫發布說明。不要手動修改簽署完成的 appcast，也不要將缺少 appcast 的 Release 設為最新正式版。
+在公開 GitHub repository 建立 tag 為 **4.0.1** 的 Release（不要加 v），先使用 Draft，上傳上述兩個檔案，再發布為正式版。請直接在 GitHub Release 的描述欄填寫更新說明（支援常用 Markdown 標題、清單及粗體）。支援新版更新提示的 DynamicHelper 會依照 Sparkle 選定的版本，從 GitHub API 讀取已安裝版本之後至目標版本（含）的所有正式 Release 描述，依版本由新至舊顯示；若部分歷史資訊因 API 限制無法取得，提示會標示不完整，仍可安裝目標版本；不需要另外上傳說明檔或修改 appcast。GitHub API 失敗或沒有描述不影響簽章檢查與安裝。不要手動修改簽署完成的 appcast，也不要將缺少 appcast 的 Release 設為最新正式版。
 
 下一版例如：
 

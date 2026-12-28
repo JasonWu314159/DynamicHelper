@@ -153,6 +153,18 @@ struct FundationSetting: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
+                #if canImport(Sparkle)
+                if let release = updates.availableRelease {
+                    DisclosureGroup("更新至 \(release.tagName) 的累積更新說明") {
+                        ScrollView {
+                            GitHubReleaseHistoryView(history: updates.availableHistory ??
+                                .init(releases: [release], targetVersion: release.tagName, isComplete: false))
+                        }
+                        .frame(maxHeight: 240)
+                        Link("查看完整發布說明", destination: release.releasePage)
+                    }
+                }
+                #endif
                 Link("GitHub Releases", destination: GitHubReleaseLookup.releasesURL)
             }
 

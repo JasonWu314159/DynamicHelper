@@ -48,7 +48,7 @@ private enum ManagedPermission: String, CaseIterable, Identifiable {
         case .inputMonitoring: return "遠端鍵鼠監聽、音量與亮度提示"
         case .accessibility: return "隱藏原生通知橫幅、加速通知偵測"
         case .notificationFiles: return "Mac 與 iPhone 通知讀取"
-        case .calendar: return "首頁近期行程、行事曆分頁"
+        case .calendar: return "首頁近期行程、行事曆分頁、行程智慧提醒"
         case .reminders: return "首頁待辦事項、提醒事項分頁"
         case .systemAudio: return "音樂即時音訊頻譜"
         case .musicAutomation: return "Apple Music 播放資訊、播放與切歌控制"

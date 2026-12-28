@@ -15,10 +15,15 @@ struct IslandNotification: Equatable {
     // App-generated alerts do not represent macOS notification-center banners.
     var requiresAcknowledgement = false
 
+    // App-generated schedule alerts expire at the event start or local midnight.
+    var agendaDeadline: Date? = nil
+
+    var isAgendaReminder: Bool { id.hasPrefix("agenda-") }
+
     func withoutPreview() -> Self {
         Self(id: id, appIdentifier: appIdentifier, title: nil, body: nil, date: date,
              alternateAppIdentifier: alternateAppIdentifier, sourceDisplayName: sourceDisplayName,
-             requiresAcknowledgement: requiresAcknowledgement)
+             requiresAcknowledgement: requiresAcknowledgement, agendaDeadline: agendaDeadline)
     }
 }
 

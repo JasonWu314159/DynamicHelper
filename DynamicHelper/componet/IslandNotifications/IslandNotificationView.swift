@@ -22,6 +22,10 @@ struct IslandNotificationView: View {
                             .font(.system(size: 30, weight: .medium))
                             .foregroundStyle(.orange)
                     }
+            } else if notification.isAgendaReminder {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(Color.purple.opacity(0.15))
+                    .overlay { Image(systemName: "calendar").font(.system(size: 30, weight: .medium)).foregroundStyle(.purple) }
             } else if isPhoneNotification || url == nil,
                       let icon = remoteIcons.image(for: IslandNotificationAppIdentity.identifiers(for: notification)) {
                 Image(nsImage: icon).resizable().scaledToFit()
@@ -59,13 +63,13 @@ struct IslandNotificationView: View {
     private func source(for identity: IslandNotificationAppIdentity) -> some View {
         VStack(spacing: 0) {
             symbol(for: identity.url)
-            Text(notification.requiresAcknowledgement ? "計時器" : identity.name)
+            Text(notification.requiresAcknowledgement ? "計時器" : (notification.isAgendaReminder ? "行程提醒" : identity.name))
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.white.opacity(0.70))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .accessibilityLabel(isPhoneNotification ? "\(identity.name)，來自 iPhone" :
-                                    (notification.requiresAcknowledgement ? "計時器" : identity.name))
+                                    (notification.requiresAcknowledgement ? "計時器" : (notification.isAgendaReminder ? "行程提醒" : identity.name)))
         }
         .frame(width: 80)
     }
@@ -74,13 +78,13 @@ struct IslandNotificationView: View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(notification.title ?? "新通知")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: notification.id.hasPrefix("agenda-daily-") ? 16 : 18, weight: .semibold))
                     .lineLimit(1)
                 if let body = notification.body {
                     Text(body)
-                        .font(.system(size: 15))
+                        .font(.system(size: notification.id.hasPrefix("agenda-daily-") ? 13 : 15))
                         .foregroundStyle(.white.opacity(0.78))
-                        .lineLimit(1)
+                        .lineLimit(notification.id.hasPrefix("agenda-daily-") ? 2 : 1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

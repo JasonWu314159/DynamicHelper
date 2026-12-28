@@ -2,7 +2,7 @@
 import Foundation
 
 enum CompactActivityKind: String, CaseIterable, Identifiable {
-    case music, remote, game, countdown
+    case music, remote, game, countdown, agent
 
     var id: String { rawValue }
     var title: String {
@@ -11,6 +11,7 @@ enum CompactActivityKind: String, CaseIterable, Identifiable {
         case .remote: return "遠端控制"
         case .game: return "遊戲效能監控"
         case .countdown: return "倒數計時"
+        case .agent: return "Agent 任務"
         }
     }
     var icon: String {
@@ -19,10 +20,11 @@ enum CompactActivityKind: String, CaseIterable, Identifiable {
         case .remote: return "desktopcomputer"
         case .game: return "gamecontroller"
         case .countdown: return "timer"
+        case .agent: return "bolt.horizontal.circle"
         }
     }
 
-    static let defaultOrder: [Self] = [.music, .remote, .game, .countdown]
+    static let defaultOrder: [Self] = [.music, .remote, .game, .countdown, .agent]
     static var defaultOrderString: String { encode(defaultOrder) }
 
     static func decode(_ raw: String) -> [Self] {
@@ -51,6 +53,9 @@ enum CompactActivityKind: String, CaseIterable, Identifiable {
         case (.countdown, .full): return 94
         case (.countdown, .balanced): return 78
         case (.countdown, .minimal): return 64
+        case (.agent, .full): return 134
+        case (.agent, .balanced): return 114
+        case (.agent, .minimal): return 74
         }
     }
 }
@@ -62,8 +67,14 @@ enum CompactActivityDetail: Int, CaseIterable {
 struct CompactActivitySlot: Equatable, Identifiable {
     let kind: CompactActivityKind
     let detail: CompactActivityDetail
+    let width: CGFloat
     var id: CompactActivityKind { kind }
-    var width: CGFloat { kind.width(for: detail) }
+
+    init(kind: CompactActivityKind, detail: CompactActivityDetail, width: CGFloat? = nil) {
+        self.kind = kind
+        self.detail = detail
+        self.width = width ?? kind.width(for: detail)
+    }
 }
 
 // Shared geometry for a centered notch. Used by both the width-budget
@@ -79,9 +90,12 @@ enum NotchLayoutGeometry {
 enum CompactMusicCombination: Equatable {
     case remote
     case countdown
+    case agent
     case remoteAndCountdown
+    case remoteAndAgent
+    case countdownAndAgent
 
-    var hasCountdown: Bool { self != .remote }
+    var hasCountdown: Bool { self == .countdown || self == .remoteAndCountdown || self == .countdownAndAgent }
     var progressRowCount: Int { hasCountdown ? 2 : 1 }
     var progressGap: CGFloat { hasCountdown ? 1 : 0 }
     var progressHeight: CGFloat { CGFloat(progressRowCount) + progressGap }
@@ -89,14 +103,20 @@ enum CompactMusicCombination: Equatable {
         switch self {
         case .remote: return [.remote]
         case .countdown: return [.countdown]
+        case .agent: return [.agent]
         case .remoteAndCountdown: return [.remote, .countdown]
+        case .remoteAndAgent: return [.remote, .agent]
+        case .countdownAndAgent: return [.countdown, .agent]
         }
     }
 
     static func match(_ active: Set<CompactActivityKind>) -> Self? {
         if active == [.music, .remote] { return .remote }
         if active == [.music, .countdown] { return .countdown }
+        if active == [.music, .agent] { return .agent }
         if active == [.music, .remote, .countdown] { return .remoteAndCountdown }
+        if active == [.music, .remote, .agent] { return .remoteAndAgent }
+        if active == [.music, .countdown, .agent] { return .countdownAndAgent }
         return nil
     }
 }
@@ -162,12 +182,13 @@ struct CompactActivityLayout: Equatable {
         return min(screenWidth, min(cap, max(minimum, desired)))
     }
 
-    // At most four activities today. Enumerating their variant/side assignments makes
+    // Enumerating variant and side assignments for the supported activities makes
     // the choice deterministic, keeps all active kinds, and honors the user order
     // lexicographically (never sacrifice a higher-ranked detail for a lower one).
     static func make(active: Set<CompactActivityKind>, priority: [CompactActivityKind],
                      screenWidth: CGFloat, notchGap: CGFloat, baseHeight: CGFloat,
-                     baseWidth: CGFloat) -> Self {
+                     baseWidth: CGFloat,
+                     agentSlotWidth: ((CompactActivityDetail) -> CGFloat)? = nil) -> Self {
         let order = CompactActivityKind.decode(CompactActivityKind.encode(priority)).filter { active.contains($0) }
         guard !order.isEmpty else { return .empty }
         if order.count == 1 { return Self(singleActivity: order[0]) }
@@ -203,8 +224,12 @@ struct CompactActivityLayout: Equatable {
         }
         func search(_ index: Int, _ left: [CompactActivitySlot], _ right: [CompactActivitySlot], _ score: Int) {
             if index == order.count { consider(left, right, score); return }
-            for detail in [CompactActivityDetail.full, .balanced, .minimal, .iconOnly] {
-                let slot = CompactActivitySlot(kind: order[index], detail: detail)
+            let kind = order[index]
+            // In multi-activity combined mode, Agent always presents as its own icon + colored status ring.
+            let details: [CompactActivityDetail] = kind == .agent ? [.iconOnly] : [.full, .balanced, .minimal, .iconOnly]
+            for detail in details {
+                let customWidth = kind == .agent ? agentSlotWidth?(detail) : nil
+                let slot = CompactActivitySlot(kind: kind, detail: detail, width: customWidth)
                 let value = score * 4 + detail.rawValue
                 search(index + 1, left + [slot], right, value)
                 // Highest-priority activity anchors the leading region.

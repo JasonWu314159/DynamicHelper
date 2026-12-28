@@ -48,6 +48,7 @@ class ScreenMonitor {
         winType: IslandTypeManager.IslandType = IslandTypeManager.shared.getNowIslandType()
     ) {
         var size = IslandTypeManager.getWindowSize(winType)
+        size.width += 2 * abs(IslandTypeManager.getWindowCenterOffset(winType))
         let sizeDelta: CGFloat = IslandTypeManager.getWindowRadius(winType).up * 2
         size.height += sizeDelta
         refreshWindowSize(window: window, size: size)

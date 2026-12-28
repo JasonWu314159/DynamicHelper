@@ -38,7 +38,9 @@ struct CompactActivitiesView: View {
 
     @ViewBuilder
     private func tile(_ slot: CompactActivitySlot) -> some View {
-        if slot.detail == .iconOnly && slot.kind != .music {
+        if slot.kind == .agent {
+            AgentActivityView(detail: .iconOnly)
+        } else if slot.detail == .iconOnly && slot.kind != .music {
             // A truly icon-only slot: no text, timer or hardware polling.
             Image(systemName: slot.kind.icon)
                 .font(.system(size: 17, weight: .medium))
@@ -50,6 +52,7 @@ struct CompactActivitiesView: View {
             case .remote: CompactRemoteActivity(detail: slot.detail)
             case .game: GameModeHardwareInfoView(compactDetail: slot.detail)
             case .countdown: CompactCountdownActivity(detail: slot.detail)
+            case .agent: EmptyView()
             }
         }
     }
@@ -60,6 +63,7 @@ struct CompactActivitiesView: View {
         case .countdown: return .orange
         case .game: return .white
         case .music: return .purple
+        case .agent: return .cyan
         }
     }
 }

@@ -19,6 +19,7 @@ class IslandTypeManager: ObservableObject {
         case hide
         case compactActivities
         case onCountdown
+        case onAgentActivity
         case onNotification
         case onLogin
         case onMusicPlaying
@@ -46,7 +47,7 @@ class IslandTypeManager: ObservableObject {
 
         var isPersistentCompact: Bool {
             switch self {
-            case .compactActivities, .onMusicPlaying, .gameMode, .onCountdown, .RemoteControl: return true
+            case .compactActivities, .onMusicPlaying, .gameMode, .onCountdown, .onAgentActivity, .RemoteControl: return true
             default: return false
             }
         }
@@ -59,7 +60,7 @@ class IslandTypeManager: ObservableObject {
             switch self {
             case .onMusicPlaying, .onLogin, .onMusicChanging: return IslandTypeManager.StandardSizeLevel - 4
             case .gameMode: return IslandTypeManager.StandardSizeLevel - 3
-            case .compactActivities, .RemoteControl, .onNotification: return IslandTypeManager.StandardSizeLevel - 2
+            case .compactActivities, .RemoteControl, .onNotification, .onAgentActivity: return IslandTypeManager.StandardSizeLevel - 2
             case .onCharge, .onCopy, .onHeadphones, .onSystemAdjustment: return IslandTypeManager.StandardSizeLevel - 1
             case .exten, .Drop, .Clock, .Hardware, .Music: return IslandTypeManager.StandardSizeLevel
             case .ForceFocus: return IslandTypeManager.StandardSizeLevel + 1
@@ -83,6 +84,7 @@ class IslandTypeManager: ObservableObject {
         case .remote: return .RemoteControl
         case .game: return .gameMode
         case .countdown: return .onCountdown
+        case .agent: return .onAgentActivity
         }
     }
 
@@ -90,12 +92,13 @@ class IslandTypeManager: ObservableObject {
         .compactActivities:(width:0,height:0,downRadius:13,upRadius:8),
         .hide:(width:0,height:0,downRadius:11,upRadius:6),
         .onCountdown:(width:156,height:1,downRadius:13,upRadius:8),
+        .onAgentActivity:(width:0,height:2,downRadius:13,upRadius:8),
         .onNotification:(width:230,height:58,downRadius:19,upRadius:8),
         .onMusicPlaying:(width:70,height:2,downRadius:13,upRadius:8),
         .onMusicChanging:(width:70,height:20,downRadius:13,upRadius:8),
         .onLogin:(width:70,height:1,downRadius:13,upRadius:8),
         .onCharge:(width:210,height:1,downRadius:13,upRadius:8),
-        .onCopy:(width:220,height:1,downRadius:13,upRadius:8),
+        .onCopy:(width:CopyToastView.compactWidth,height:1,downRadius:13,upRadius:8),
         .onHeadphones:(width:132,height:0,downRadius:13,upRadius:8),
         .onSystemAdjustment:(width:70,height:10,downRadius:13,upRadius:8),
         .RemoteControl:(width:186,height:1,downRadius:13,upRadius:8),
@@ -115,6 +118,7 @@ class IslandTypeManager: ObservableObject {
     }
     
     @Published private(set) var compactLayout = CompactActivityLayout.empty
+    @Published private(set) var agentActivityGeometry = AgentActivityGeometry(presentation: nil)
     @Published private(set) var trackBannerVisible = false
     // An acknowledged timer owns the compact surface until the user confirms it.
     var isNotificationAwaitingAcknowledgement = false
@@ -126,6 +130,10 @@ class IslandTypeManager: ObservableObject {
 
     func setCompactLayout(_ layout: CompactActivityLayout) {
         if compactLayout != layout { compactLayout = layout }
+    }
+
+    func setAgentActivityGeometry(_ geometry: AgentActivityGeometry) {
+        if agentActivityGeometry != geometry { agentActivityGeometry = geometry }
     }
 
     @Published private(set) var NowType:IslandType = .hide
@@ -212,20 +220,36 @@ class IslandTypeManager: ObservableObject {
     static func getBaseWindowSize(_ windowType:IslandType) -> CGSize {
         if windowType == .compactActivities { return shared.compactLayout.windowSize }
         if usesFloatingCapsule { return IslandAppearance.floatingSize(for: windowType) }
+        if windowType == .onAgentActivity {
+            let notchGap = PhysicalNotchSpacer.reservedWidth(on: ScreenMonitor.getNowScreen())
+            return CGSize(width: shared.agentActivityGeometry.width(notchGap: notchGap), height: NotchHeight + 2)
+        }
         var w:CGFloat = self.WindowSize[windowType]?.width ?? 0
         var h:CGFloat = WindowSize[windowType]?.height ?? 0
         if(!hasNotch && windowType == .hide){h=1;w=ScreenMonitor.getNowScreen().frame.width}
-        else if(!hasNotch && windowType != .hide){h += 32;w += 190}
+        else if !hasNotch {
+            h += 32
+            if windowType != .onCopy { w += 190 }
+        }
         else {
             let screen = ScreenMonitor.getNowScreen()
             let safeAreaInsets = screen.safeAreaInsets
             w += Resize < 1 && windowType != .hide ? 190 : Resize*190
+            if windowType == .onCopy && hasObstructedCenter {
+                w = PhysicalNotchSpacer.reservedWidth(on: screen) + 2 * (CopyToastView.previewWidth + CompactActivityLayout.outerPadding)
+            }
             h += safeAreaInsets.top
         }
         return CGSize(width: w, height: h)
     }
 
     
+    static func getWindowCenterOffset(_ type: IslandType) -> CGFloat {
+        guard type == .onAgentActivity, hasObstructedCenter else { return 0 }
+        let notchGap = PhysicalNotchSpacer.reservedWidth(on: ScreenMonitor.getNowScreen())
+        return shared.agentActivityGeometry.centerOffset(notchGap: notchGap)
+    }
+
     func getNowWindowSize() -> CGSize {
         return IslandTypeManager.getWindowSize(NowType)
     }

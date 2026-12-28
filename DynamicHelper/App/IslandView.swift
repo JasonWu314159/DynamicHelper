@@ -15,12 +15,14 @@ struct IslandView: View {
     @State private var deferredShelfChange: IslandTypeManager.outsideChangeInfo?
     @ObservedObject private var musicMonitor = MusicPlaybackMonitor.shared
     @ObservedObject private var frontAppMonitor = FrontAppMonitor.shared
+    @ObservedObject private var agentActivity = AgentActivityMonitor.shared
     @AppStorage(InteractionPreferences.activityPriority) private var activityPriority = CompactActivityKind.defaultOrderString
     @State private var musicRecentlyPaused = false
     @State private var musicPauseWork: DispatchWorkItem?
     @AppStorage(InteractionPreferences.musicCompact) private var musicCompact = true
     @AppStorage(InteractionPreferences.gameCompact) private var gameCompact = true
     @AppStorage(InteractionPreferences.countdownCompact) private var countdownCompact = true
+    @AppStorage(InteractionPreferences.agentCompact) private var agentCompact = true
     private let countdown = ClockCountdownStore.shared
     private let notifications = IslandNotificationMonitor.shared
     @State private var notificationPreview: IslandNotification?
@@ -46,6 +48,7 @@ struct IslandView: View {
     
     @State private var windowPosX: CGFloat = 0
     @State private var windowPosY: CGFloat = 0
+    @State private var windowCenterOffset: CGFloat = 0
 
     @State private var resizeCompletionWorkItem: DispatchWorkItem? = nil
     @State private var dragPollWorkItem: DispatchWorkItem? = nil
@@ -77,6 +80,10 @@ struct IslandView: View {
                             }
                         case .onCountdown:
                             ClockCountdownCompactView()
+                        case .onAgentActivity:
+                            persistentHeader(.onAgentActivity) {
+                                AgentActivityView(detail: .full, standaloneGeometry: island.agentActivityGeometry)
+                            }
                         case .onNotification:
                             notificationContent
                         case .onSystemAdjustment:
@@ -186,6 +193,16 @@ struct IslandView: View {
                 .onReceive(notifications.events) { batch in
                     enqueueNotifications(batch)
                 }
+                .onReceive(agentActivity.$pendingNotifications.receive(on: DispatchQueue.main)) { _ in
+                    let requests = agentActivity.takeNotifications()
+                    guard !requests.isEmpty else { return }
+                    enqueueNotifications(requests.map { request in
+                        IslandNotification(id: "agent-notification-" + request.id.uuidString,
+                            appIdentifier: "com.jason.DynamicHelper.agent",
+                            title: request.title, body: request.message, date: request.recordedAt,
+                            sourceDisplayName: request.source)
+                    })
+                }
                 .onReceive(countdown.$pendingCompletions.receive(on: DispatchQueue.main)) { completions in
                     enqueueCountdownCompletions(completions)
                 }
@@ -257,6 +274,8 @@ struct IslandView: View {
                     }
                     evaluateBackgroundModes()
                 }
+                .onChange(of: agentActivity.events) { _, _ in evaluateBackgroundModes() }
+                .onChange(of: agentCompact) { _, _ in evaluateBackgroundModes() }
                 .onChange(of: activityPriority) { _, _ in evaluateBackgroundModes() }
                 .onChange(of: gameCompact) { _, _ in evaluateBackgroundModes() }
                 .onChange(of: countdownCompact) { _, _ in evaluateBackgroundModes() }
@@ -367,7 +386,7 @@ struct IslandView: View {
                     return fileStorage.handleDrop(providers: providers, airDropViewSpace: ViewSpace.AirDrop)
                 }
             }
-            .position(x: windowPosX,y: windowPosY)
+            .position(x: windowPosX + windowCenterOffset, y: windowPosY)
         }
     }
     
@@ -447,7 +466,7 @@ struct IslandView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    private func currentActivityLayout() -> CompactActivityLayout {
+    private func currentActivityLayout(agentGeometry: AgentActivityGeometry? = nil) -> CompactActivityLayout {
         var active = Set<CompactActivityKind>()
         if musicCompact && (musicMonitor.isPlaying || musicRecentlyPaused || activeCompactHint == .onMusicChanging) {
             active.insert(.music)
@@ -455,17 +474,31 @@ struct IslandView: View {
         if RemoteInputInterceptor.shared.isControling { active.insert(.remote) }
         if gameCompact && frontAppMonitor.isFrontAppGame { active.insert(.game) }
         if countdownCompact && countdown.isRunning { active.insert(.countdown) }
+        if agentCompact && !agentActivity.events.isEmpty { active.insert(.agent) }
 
         let screen = ScreenMonitor.getNowScreen()
         let gap = PhysicalNotchSpacer.reservedWidth(on: screen)
         let priority = CompactActivityKind.decode(activityPriority)
         let primary = priority.first { active.contains($0) }
-        let baseWidth = primary.map {
-            IslandTypeManager.getWindowSize(IslandTypeManager.persistentType(for: $0)).width
-        } ?? 0
+        let resolvedAgentGeometry = agentGeometry ?? currentAgentGeometry
+        let baseWidth: CGFloat
+        if let primary {
+            if primary == .agent {
+                baseWidth = resolvedAgentGeometry.width(notchGap: IslandTypeManager.hasObstructedCenter ? gap : 0)
+            } else {
+                baseWidth = IslandTypeManager.getWindowSize(IslandTypeManager.persistentType(for: primary)).width
+            }
+        } else {
+            baseWidth = 0
+        }
         return CompactActivityLayout.make(active: active, priority: priority,
             screenWidth: screen.frame.width, notchGap: gap,
-            baseHeight: IslandTypeManager.getBaseWindowSize(.onMusicPlaying).height, baseWidth: baseWidth)
+            baseHeight: IslandTypeManager.getBaseWindowSize(.onMusicPlaying).height, baseWidth: baseWidth,
+            agentSlotWidth: { resolvedAgentGeometry.slotWidth(for: $0) })
+    }
+
+    private var currentAgentGeometry: AgentActivityGeometry {
+        AgentActivityGeometry(presentation: AgentActivityPresentation(events: agentActivity.events))
     }
 
     private func resolveEffectiveType(_ rawType: IslandTypeManager.IslandType,
@@ -508,7 +541,8 @@ struct IslandView: View {
             // Restarting system notification monitoring (including lock/unlock)
             // must not dismiss an app-generated countdown alert or its backlog.
             if awaitingNotificationAcknowledgement { return }
-            notificationQueue.clear()
+            notificationQueue.remove { !$0.isAgentNotification || !notifications.allows($0) }
+            if let current = notificationPreview, current.isAgentNotification, notifications.allows(current) { return }
             notificationDismissWork?.cancel()
             notificationDismissWork = nil
             notificationPreview = nil
@@ -803,7 +837,8 @@ struct IslandView: View {
             pendingCompactHints.removeAll { $0.type == .onSystemAdjustment }
             if activeCompactHint == .onSystemAdjustment { cancelCompactHint() }
         }
-        let layout = currentActivityLayout()
+        let liveAgentGeometry = currentAgentGeometry
+        let layout = currentActivityLayout(agentGeometry: liveAgentGeometry)
         let type = resolveEffectiveType(change.type, layout: layout)
         let effectiveCurrentType = pendingTargetType ?? island.getNowIslandType()
         let visibleHint = activeCompactHint ?? (notificationPreview != nil ? .onNotification : nil)
@@ -827,10 +862,13 @@ struct IslandView: View {
 
         // 避免目標狀態與目前（或正在切換中的目標）完全相同時重複縮放視窗造成畫面裁切
         let layoutChanged = type == .compactActivities && island.compactLayout != layout
+        let hasLiveAgent = !agentActivity.events.isEmpty
+        let agentGeometry = hasLiveAgent ? liveAgentGeometry : island.agentActivityGeometry
+        let agentGeometryChanged = agentGeometry != island.agentActivityGeometry
         let showTrackBanner = activeCompactHint == .onMusicChanging &&
             (type == .onMusicPlaying || type == .compactActivities) && musicCompact
         let bannerChanged = island.trackBannerVisible != showTrackBanner
-        if !change.Enforce && type == effectiveCurrentType && !layoutChanged && !bannerChanged {
+        if !change.Enforce && type == effectiveCurrentType && !layoutChanged && !bannerChanged && !(type == .onAgentActivity && agentGeometryChanged) {
             return
         }
         
@@ -843,10 +881,12 @@ struct IslandView: View {
         let hasnotch = IslandTypeManager.hasNotch
         let LastTypeSize = IslandTypeManager.getWindowSize(effectiveCurrentType)
         if type == .compactActivities { island.setCompactLayout(layout) }
+        if agentGeometryChanged { island.setAgentActivityGeometry(agentGeometry) }
         withAnimation(isAnimated ? .easeInOut(duration: min(0.2, InteractionPreferences.animationSeconds)) : nil) {
             island.setTrackBannerVisible(showTrackBanner)
         }
         let NewTypeSize = IslandTypeManager.getWindowSize(type)
+        let targetCenterOffset = IslandTypeManager.getWindowCenterOffset(type)
         let NewTypeRadius = IslandTypeManager.getWindowRadius(type)
         let floating = IslandTypeManager.usesFloatingCapsule
         if !floating && !hasnotch && effectiveCurrentType == .hide { windowWidth = 190; windowHeight = 1 }
@@ -856,7 +896,10 @@ struct IslandView: View {
         let animateTime = isAnimated ? InteractionPreferences.animationSeconds : 0
         
         // 確保外層 NSWindow 畫布在整個動畫期間始終大於目前與目標尺寸，避免收合時被裁切成方形
-        let maxW = max(max(LastTypeSize.width, windowWidth), NewTypeSize.width)
+        // The native window stays centered even when the two visible wings have different widths.
+        let currentCanvasWidth = max(LastTypeSize.width, windowWidth) + 2 * abs(windowCenterOffset)
+        let targetCanvasWidth = NewTypeSize.width + 2 * abs(targetCenterOffset)
+        let maxW = max(currentCanvasWidth, targetCanvasWidth)
         let maxH = max(max(LastTypeSize.height, windowHeight), NewTypeSize.height)
         let canvasSize = CGSize(width: maxW * 1.5, height: maxH * 1.5)
         appDelegate.update(size: canvasSize)
@@ -870,6 +913,7 @@ struct IslandView: View {
             if !floating && !hasnotch && type == .hide { windowWidth = 10 }
             else { windowWidth = NewTypeSize.width }
             windowHeight = NewTypeSize.height
+            windowCenterOffset = targetCenterOffset
             windowUpRadius = NewTypeRadius.up
             windowDownRadius = NewTypeRadius.down
             windowPosY = windowHeight / 2 + windowUpRadius / 2
@@ -897,11 +941,13 @@ struct IslandView: View {
         let completionWork = DispatchWorkItem {
             let finalType = pendingTargetType ?? island.getNowIslandType()
             let finalSize = IslandTypeManager.getWindowSize(finalType)
+            let finalCenterOffset = IslandTypeManager.getWindowCenterOffset(finalType)
             appDelegate.update(type: finalType)
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) {
-                windowPosX = finalSize.width / 2
+                windowPosX = finalSize.width / 2 + abs(finalCenterOffset)
+                windowCenterOffset = finalCenterOffset
                 windowWidth = finalSize.width
                 windowHeight = finalSize.height
                 let radius = IslandTypeManager.getWindowRadius(finalType)
@@ -966,7 +1012,7 @@ struct IslandView: View {
         let screen = ScreenMonitor.getNowScreen()
         let top = IslandTypeManager.usesFloatingCapsule
             ? IslandTypeManager.windowTopInset + windowUpRadius / 2 : 0
-        return CGPoint(x: mouse.x - screen.frame.midX + windowWidth / 2,
+        return CGPoint(x: mouse.x - screen.frame.midX + windowWidth / 2 - windowCenterOffset,
                        y: screen.frame.maxY - mouse.y - top)
     }
 
@@ -986,9 +1032,11 @@ struct IslandView: View {
         let current = island.getNowIslandType()
         // A background activity must never close an expanded page.
         guard current == .hide || current.isPersistentCompact else { return }
-        let layout = currentActivityLayout()
+        let liveAgentGeometry = currentAgentGeometry
+        let layout = currentActivityLayout(agentGeometry: liveAgentGeometry)
         let target: IslandTypeManager.IslandType = IslandTypeManager.persistentType(for: layout)
-        if target != current || (target == .compactActivities && layout != island.compactLayout) {
+        let agentGeometryChanged = target == .onAgentActivity && liveAgentGeometry != island.agentActivityGeometry
+        if target != current || (target == .compactActivities && layout != island.compactLayout) || agentGeometryChanged {
             refreshWindowSize(.init(type: .hide, animate: true, Enforce: false))
         }
     }

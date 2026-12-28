@@ -292,7 +292,10 @@ final class IslandNotificationMonitor: ObservableObject {
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
               IslandNotificationPreferences.hideNativeBanner,
               !IslandNotificationPreferences.hideAllNativeBanners else { return }
-        let eligible = admitted.filter { !$0.requiresAcknowledgement && !$0.isAgendaReminder && !$0.id.hasPrefix("test-") && allows($0) }.map { sanitized($0) }
+        let eligible = admitted.filter {
+            !$0.requiresAcknowledgement && !$0.isAgendaReminder && !$0.isAgentNotification &&
+                !$0.id.hasPrefix("test-") && allows($0)
+        }.map { sanitized($0) }
         bannerManager.present(eligible)
     }
 
@@ -303,7 +306,8 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func didPresent(_ notification: IslandNotification) {
-        guard !notification.requiresAcknowledgement, !notification.isAgendaReminder else { return }
+        guard !notification.requiresAcknowledgement, !notification.isAgendaReminder,
+              !notification.isAgentNotification else { return }
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
               IslandNotificationPreferences.hideNativeBanner,
               !IslandNotificationPreferences.hideAllNativeBanners, allows(notification) else { return }
@@ -354,6 +358,7 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func sanitized(_ notification: IslandNotification) -> IslandNotification {
+        if notification.isAgentNotification { return notification }
         if notification.isAgendaReminder {
             if notification.id.hasPrefix("agenda-event-"), let start = notification.agendaDeadline {
                 let minutes = max(1, Int(ceil(start.timeIntervalSinceNow / 60)))
@@ -371,6 +376,7 @@ final class IslandNotificationMonitor: ObservableObject {
     }
 
     func allows(_ notification: IslandNotification) -> Bool {
+        if notification.isAgentNotification { return !locked && IslandNotificationPreferences.agentEnabled }
         if notification.isAgendaReminder {
             let preferences = AgendaReminderPreferences.current
             return preferences.enabled && EKEventStore.authorizationStatus(for: .event) == .fullAccess &&

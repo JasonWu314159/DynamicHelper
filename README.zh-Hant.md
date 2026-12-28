@@ -42,6 +42,34 @@ open DynamicHelper.xcodeproj
 - **音訊視覺化**可能要求系統音訊擷取權限。
 - **通知佇列**讀取系統通知時可能需要完整磁碟取用。預設關閉訊息預覽。
 
+## 本機 Agent 整合
+
+在 DynamicHelper 的 **設定 → Agent 整合** 可分別開關任務狀態與 Agent 通知、發送測試通知，或複製使用說明給任何能在這台 Mac 執行命令的 Agent。
+
+本機 Codex 也能選用 Hooks 自動回報任務。可從設定複製 Hooks，或用 App 內的執行檔產生設定。把以下路徑換成你的 App 實際位置。
+
+```bash
+dynamichelper="$HOME/Applications/DynamicHelper.app/Contents/MacOS/DynamicHelper"
+"$dynamichelper" codex-hooks
+```
+
+把產生的三個 hooks 加到 `~/.codex/hooks.json`。若已有其他 hooks，請將三個項目合併到原有的 `hooks` 物件。在 Codex 桌面版的 **設定 → Hooks** 或 CLI 的 `/hooks` 審核並信任設定，再開啟本機任務。App 移動後，需要更新 hook 指令中的路徑。
+
+瀏海會自動讀取 Agent 的 App 圖示（也可用 `--icon` 指定 App 路徑、圖片或 Bundle ID），並以狀態光圈顯示 **執行中**（藍色旋轉白色高光環）、**待核准／要求核准命令**（黃色呼吸光圈）、**已結束**（綠色）或 **已中斷**（橘紅）。結束和中斷會短暫顯示。Hooks 只傳回合識別碼及狀態。也可以從命令列回報任務與可選摘要。瀏海有空間顯示文字時，摘要會出現在狀態下方。
+
+```bash
+"$dynamichelper" task update Demo local demo-1 running "正在處理資料"
+"$dynamichelper" task request Demo local demo-1 "要求執行指令：git push"
+"$dynamichelper" task update Demo local demo-1 running "已核准，繼續執行"
+"$dynamichelper" task update Demo local demo-1 ended
+```
+
+本機 agent 也可以主動送出完成摘要或提醒。這些通知使用動態島的通知佇列，可在 Agent 整合設定關閉「顯示本機 Agent 通知」。macOS 的通知設定可以另外控制。
+
+```bash
+"$dynamichelper" notification send Codex "任務完成" "版面檢查與測試已通過"
+```
+
 ## 連線到 Windows
 
 1. 將兩台電腦連到同一個受信任的區域網路，依照 [Windows 用戶端指南](WindowsRemoteClient/README.md) 編譯並安裝 x64 用戶端。

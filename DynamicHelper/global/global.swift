@@ -44,6 +44,7 @@ func getMousePoint() -> CGPoint {
     let screen = ScreenMonitor.getNowScreen()
     mousePosition.y = screen.frame.height - mousePosition.y + screen.frame.origin.y - IslandTypeManager.windowTopInset
     mousePosition.x = mousePosition.x - screen.frame.width/2 + IslandTypeManager.shared.getNowWindowSize().width/2 - screen.frame.origin.x
+    mousePosition.x -= IslandTypeManager.getWindowCenterOffset(IslandTypeManager.shared.getNowIslandType())
 //    print(mousePosition)
     return mousePosition
 }

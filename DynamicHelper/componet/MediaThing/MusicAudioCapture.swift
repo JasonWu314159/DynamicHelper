@@ -30,6 +30,7 @@ final class SystemAudioSpectrumEngine {
     private var stopWorkItem: DispatchWorkItem?
     private var isCapturing: Bool = false
     private var isSuspendedForSleep: Bool = false
+    private var captureBlockedForSession: Bool = false
     private var sleepObservers: [NSObjectProtocol] = []
     
     // Audio format & FFT state (accessed strictly on ioQueue)
@@ -109,7 +110,7 @@ final class SystemAudioSpectrumEngine {
                 self?.controlQueue.async {
                     guard let self, self.isSuspendedForSleep else { return }
                     self.isSuspendedForSleep = false
-                    if self.retainerCount > 0 && !self.isCapturing {
+                    if self.retainerCount > 0 && !self.isCapturing && !self.captureBlockedForSession {
                         self.startCaptureOnControlQueue()
                     }
                 }
@@ -126,7 +127,7 @@ final class SystemAudioSpectrumEngine {
             self.retainerCount += 1
             self.stopWorkItem?.cancel()
             self.stopWorkItem = nil
-            if !self.isCapturing && !self.isSuspendedForSleep {
+            if !self.isCapturing && !self.isSuspendedForSleep && !self.captureBlockedForSession {
                 self.startCaptureOnControlQueue()
             }
         }
@@ -166,7 +167,7 @@ final class SystemAudioSpectrumEngine {
         let failed = _tapFailed
         let startTime = _captureStartTime
         let shouldStopDeadTap: Bool
-        if !everLive && !failed && startTime > 0 && (CACurrentMediaTime() - startTime) > 3.0 && !_isSilentPermissionShutdownScheduled {
+        if !everLive && !failed && startTime > 0 && (CACurrentMediaTime() - startTime) > 5.0 && !_isSilentPermissionShutdownScheduled {
             _isSilentPermissionShutdownScheduled = true
             _tapFailed = true
             shouldStopDeadTap = true
@@ -176,9 +177,11 @@ final class SystemAudioSpectrumEngine {
         levelsLock.unlock()
         
         if shouldStopDeadTap {
-            // 權限遭拒時 Tap 持續只送出 0 樣本；主動關閉 Aggregate Device + IOProc，避免背景長期空轉
+            // 權限遭拒時 Tap 持續只送出 0 樣本；主動關閉並鎖定本回合不再重試，避免反覆跳出權限視窗
             controlQueue.async { [weak self] in
-                self?.stopCaptureOnControlQueue(removeOutputListener: false)
+                guard let self else { return }
+                self.captureBlockedForSession = true
+                self.stopCaptureOnControlQueue(removeOutputListener: true)
             }
             return (levels, false)
         }
@@ -200,6 +203,7 @@ final class SystemAudioSpectrumEngine {
     // MARK: - CoreAudio Process Tap Setup
     
     private func startCaptureOnControlQueue() {
+        guard !captureBlockedForSession else { return }
         stopCaptureOnControlQueue(removeOutputListener: false)
         installDefaultOutputChangeListener()
         
@@ -212,6 +216,8 @@ final class SystemAudioSpectrumEngine {
         var newTapID: AudioObjectID = kAudioObjectUnknown
         let tapStatus = AudioHardwareCreateProcessTap(tapDesc, &newTapID)
         guard tapStatus == noErr, newTapID != kAudioObjectUnknown else {
+            captureBlockedForSession = true
+            removeDefaultOutputChangeListener()
             markTapFailed()
             return
         }
@@ -364,7 +370,7 @@ final class SystemAudioSpectrumEngine {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
             self.controlQueue.async {
-                guard self.retainerCount > 0 else { return }
+                guard self.retainerCount > 0, !self.captureBlockedForSession else { return }
                 self.startCaptureOnControlQueue()
             }
         }

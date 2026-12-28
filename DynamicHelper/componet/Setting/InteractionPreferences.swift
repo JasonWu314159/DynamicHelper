@@ -17,6 +17,7 @@ enum InteractionPreferences {
     static let musicCompact = "Island.compact.music"
     static let gameCompact = "Island.compact.game"
     static let countdownCompact = "Island.compact.countdown"
+    static let agentCompact = "Island.compact.agent"
     static let trackBanner = "Music.trackBannerSeconds"
     static let gameInterval = "Game.refreshInterval"
     static let clockSeconds = "Clock.showSeconds"

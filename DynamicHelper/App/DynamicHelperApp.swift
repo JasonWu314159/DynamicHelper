@@ -7,7 +7,6 @@
 
 import SwiftUI
 
-@main
 struct DynamicHelperApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject private var updates = AppUpdateController.shared

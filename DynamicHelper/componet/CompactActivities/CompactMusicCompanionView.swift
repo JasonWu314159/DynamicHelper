@@ -71,12 +71,26 @@ struct CompactMusicCompanionView: View {
             remoteWithOptionalDetail
         case .countdown:
             countdownWithOptionalTime(at: date)
+        case .agent:
+            AgentActivityView(detail: .iconOnly, badgeSize: 24)
         case .remoteAndCountdown:
             HStack(spacing: 6) {
                 remoteIcon
                 countdownIcon
             }
             .accessibilityLabel("遠端控制與倒數計時")
+        case .remoteAndAgent:
+            HStack(spacing: 5) {
+                remoteIcon
+                AgentActivityView(detail: .iconOnly, badgeSize: 22)
+            }
+            .accessibilityLabel("遠端控制與 Agent 任務")
+        case .countdownAndAgent:
+            HStack(spacing: 5) {
+                countdownIcon
+                AgentActivityView(detail: .iconOnly, badgeSize: 22)
+            }
+            .accessibilityLabel("倒數計時與 Agent 任務")
         }
     }
 

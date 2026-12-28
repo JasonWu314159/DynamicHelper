@@ -51,6 +51,10 @@ struct IslandNotificationAppIdentity {
 
     static func resolve(_ notification: IslandNotification) -> Self {
         var identifiers = Self.identifiers(for: notification)
+        if notification.isAgentNotification {
+            return Self(id: notification.appIdentifier, name: notification.sourceDisplayName ?? "Agent",
+                        identifiers: identifiers, url: nil)
+        }
         // Try original IDs as well, for applications whose registered ID includes a prefix.
         let candidates = [notification.appIdentifier, notification.alternateAppIdentifier].compactMap { $0 } + identifiers
         let url = applicationURL(for: candidates)

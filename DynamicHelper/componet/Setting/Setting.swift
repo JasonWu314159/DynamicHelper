@@ -59,6 +59,9 @@ struct SettingsView: View {
                 NavigationLink(value: "Notifications") {
                     Label("通知", systemImage: "bell.badge")
                 }
+                NavigationLink(value: "AgentActivity") {
+                    Label("Agent 整合", systemImage: "bolt.horizontal.circle")
+                }
                 NavigationLink(value: "Permissions") {
                     Label("權限管理", systemImage: "hand.raised")
                 }
@@ -84,6 +87,8 @@ struct SettingsView: View {
                     CopyBookSetting()
                 case "Notifications":
                     IslandNotificationSettings()
+                case "AgentActivity":
+                    AgentActivitySettings()
                 case "Permissions":
                     PermissionSettings()
                 case "SmartAssistant":

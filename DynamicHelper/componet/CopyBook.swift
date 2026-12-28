@@ -1997,6 +1997,9 @@ private struct ClipboardEntryCard: View {
 // MARK: - Hidden-State Copy Toast Pill
 
 struct CopyToastView: View {
+    static let previewWidth: CGFloat = 80
+    static let compactWidth: CGFloat = 158
+
     @ObservedObject private var manager = ClipboardManager.shared
     @State private var thumbnail: NSImage? = nil
 
@@ -2005,29 +2008,20 @@ struct CopyToastView: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            // Left of notch: checkmark + "已複製"
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.green)
-                    .symbolEffect(.bounce, value: manager.toastToken)
-                Text("已複製")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: 86, alignment: .leading)
-
-            Spacer(minLength: 0)
-
-            // Right of notch: compact type-aware preview
-            if let entry {
-                rightPreview(for: entry)
-                    .frame(maxWidth: 88, alignment: .trailing)
+        Group {
+            if IslandTypeManager.hasObstructedCenter {
+                NotchCenteredLayout {
+                    confirmation
+                    PhysicalNotchSpacer(width: PhysicalNotchSpacer.reservedWidth(on: ScreenMonitor.getNowScreen()))
+                    preview
+                }
+            } else {
+                HStack(spacing: 8) {
+                    confirmation
+                    preview
+                }
             }
         }
-        .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             loadThumbnail()
@@ -2036,6 +2030,29 @@ struct CopyToastView: View {
             thumbnail = nil
             loadThumbnail()
         }
+    }
+
+    private var confirmation: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.green)
+                .symbolEffect(.bounce, value: manager.toastToken)
+            Text("已複製")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var preview: some View {
+        HStack(spacing: 0) {
+            if let entry {
+                rightPreview(for: entry)
+            }
+        }
+        .frame(maxWidth: Self.previewWidth, alignment: .leading)
     }
 
     @ViewBuilder

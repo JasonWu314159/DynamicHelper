@@ -73,6 +73,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.orderFrontRegardless()
         space.windows.insert(window)
         SystemAdjustmentController.shared.start()
+        AgentActivityMonitor.shared.start()
         startKeepAliveTimer()
         preventAppNap()
     }
@@ -116,6 +117,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             loginObserverToken = nil
         }
         SystemAdjustmentController.shared.stop()
+        AgentActivityMonitor.shared.stop()
         HotKeyManager.shared.unregisterHotKey()
         SystemAudioSpectrumEngine.shared.shutdownImmediately()
         NetworkSpeedTester.shared.stopTest(resetToIdle: false)

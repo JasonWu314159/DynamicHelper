@@ -42,12 +42,14 @@ enum IslandAppearance: String, CaseIterable, Identifiable {
             let width = InteractionPreferences.capsuleWidth
             return CGSize(width: CGFloat(width), height: width == 56 ? 18 : width == 96 ? 26 : 22)
         case .onCountdown: return CGSize(width: 126, height: 30)
+        case .onAgentActivity:
+            return CGSize(width: IslandTypeManager.shared.agentActivityGeometry.width(notchGap: 0), height: 34)
         case .onNotification: return CGSize(width: 320, height: 78)
         case .onLogin: return CGSize(width: 100, height: 34)
         case .onMusicPlaying: return CGSize(width: 210, height: 36)
         case .onMusicChanging: return CGSize(width: 210, height: 56)
         case .onCharge: return CGSize(width: 225, height: 34)
-        case .onCopy: return CGSize(width: 210, height: 34)
+        case .onCopy: return CGSize(width: CopyToastView.compactWidth, height: 34)
         case .onSystemAdjustment: return CGSize(width: 210, height: 44)
         case .onHeadphones: return CGSize(width: 150, height: 32)
         case .RemoteControl: return CGSize(width: 230, height: 34)

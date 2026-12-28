@@ -7,6 +7,7 @@ enum IslandNotificationPreferences {
     static let duringMusicKey = "IslandNotifications.duringMusic"
     static let duringGameKey = "IslandNotifications.duringGame"
     static let newAppsEnabledKey = "IslandNotifications.newAppsEnabled"
+    static let agentEnabledKey = "IslandNotifications.agentEnabled"
     static let hideNativeBannerKey = "IslandNotifications.hideNativeBanner"
     static var hideNativeBanner: Bool { UserDefaults.standard.bool(forKey: hideNativeBannerKey) }
     static let nativeBannerModeKey = "IslandNotifications.nativeBannerMode"
@@ -55,6 +56,7 @@ enum IslandNotificationPreferences {
     }
 
     static var duringMusic: Bool { defaultTrue(duringMusicKey) }
+    static var agentEnabled: Bool { defaultTrue(agentEnabledKey) }
     static var duringGame: Bool { defaultTrue(duringGameKey) }
     static var newAppsEnabled: Bool { defaultTrue(newAppsEnabledKey) }
     static var source: Source {

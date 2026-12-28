@@ -19,6 +19,7 @@ struct IslandNotification: Equatable {
     var agendaDeadline: Date? = nil
 
     var isAgendaReminder: Bool { id.hasPrefix("agenda-") }
+    var isAgentNotification: Bool { id.hasPrefix("agent-notification-") }
 
     func withoutPreview() -> Self {
         Self(id: id, appIdentifier: appIdentifier, title: nil, body: nil, date: date,

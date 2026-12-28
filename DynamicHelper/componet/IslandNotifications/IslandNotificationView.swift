@@ -40,6 +40,21 @@ struct IslandNotificationView: View {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .fill(Color.purple.opacity(0.15))
                     .overlay { Image(systemName: "calendar").font(.system(size: 30, weight: .medium)).foregroundStyle(.purple) }
+            } else if notification.isAgentNotification {
+                if let agentIcon = AgentActivityIconResolver.icon(for: notification.sourceDisplayName ?? "") {
+                    Image(nsImage: agentIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                } else {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(Color.blue.opacity(0.18))
+                        .overlay {
+                            Image(systemName: "bolt.horizontal.circle.fill")
+                                .font(.system(size: 30, weight: .medium))
+                                .foregroundStyle(Color(red: 0.24, green: 0.62, blue: 1.0))
+                        }
+                }
             } else if isPhoneNotification || url == nil,
                       let icon = remoteIcons.image(for: IslandNotificationAppIdentity.identifiers(for: notification)) {
                 Image(nsImage: icon).resizable().scaledToFit()
@@ -84,16 +99,17 @@ struct IslandNotificationView: View {
     }
 
     private var preview: some View {
-        HStack(spacing: 8) {
+        let compactText = notification.id.hasPrefix("agenda-daily-") || notification.isAgentNotification
+        return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(notification.title ?? "新通知")
-                    .font(.system(size: notification.id.hasPrefix("agenda-daily-") ? 16 : 18, weight: .semibold))
+                    .font(.system(size: compactText ? 16 : 18, weight: .semibold))
                     .lineLimit(1)
                 if let body = notification.body {
                     Text(body)
-                        .font(.system(size: notification.id.hasPrefix("agenda-daily-") ? 13 : 15))
+                        .font(.system(size: compactText ? 13 : 15))
                         .foregroundStyle(.white.opacity(0.78))
-                        .lineLimit(notification.id.hasPrefix("agenda-daily-") ? 2 : 1)
+                        .lineLimit(compactText ? 2 : 1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -120,6 +136,9 @@ struct IslandNotificationView: View {
             Button(action: { onOpen(url) }) { content(identity: identity) }
                 .buttonStyle(.plain)
                 .help("開啟 \(identity.name)")
+        } else if notification.isAgentNotification {
+            content(identity: identity)
+                .help([notification.title, notification.body].compactMap { $0 }.joined(separator: "\n"))
         } else {
             content(identity: identity)
         }
@@ -192,7 +211,7 @@ struct IslandNotificationSettings: View {
         Form {
             Section("通知") {
                 Toggle("在動態島顯示系統通知", isOn: $enabled)
-                Toggle("顯示標題與訊息內容", isOn: $preview)
+                Toggle("顯示系統通知的標題與訊息", isOn: $preview)
                     .disabled(!enabled)
                 Picker("顯示時間", selection: $duration) {
                     ForEach([3, 4, 5, 7, 10], id: \.self) { seconds in
@@ -303,7 +322,7 @@ struct IslandNotificationSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("權限與隱私") {
-                Text("僅在本機保存來源 App 的名稱、識別碼與顯示設定，不會保存或傳送通知標題與訊息內容。預設不顯示通知內容。若需讀取系統通知，請手動允許完整磁碟取用；系統更新可能影響相容性。")
+                Text("系統通知預設隱藏內文，擷取的標題與內文只在記憶體中處理。本機 Agent 通知會短暫存放在收件匣，供動態島接收。讀取系統通知可能需要完整磁碟取用，系統更新可能影響相容性。")
                     .font(.callout).foregroundStyle(.secondary)
                 Button("開啟完整磁碟取用設定") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {

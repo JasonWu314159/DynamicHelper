@@ -42,6 +42,34 @@ Some features use private macOS APIs and may change behavior after a system upda
 - **Audio visualizer** may prompt for system audio capture.
 - **Notification queue** may require Full Disk Access to read system notifications. Message previews are off by default.
 
+## Local agent integration
+
+Under **Settings → Agent integration**, you can toggle task status and agent notifications separately, send a test notification, or copy setup instructions for any agent that can run commands on this Mac.
+
+Codex users can optionally set up hooks for automatic status updates. Copy the configuration from settings, or generate it through the app executable. Change the path to match your app location.
+
+```bash
+dynamichelper="$HOME/Applications/DynamicHelper.app/Contents/MacOS/DynamicHelper"
+"$dynamichelper" codex-hooks
+```
+
+Add the three generated hooks to `~/.codex/hooks.json`. Merge them into the existing `hooks` object if you already have hooks. Review and trust them in desktop Codex under **Settings → Hooks** or in the CLI with `/hooks`, then start a local task. Update the hook command path if you move the app.
+
+The island automatically resolves the Agent's app icon (or accepts `--icon` with an app path, image path, or bundle ID) and shows **running** (spinning blue ring with white specular highlight), **waiting / command approval request** (pulsing amber ring), **ended** (green), and **interrupted** (orange-red) states. Ended and interrupted appear briefly. The hooks send turn identifiers and status. You can also report a task with an optional summary from the command line. The summary appears below the status when the island has room for text.
+
+```bash
+"$dynamichelper" task update Demo local demo-1 running "Processing data"
+"$dynamichelper" task request Demo local demo-1 "Approval needed: git push"
+"$dynamichelper" task update Demo local demo-1 running "Approved, continuing"
+"$dynamichelper" task update Demo local demo-1 ended
+```
+
+Local agents can send a completion summary or reminder through the island's notification queue. The **Show local Agent notifications** toggle in DynamicHelper controls these separately from macOS notifications.
+
+```bash
+"$dynamichelper" notification send Codex "Task complete" "Layout checks and tests passed"
+```
+
 ## Connect a Windows PC
 
 1. Put both computers on the same trusted local network. Build and install the Windows x64 companion using the [Windows client guide](WindowsRemoteClient/README.md).

@@ -9,130 +9,133 @@ import SwiftUI
 import AppKit
 
 struct MarqueeText: View {
+    enum Mode {
+        case continuous
+        case once
+    }
+
     var text: String
-    let speed: Double // 每秒像素速度
-    var delay: Double = 1.0 // 開始前延遲
+    let speed: Double // Points per second.
+    var delay: Double = 1
     var TextColor: Color = .white
     var Space: CGFloat = 15
     var font: Font = .system(size: 10)
     var fontWeight: Font.Weight = .regular
     var shouldMask: Bool = false
     var MaskColor: Color = .black
-    
-    @State private var isMarquee: Bool = false
-    @State private var realTextWidth: CGFloat = 0
-    @State private var textHeight: CGFloat = 0
-    @State private var startTime: Date?
-    @State private var isScreenAsleep: Bool = false
-    
+    var alignment: Alignment = .center
+    var isScrollEnabled = true
+    var mode: Mode = .continuous
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var textSize: CGSize = .zero
+    @State private var playback: (request: PlaybackRequest, phase: PlaybackPhase)?
+    @State private var isScreenAsleep = false
+
+    private struct PlaybackRequest: Equatable {
+        let text: String
+        let delay: Double
+        let speed: Double
+        let endDistance: CGFloat?
+    }
+
+    private enum PlaybackPhase {
+        case scrolling(Date)
+        case finished(CGFloat)
+    }
+
     var body: some View {
+        let content = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+        let line = Text(content)
+            .font(font)
+            .fontWeight(fontWeight)
+            .foregroundStyle(TextColor)
+            .lineLimit(1)
+
         GeometryReader { geometry in
-            let containerW = geometry.size.width
-            let shouldScroll = !isScreenAsleep && realTextWidth > containerW && realTextWidth > 0 && containerW > 0
-            let strideWidth = realTextWidth + Space
-            
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldScroll)) { timeline in
-                let now = timeline.date
-                let start = startTime ?? now
-                let elapsed = max(0, now.timeIntervalSince(start) - delay)
-                let dx = -CGFloat(elapsed) * speed
-                
-                HStack(spacing: Space) {
-                    Text(text)
-                        .font(font)
-                        .fontWeight(fontWeight)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .background(WidthReader(width: $realTextWidth, height: $textHeight, text: text))
-                        .foregroundColor(TextColor)
-                    if shouldScroll {
-                        Text(text)
-                            .font(font)
-                            .fontWeight(fontWeight)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundColor(TextColor)
-                        Text(text)
-                            .font(font)
-                            .fontWeight(fontWeight)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundColor(TextColor)
+            let width = geometry.size.width
+            let overflows = width > 0 && textSize.width > width + 0.5
+            let request = isScrollEnabled && overflows && !reduceMotion && !isScreenAsleep && speed > 0
+                ? PlaybackRequest(text: content, delay: delay, speed: speed,
+                                  endDistance: mode == .once ? textSize.width - width : nil) : nil
+
+            Group {
+                if let playback, playback.request == request {
+                    switch playback.phase {
+                    case .scrolling(let start):
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                            let distance = CGFloat(max(0, timeline.date.timeIntervalSince(start)) * playback.request.speed)
+                            if let end = playback.request.endDistance {
+                                line.fixedSize()
+                                    .offset(x: -min(distance, end))
+                                    .frame(width: width, height: geometry.size.height, alignment: .leading)
+                            } else {
+                                let stride = textSize.width + Space
+                                HStack(spacing: Space) {
+                                    line
+                                    line
+                                }
+                                .fixedSize(horizontal: true, vertical: true)
+                                .offset(x: stride > 0 ? -distance.truncatingRemainder(dividingBy: stride) : 0)
+                                .frame(width: width, height: geometry.size.height, alignment: .leading)
+                            }
+                        }
+                        .overlay {
+                            if shouldMask { edgeMask }
+                        }
+                    case .finished(let end):
+                        line.fixedSize()
+                            .offset(x: -end)
+                            .frame(width: width, height: geometry.size.height, alignment: .leading)
                     }
+                } else {
+                    line
+                        .fixedSize(horizontal: !reduceMotion, vertical: true)
+                        .frame(width: width, height: geometry.size.height, alignment: overflows ? .leading : alignment)
                 }
-                .frame(width: containerW, height: geometry.size.height)
-                .offset(x: shouldScroll && strideWidth > 0 ? dx.truncatingRemainder(dividingBy: strideWidth) : 0)
-                .onAppear {
-                    startTime = Date()
-                    isMarquee = (realTextWidth > containerW)
-                }
-                .onChange(of: realTextWidth) { _, newWidth in
-                    let scrolling = newWidth > containerW
-                    if isMarquee != scrolling {
-                        isMarquee = scrolling
-                        if scrolling { startTime = Date() }
+            }
+            .task(id: request) {
+                playback = nil
+                guard let request else { return }
+                do {
+                    try await Task.sleep(for: .seconds(max(0, request.delay)))
+                    try Task.checkCancellation()
+                    playback = (request, .scrolling(Date()))
+                    if let end = request.endDistance {
+                        try await Task.sleep(for: .seconds(Double(end) / request.speed))
+                        try Task.checkCancellation()
+                        playback = (request, .finished(end))
                     }
-                }
-                .onChange(of: text) { _, _ in
-                    startTime = Date()
-                }
-                .overlay {
-                    if isMarquee && shouldMask {
-                        Rectangle()
-                            .fill(
-                                LinearGradient(
-                                    gradient: Gradient(stops: [
-                                        .init(color: MaskColor, location: 0.0),
-                                        .init(color: .clear, location: 0.15),
-                                        .init(color: .clear, location: 0.85),
-                                        .init(color: MaskColor, location: 1.0)
-                                    ]),
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                    }
+                } catch {
+                    return
                 }
             }
         }
+        .frame(height: textSize.height + 1)
+        .background(alignment: .topLeading) {
+            line.fixedSize().hidden()
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
+                    textSize = size
+                }
+        }
         .clipped()
-        .frame(height: textHeight)
         .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(content)
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)) { _ in
             isScreenAsleep = true
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
             isScreenAsleep = false
-            startTime = Date()
         }
     }
-}
 
-// 幫忙讀取 Text 實際寬度（不含間距，避免短文字誤觸無限動畫）
-struct WidthReader: View {
-    @Binding var width: CGFloat
-    @Binding var height: CGFloat
-    var text: String
-
-    var body: some View {
-        GeometryReader { geometry in
-            Color.clear
-                .onAppear {
-                    updateMetrics(geometry.size)
-                }
-                .onChange(of: text) { _, _ in
-                    updateMetrics(geometry.size)
-                }
-                .onChange(of: geometry.size) { _, newSize in
-                    updateMetrics(newSize)
-                }
-        }
-    }
-    
-    private func updateMetrics(_ size: CGSize) {
-        let newW = size.width
-        let newH = size.height + 1
-        if abs(width - newW) > 0.5 { width = newW }
-        if abs(height - newH) > 0.5 { height = newH }
+    private var edgeMask: some View {
+        LinearGradient(stops: [
+            .init(color: MaskColor, location: 0),
+            .init(color: .clear, location: 0.15),
+            .init(color: .clear, location: 0.85),
+            .init(color: MaskColor, location: 1)
+        ], startPoint: .leading, endPoint: .trailing)
     }
 }

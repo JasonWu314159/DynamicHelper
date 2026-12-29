@@ -230,9 +230,9 @@ struct AgentActivityView: View {
                             AgentActivityBadge(source: event.task.source, explicitIcon: event.icon,
                                                state: event.state, size: AgentActivityGeometry.sourceIconWidth,
                                                ringWidth: 1.75, completionKey: completionKey)
-                            Text(event.task.source)
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
+                            MarqueeText(text: event.task.source, speed: 28, delay: 1.2,
+                                        font: .system(size: AgentActivityGeometry.sourceFontSize),
+                                        fontWeight: .semibold, alignment: .leading)
                         }
                         .font(.system(size: AgentActivityGeometry.sourceFontSize, weight: .semibold))
                         .frame(width: standaloneGeometry.leading, alignment: .trailing)
@@ -265,14 +265,12 @@ struct AgentActivityView: View {
 
     private func statusLines(_ title: String, summary: String, color: Color) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(title)
-                .foregroundStyle(color)
-                .lineLimit(1)
+            MarqueeText(text: title, speed: 32, delay: 1.2, TextColor: color,
+                        font: .system(size: AgentActivityGeometry.statusFontSize),
+                        fontWeight: .medium, alignment: .leading)
             if !summary.isEmpty {
-                Text(summary)
-                    .font(.system(size: AgentActivityGeometry.summaryFontSize, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(1)
+                MarqueeText(text: summary, speed: 35, delay: 1.2, TextColor: .white.opacity(0.85),
+                            font: .system(size: AgentActivityGeometry.summaryFontSize), alignment: .leading)
             }
         }
     }

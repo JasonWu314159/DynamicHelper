@@ -21,6 +21,7 @@ struct IslandNotificationView: View {
     @ObservedObject private var remoteIcons = IslandRemoteIconStore.shared
     var onConfirm: (() -> Void)? = nil
     var onOpen: ((URL) -> Void)? = nil
+    var isScrollEnabled = true
 
     private var isPhoneNotification: Bool {
         !notification.requiresAcknowledgement && notification.id.hasPrefix("remote-")
@@ -102,14 +103,13 @@ struct IslandNotificationView: View {
         let compactText = notification.id.hasPrefix("agenda-daily-") || notification.isAgentNotification
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(notification.title ?? "新通知")
-                    .font(.system(size: compactText ? 16 : 18, weight: .semibold))
-                    .lineLimit(1)
+                MarqueeText(text: notification.title ?? "新通知", speed: 44, delay: 1.5,
+                            font: .system(size: compactText ? 16 : 18), fontWeight: .semibold,
+                            alignment: .leading, isScrollEnabled: isScrollEnabled, mode: .once)
                 if let body = notification.body {
-                    Text(body)
-                        .font(.system(size: compactText ? 13 : 15))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .lineLimit(compactText ? 2 : 1)
+                    MarqueeText(text: body, speed: 50, delay: 1.5, TextColor: .white.opacity(0.78),
+                                font: .system(size: compactText ? 13 : 15),
+                                alignment: .leading, isScrollEnabled: isScrollEnabled, mode: .once)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

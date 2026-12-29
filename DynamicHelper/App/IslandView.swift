@@ -429,7 +429,8 @@ struct IslandView: View {
                 IslandNotificationView(
                     notification: notificationPreview,
                     onConfirm: { confirmCountdownNotification(id: notificationPreview.id) },
-                    onOpen: { url in openNotificationApp(url, id: notificationPreview.id) }
+                    onOpen: { url in openNotificationApp(url, id: notificationPreview.id) },
+                    isScrollEnabled: !island.isTypeChanging
                 )
                     // Keep the notification at its fully expanded size, independent
                     // of the outer pill's spring-animated layout proposals.

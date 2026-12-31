@@ -1,4 +1,56 @@
 import Foundation
+import Darwin
+
+struct AgentActivityProcess: Codable, Equatable {
+    let pid: Int32
+    let startedSeconds: UInt64
+    let startedMicroseconds: UInt64
+
+    init?(pid: Int32) {
+        guard let info = Self.info(for: pid), info.pbi_status != SZOMB else { return nil }
+        self.init(info)
+    }
+
+    private init(_ info: proc_bsdinfo) {
+        pid = Int32(info.pbi_pid)
+        startedSeconds = info.pbi_start_tvsec
+        startedMicroseconds = info.pbi_start_tvusec
+    }
+
+    var isAlive: Bool {
+        if let info = Self.info(for: pid) {
+            return info.pbi_status != SZOMB && self == Self(info)
+        }
+        // A temporary failure to read process metadata is not proof of an exit.
+        return pid > 1 && (kill(pid, 0) == 0 || errno == EPERM)
+    }
+
+    static func codexAncestor() -> Self? {
+        var pid = getppid()
+        var path = [CChar](repeating: 0, count: 4096)
+        while let info = info(for: pid) {
+            if proc_pidpath(pid, &path, UInt32(path.count)) > 0 {
+                let name = URL(fileURLWithPath: String(cString: path)).lastPathComponent.lowercased()
+                if name == "codex" || name == "codex-cli" ||
+                    name == "codex-aarch64-apple-darwin" || name == "codex-x86_64-apple-darwin" {
+                    return Self(info)
+                }
+            }
+            let parent = Int32(info.pbi_ppid)
+            guard parent != pid else { break }
+            pid = parent
+        }
+        return nil
+    }
+
+    private static func info(for pid: Int32) -> proc_bsdinfo? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info
+    }
+}
 
 enum AgentActivityState: String, Codable {
     case running, waiting, ended, interrupted
@@ -29,6 +81,7 @@ struct AgentActivityEvent: Codable, Equatable {
     }
 
     static let retention: TimeInterval = 6 * 60 * 60
+    static let untrackedActivityDuration: TimeInterval = 30 * 60
     static let endedDisplayDuration: TimeInterval = 4.2
     static let terminalDisplayDuration: TimeInterval = 12
     static let maximumBytes = 4096
@@ -39,11 +92,12 @@ struct AgentActivityEvent: Codable, Equatable {
     var recordedAt = Date()
     var summary: String?
     var icon: String?
+    var owner: AgentActivityProcess?
 
     var displayUntil: Date {
         switch state {
         case .running, .waiting:
-            return recordedAt.addingTimeInterval(Self.retention)
+            return recordedAt.addingTimeInterval(owner == nil ? Self.untrackedActivityDuration : Self.retention)
         case .ended:
             return recordedAt.addingTimeInterval(Self.endedDisplayDuration)
         case .interrupted:
@@ -60,12 +114,17 @@ struct AgentActivityEvent: Codable, Equatable {
             !$0.isEmpty && $0.utf8.count <= 512 && !$0.unicodeScalars.contains {
                 CharacterSet.controlCharacters.contains($0)
             }
-        } ?? true)
+        } ?? true) && (owner.map { $0.pid > 1 && $0.startedSeconds > 0 && $0.startedMicroseconds < 1_000_000 } ?? true)
     }
 
     static func currentEvents(_ events: [Self], at now: Date) -> [Self] {
         var latest: [TaskID: Self] = [:]
+        var latestOwners: [TaskID: Self] = [:]
         for event in events {
+            if event.state.isActive, event.owner != nil,
+               latestOwners[event.task].map({ $0.recordedAt < event.recordedAt }) ?? true {
+                latestOwners[event.task] = event
+            }
             if let previous = latest[event.task] {
                 // An interrupt can race with Stop, and a manual progress update can arrive late.
                 if previous.state == .interrupted && event.state != .interrupted { continue }
@@ -75,7 +134,14 @@ struct AgentActivityEvent: Codable, Equatable {
             }
             latest[event.task] = event
         }
-        return latest.values.filter { $0.displayUntil > now }.sorted {
+        return latest.values.compactMap { event -> Self? in
+            var event = event
+            if event.state.isActive {
+                event.owner = event.owner ?? latestOwners[event.task]?.owner
+                if event.owner?.isAlive == false { return nil }
+            }
+            return event.displayUntil > now ? event : nil
+        }.sorted {
             if $0.recordedAt != $1.recordedAt { return $0.recordedAt > $1.recordedAt }
             if $0.task.source != $1.task.source { return $0.task.source < $1.task.source }
             if $0.task.session != $1.task.session { return $0.task.session < $1.task.session }

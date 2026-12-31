@@ -127,7 +127,7 @@ struct FundationSetting: View {
                     .font(.caption).foregroundStyle(.secondary)
                 if volumeHUD || brightnessHUD {
                     Button("授權／重新連接按鍵攔截") { systemAdjustment.requestPermissions() }
-                    Text("遠端控制期間不會顯示本機動態島提示。未支援的硬體、展開中的大窗和等待確認的計時通知保留系統原生操作。")
+                    Text("通用控制期間不會顯示本機動態島提示。未支援的硬體、展開中的大窗和等待確認的計時通知保留系統原生操作。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

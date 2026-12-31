@@ -78,13 +78,13 @@ struct CompactMusicCompanionView: View {
                 remoteIcon
                 countdownIcon
             }
-            .accessibilityLabel("遠端控制與倒數計時")
+            .accessibilityLabel("通用控制與倒數計時")
         case .remoteAndAgent:
             HStack(spacing: 5) {
                 remoteIcon
                 AgentActivityView(detail: .iconOnly, badgeSize: 22)
             }
-            .accessibilityLabel("遠端控制與 Agent 任務")
+            .accessibilityLabel("通用控制與 Agent 任務")
         case .countdownAndAgent:
             HStack(spacing: 5) {
                 countdownIcon
@@ -98,7 +98,7 @@ struct CompactMusicCompanionView: View {
         Image(systemName: "desktopcomputer")
             .font(.system(size: 17, weight: .medium))
             .foregroundStyle(Color.blue.opacity(0.9))
-            .accessibilityLabel("遠端控制")
+            .accessibilityLabel("通用控制")
     }
 
     private var countdownIcon: some View {
@@ -131,7 +131,7 @@ struct CompactMusicCompanionView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .accessibilityLabel("\(remoteName)，按 Control Option Command U 解除遠端控制")
+            .accessibilityLabel("\(remoteName)，按 Control Option Command U 解除通用控制")
 
             HStack(spacing: 3) {
                 remoteIcon

@@ -454,6 +454,7 @@ final class RemoteFileTransfer: ObservableObject {
                 report("正在從 Windows 接收檔案／資料夾…")
                 let root = isShelf ? Self.shelfDestination : Self.clipboardDestination
                 let urls = try receive(items, wire: wire, root: root)
+                let clipboardFiles = isShelf ? nil : ClipboardFilePasteboard(urls)
 
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
@@ -464,9 +465,9 @@ final class RemoteFileTransfer: ObservableObject {
                     } else {
                         let board = NSPasteboard.general
                         var updated = false
-                        if board.changeCount == clipboardVersion {
+                        if board.changeCount == clipboardVersion, let clipboardFiles {
                             board.clearContents()
-                            updated = board.writeObjects(urls.map { $0 as NSURL })
+                            updated = clipboardFiles.write(to: board)
                         }
                         ClipboardManager.shared.recordReceivedFiles(
                             urls,

@@ -24,7 +24,7 @@ struct IslandNotificationView: View {
     var isScrollEnabled = true
 
     private var isPhoneNotification: Bool {
-        !notification.requiresAcknowledgement && notification.id.hasPrefix("remote-")
+        !notification.requiresAcknowledgement && (notification.verificationCodeSourceID ?? notification.id).hasPrefix("remote-")
     }
 
     private func symbol(for url: URL?) -> some View {
@@ -147,6 +147,7 @@ struct IslandNotificationView: View {
     private func content(identity: IslandNotificationAppIdentity) -> some View {
         let obstructed = IslandTypeManager.hasObstructedCenter
         let notchHeight = IslandTypeManager.NotchHeight
+        let previewTopInset: CGFloat = obstructed ? notchHeight : (notification.showsVerificationCodeBadge ? 18 : 0)
         return HStack(alignment: obstructed ? .top : .center, spacing: 11) {
             // The icon is always in the unobstructed left wing, so it can
             // extend upward while the text begins underneath the camera.
@@ -154,13 +155,26 @@ struct IslandNotificationView: View {
                 .padding(.top, obstructed ? max(0, notchHeight - 25) : 0)
             preview
                 .frame(maxHeight: .infinity, alignment: .leading)
-                .padding(.top, obstructed ? notchHeight : 0)
+                .padding(.top, previewTopInset)
                 .padding(.bottom, 5)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, obstructed ? 0 : 5)
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: obstructed ? .topLeading : .leading)
+        .overlay(alignment: .topTrailing) {
+            if notification.showsVerificationCodeBadge {
+                Label("已複製驗證碼", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.green.opacity(0.16), in: Capsule())
+                    .padding(.top, 5)
+                    .padding(.trailing, 12)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
     }
 }
@@ -170,6 +184,7 @@ struct IslandNotificationSettings: View {
     @ObservedObject private var remoteIcons = IslandRemoteIconStore.shared
     @AppStorage(IslandNotificationMonitor.enabledKey) private var enabled = false
     @AppStorage(IslandNotificationMonitor.previewKey) private var preview = false
+    @AppStorage(IslandNotificationPreferences.copyVerificationCodesKey) private var copyVerificationCodes = false
     @AppStorage(IslandNotificationPreferences.hideNativeBannerKey) private var hideNativeBanner = false
     @AppStorage(IslandNotificationPreferences.nativeBannerModeKey) private var nativeBannerMode = IslandNotificationPreferences.NativeBannerMode.all.rawValue
     @AppStorage(IslandNotificationMonitor.durationKey) private var duration = 4
@@ -233,10 +248,10 @@ struct IslandNotificationSettings: View {
                     }
                     LabeledContent("原生橫幅診斷", value: monitor.nativeBannerStatus)
                     if nativeBannerMode == IslandNotificationPreferences.NativeBannerMode.all.rawValue {
-                        Text("直接隱藏所有可辨識的系統通知橫幅，不比對來源或內文。不受動態島 App 過濾或播放限制約束；未顯示於動態島的通知可能只留在通知中心。需輔助使用權限。")
+                        Text("隱藏可確認為獨立橫幅的通知，不比對來源或內文。移到選單列右上角或開啟通知中心時會暫停屏蔽。需輔助使用權限。")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        Text("需要輔助使用權限與通知內文。只隱藏已加入小窗佇列且可確認來源與內容相符的橫幅，不會清除通知中心的通知。")
+                        Text("只隱藏已加入小窗佇列且來源與內容相符的獨立橫幅。移到選單列右上角或開啟通知中心時會暫停屏蔽。需輔助使用權限與通知內文。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Button("開啟輔助使用設定") {
@@ -251,10 +266,19 @@ struct IslandNotificationSettings: View {
                     remoteIcons.request(monitor.knownApps.flatMap(\.identifiers), force: true)
                 }.disabled(remoteIcons.isScanning)
             }
+            Section("一次性驗證碼") {
+                Toggle("辨識通知並自動複製驗證碼", isOn: $copyVerificationCodes)
+                    .disabled(!enabled)
+                Text("使用本機 Apple Intelligence 分析已允許且未個別隱藏內文的 App 通知。瀏海只提示已複製，驗證碼不會加入剪貼簿歷史或由通用控制傳送。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if copyVerificationCodes, case .unavailable(let reason) = SmartAssistantLocalModel.availability {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section("播放與優先級") {
                 Toggle("播放音樂時顯示通知", isOn: $duringMusic)
                 Toggle("遊戲模式時顯示通知", isOn: $duringGame)
-                Text("關閉後，後續通知會等待該情境結束；已展開的主畫面與遠端控制仍優先。")
+                Text("關閉後，後續通知會等待該情境結束；已展開的主畫面與通用控制仍優先。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("通知佇列") {
@@ -340,6 +364,7 @@ struct IslandNotificationSettings: View {
         .onChange(of: hideNativeBanner) { _, enabled in monitor.nativeBannerPreferenceChanged(enabled) }
         .onChange(of: nativeBannerMode) { _, _ in monitor.nativeBannerPreferenceChanged(hideNativeBanner) }
         .onChange(of: preview) { _, _ in monitor.reload() }
+        .onChange(of: copyVerificationCodes) { _, _ in monitor.reload() }
         .onChange(of: source) { _, _ in monitor.reload() }
         .onChange(of: capacity) { _, _ in monitor.playbackSettingsChanged.send(()) }
         .onChange(of: maximumAge) { _, _ in monitor.playbackSettingsChanged.send(()) }

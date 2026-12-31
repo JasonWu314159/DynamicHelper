@@ -17,14 +17,23 @@ struct IslandNotification: Equatable {
 
     // App-generated schedule alerts expire at the event start or local midnight.
     var agendaDeadline: Date? = nil
+    var verificationCodeCopied = false
 
     var isAgendaReminder: Bool { id.hasPrefix("agenda-") }
     var isAgentNotification: Bool { id.hasPrefix("agent-notification-") }
+    static let verificationCodePrefix = "verification-code-"
+    var verificationCodeSourceID: String? {
+        guard id.hasPrefix(Self.verificationCodePrefix) else { return nil }
+        return String(id.dropFirst(Self.verificationCodePrefix.count))
+    }
+    var isVerificationCodeConfirmation: Bool { verificationCodeSourceID != nil }
+    var showsVerificationCodeBadge: Bool { verificationCodeCopied || isVerificationCodeConfirmation }
 
     func withoutPreview() -> Self {
         Self(id: id, appIdentifier: appIdentifier, title: nil, body: nil, date: date,
              alternateAppIdentifier: alternateAppIdentifier, sourceDisplayName: sourceDisplayName,
-             requiresAcknowledgement: requiresAcknowledgement, agendaDeadline: agendaDeadline)
+             requiresAcknowledgement: requiresAcknowledgement, agendaDeadline: agendaDeadline,
+             verificationCodeCopied: verificationCodeCopied)
     }
 }
 

@@ -121,11 +121,16 @@ final class AgentActivityMonitor: ObservableObject {
         let current = AgentActivityEvent.currentEvents(input, at: now)
         if current != events { events = current }
         // Keep terminal records until retention expires to prevent late updates reviving a task.
-        let next = (current.map(\.displayUntil) + input.map {
+        var deadlines = current.map(\.displayUntil) + input.map {
             $0.recordedAt.addingTimeInterval(AgentActivityEvent.retention)
-        } + requests.map(\.expiresAt)).min()
+        } + requests.map(\.expiresAt)
+        if current.contains(where: { $0.state.isActive && $0.owner != nil }) {
+            deadlines.append(now.addingTimeInterval(5))
+        }
         deadline?.cancel()
-        if let next { schedule(after: next.timeIntervalSince(now)) { [weak self] in self?.reload() } }
+        if let next = deadlines.min() {
+            schedule(after: next.timeIntervalSince(now)) { [weak self] in self?.reload() }
+        }
     }
 
     private func schedule(after delay: TimeInterval, action: @escaping @MainActor () -> Void) {

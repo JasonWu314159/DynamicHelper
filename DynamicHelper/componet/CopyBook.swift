@@ -361,6 +361,11 @@ final class ClipboardManager: ObservableObject {
         let currentCount = pasteboard.changeCount
         guard currentCount != lastChangeCount else { return }
         lastChangeCount = currentCount
+        if pasteboard.types?.contains(NotificationVerificationCode.pasteboardMarker) == true {
+            lastObservedPlainText = nil
+            RemoteFileTransfer.shared.noteNonTextClipboard()
+            return
+        }
 
         let fingerprint = Self.clipboardTextFingerprint(pasteboard, plainOnly: true, respectPrivacy: ignoreConcealedItems)
         let previous = lastObservedPlainText
@@ -397,7 +402,7 @@ final class ClipboardManager: ObservableObject {
 
     private func capturePasteboard(_ pasteboard: NSPasteboard, ignorePrivacyMarkers: Bool) {
         let types = Set(pasteboard.types ?? [])
-        guard !types.isEmpty else { return }
+        guard !types.isEmpty, !types.contains(NotificationVerificationCode.pasteboardMarker) else { return }
 
         if !ignorePrivacyMarkers && ignoreConcealedItems {
             if !types.isDisjoint(with: Self.concealedTypes) {
@@ -813,6 +818,7 @@ final class ClipboardManager: ObservableObject {
             autoreleasepool {
                 if let pngData = try? Data(contentsOf: fileURL) {
                     let item = NSPasteboardItem()
+                    item.setString(fileURL.absoluteString, forType: .fileURL)
                     item.setData(pngData, forType: .png)
                     if let image = NSImage(data: pngData), let tiffData = image.tiffRepresentation {
                         item.setData(tiffData, forType: .tiff)
@@ -827,9 +833,9 @@ final class ClipboardManager: ObservableObject {
             } else {
                 let existingURLs = paths
                     .filter { FileManager.default.fileExists(atPath: $0) }
-                    .map { URL(fileURLWithPath: $0) as NSURL }
+                    .map { URL(fileURLWithPath: $0) }
                 if !existingURLs.isEmpty {
-                    didWrite = pasteboard.writeObjects(existingURLs)
+                    didWrite = ClipboardFilePasteboard(existingURLs).write(to: pasteboard)
                 } else {
                     didWrite = pasteboard.setString(paths.joined(separator: "\n"), forType: .string)
                 }
@@ -1711,11 +1717,10 @@ private struct ClipboardEntryCard: View {
             .opacity(exists ? 1.0 : 0.45)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(fileName.isEmpty ? "檔案" : fileName)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(exists ? .white.opacity(0.92) : .white.opacity(0.5))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                MarqueeText(text: fileName.isEmpty ? "檔案" : fileName,
+                            speed: 30, TextColor: .white.opacity(exists ? 0.92 : 0.5),
+                            font: .system(size: 9.5), fontWeight: .semibold,
+                            alignment: .leading, mode: .continuous)
 
                 if paths.count > 1 {
                     Text("+\(paths.count - 1) 個檔案")
@@ -1729,13 +1734,14 @@ private struct ClipboardEntryCard: View {
                         .font(.system(size: 7.5, weight: .medium))
                         .foregroundStyle(.orange)
                 } else {
-                    Text(extLabel.isEmpty ? (entry.content.systemImageName == "folder.fill" ? "資料夾" : "檔案") : extLabel)
-                        .font(.system(size: 7.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.45))
-                        .lineLimit(1)
+                    let typeLabel = extLabel.isEmpty
+                        ? (entry.content.systemImageName == "folder.fill" ? "資料夾" : "檔案")
+                        : extLabel
+                    MarqueeText(text: typeLabel, speed: 30, TextColor: .white.opacity(0.45),
+                                font: .system(size: 7.5, design: .monospaced), fontWeight: .medium,
+                                alignment: .leading, mode: .continuous)
                 }
             }
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 6)
     }
@@ -1754,17 +1760,12 @@ private struct ClipboardEntryCard: View {
                 Image(systemName: "link")
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(.cyan)
-                Text(host)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                MarqueeText(text: host, speed: 30, TextColor: .white.opacity(0.95),
+                            font: .system(size: 9.5), fontWeight: .semibold,
+                            alignment: .leading, mode: .continuous)
             }
-            Text(subtitle)
-                .font(.system(size: 8))
-                .foregroundStyle(.white.opacity(0.55))
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
+            MarqueeText(text: subtitle, speed: 30, TextColor: .white.opacity(0.55),
+                        font: .system(size: 8), alignment: .leading, mode: .continuous)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 7)
@@ -1802,18 +1803,11 @@ private struct ClipboardEntryCard: View {
     }
 
     private func textCardBody(text: String, isRich: Bool) -> some View {
-        let preview = text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-
-        return VStack(alignment: .leading, spacing: 2) {
-            Text(preview)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.92))
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+        VStack(alignment: .leading, spacing: 2) {
+            MarqueeText(text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                        speed: 30, TextColor: .white.opacity(0.92),
+                        font: .system(size: 9.5), fontWeight: .medium,
+                        alignment: .leading, mode: .continuous)
 
             Spacer(minLength: 0)
 
@@ -1827,10 +1821,8 @@ private struct ClipboardEntryCard: View {
                         .background(Color.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: 3))
                 }
                 if let source = entry.sourceAppName, !source.isEmpty {
-                    Text(source)
-                        .font(.system(size: 7.5))
-                        .foregroundStyle(.white.opacity(0.4))
-                        .lineLimit(1)
+                    MarqueeText(text: source, speed: 30, TextColor: .white.opacity(0.4),
+                                font: .system(size: 7.5), alignment: .leading, mode: .continuous)
                 } else {
                     Text("\(text.count) 字")
                         .font(.system(size: 7.5, design: .monospaced))
@@ -2050,6 +2042,7 @@ struct CopyToastView: View {
         HStack(spacing: 0) {
             if let entry {
                 rightPreview(for: entry)
+                    .id(manager.toastToken)
             }
         }
         .frame(maxWidth: Self.previewWidth, alignment: .leading)
@@ -2095,12 +2088,9 @@ struct CopyToastView: View {
                         .scaledToFit()
                         .frame(width: 17, height: 17)
                 }
-                Text(label)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                scrollingPreview(label)
             }
+            .frame(width: Self.previewWidth)
 
         case .link(let urlString, _):
             let host = (URL(string: urlString)?.host ?? urlString)
@@ -2109,12 +2099,9 @@ struct CopyToastView: View {
                 Image(systemName: "link")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.cyan)
-                Text(host)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                scrollingPreview(host)
             }
+            .frame(width: Self.previewWidth)
 
         case .color(let hex, let r, let g, let b, let a, _):
             HStack(spacing: 4) {
@@ -2129,16 +2116,15 @@ struct CopyToastView: View {
             }
 
         case .richText(let plain, _), .text(let plain):
-            let snippet = plain
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-            Text(snippet)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.78))
-                .lineLimit(1)
-                .truncationMode(.tail)
+            scrollingPreview(plain.trimmingCharacters(in: .whitespacesAndNewlines), opacity: 0.78)
+                .frame(width: Self.previewWidth)
         }
+    }
+
+    private func scrollingPreview(_ text: String, opacity: Double = 0.85) -> some View {
+        MarqueeText(text: text, speed: 40, delay: 0.25, TextColor: .white.opacity(opacity),
+                    font: .system(size: 10.5), fontWeight: .medium,
+                    alignment: .leading, mode: .continuous)
     }
 
     private func loadThumbnail() {

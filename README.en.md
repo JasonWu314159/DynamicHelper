@@ -17,7 +17,7 @@ DynamicHelper brings an iPhone-style Dynamic Island to macOS. Hover near the top
 | Clock and agenda | Set a countdown and view upcoming Calendar events and Reminders after granting access. |
 | Notification queue | Show selected app notifications on the island. The queue and message previews are opt-in. |
 | Smart Assistant | Summarize, translate, explain text or code, and ask questions through Apple's on-device model. |
-| Windows remote control | Use your Mac keyboard and mouse on a Windows PC. Arrange the displays, move the pointer across the edge, and share files or clipboard content. |
+| Universal Control for Windows | Use your Mac keyboard and mouse on a Windows PC. Arrange the displays, move the pointer across the edge, and share files or clipboard content. |
 
 ## Build and run on Mac
 
@@ -37,7 +37,7 @@ Some features use private macOS APIs and may change behavior after a system upda
 
 ### Optional permissions
 
-- **Windows remote control** needs the input permissions shown in the remote-control setup window.
+- **Universal Control for Windows** needs the input permissions shown in the Universal Control setup window.
 - **Clock and agenda** asks for Calendar and Reminders access when you enable their respective views.
 - **Audio visualizer** may prompt for system audio capture.
 - **Notification queue** may require Full Disk Access to read system notifications. Message previews are off by default.
@@ -73,7 +73,7 @@ Local agents can send a completion summary or reminder through the island's noti
 ## Connect a Windows PC
 
 1. Put both computers on the same trusted local network. Build and install the Windows x64 companion using the [Windows client guide](WindowsRemoteClient/README.md).
-2. On the Mac, open remote control from the island or press **⌃⌥⌘U**. Select your PC. Enable pointer crossing and arrange the displays if you want to switch at a screen edge.
+2. On the Mac, open Universal Control from the island or press **⌃⌥⌘U**. Select your PC. Enable pointer crossing and arrange the displays if you want to switch at a screen edge.
 3. Press **⌥⌘Esc** or **⌃⌥⌘U** to return to the Mac while controlling Windows.
 
 Use matching builds for the shared file shelf and CopyBook text sync. The current implementation can start syncing existing shelf items and recent CopyBook text as soon as the Windows client connects. Use this feature on a trusted LAN only, and keep its ports off the public internet.

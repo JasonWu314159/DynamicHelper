@@ -19,11 +19,19 @@ precondition(NativeBannerTreePolicy.marker(subrole: "AXUnknown", identifier: "No
 precondition(NativeBannerTreePolicy.marker(subrole: "AXUnknown", identifier: "NotificationCenterListAlertStack") == .drawer)
 precondition(NativeBannerTreePolicy.marker(subrole: "AXUnknown", identifier: "AlertStack") == .stack)
 precondition(NativeBannerTreePolicy.marker(subrole: "AXUnknown", identifier: "") == .other)
-precondition(NativeBannerTreePolicy.canHideAll(bannerCount: 1, containsDrawer: false, complete: true))
-precondition(NativeBannerTreePolicy.canHideAll(bannerCount: 2, containsDrawer: false, complete: true))
-precondition(!NativeBannerTreePolicy.canHideAll(bannerCount: 0, containsDrawer: false, complete: true))
-precondition(!NativeBannerTreePolicy.canHideAll(bannerCount: 1, containsDrawer: true, complete: true))
-precondition(!NativeBannerTreePolicy.canHideAll(bannerCount: 1, containsDrawer: false, complete: false))
+precondition(NativeBannerTreePolicy.marker(subrole: "AXNotificationCenterAlert",
+                                           identifier: "NotificationCenterHistory") == .drawer)
+precondition(NativeBannerTreePolicy.marker(subrole: "AXUnknown", identifier: "NotificationCenterWidgetList") == .drawer)
+precondition(NativeBannerTreePolicy.canPark(bannerCount: 1, containsStack: false))
+precondition(!NativeBannerTreePolicy.canPark(bannerCount: 2, containsStack: false))
+precondition(!NativeBannerTreePolicy.canPark(bannerCount: 0, containsStack: false))
+precondition(!NativeBannerTreePolicy.canPark(bannerCount: 1, containsStack: true))
+let notificationDisplays = [CGRect(x: 0, y: 0, width: 1440, height: 900),
+                            CGRect(x: -1280, y: -100, width: 1280, height: 800)]
+precondition(NativeBannerTreePolicy.isNearNotificationCenterMenu(pointer: CGPoint(x: 1410, y: 12), displays: notificationDisplays))
+precondition(NativeBannerTreePolicy.isNearNotificationCenterMenu(pointer: CGPoint(x: -30, y: -88), displays: notificationDisplays))
+precondition(!NativeBannerTreePolicy.isNearNotificationCenterMenu(pointer: CGPoint(x: 1410, y: 110), displays: notificationDisplays))
+precondition(!NativeBannerTreePolicy.isNearNotificationCenterMenu(pointer: CGPoint(x: 700, y: 12), displays: notificationDisplays))
 print("PASS: unconditional mode arming and structural banner/drawer policy.")
 
 
@@ -190,6 +198,26 @@ precondition(queue.enqueue([notification], now: queuedAt) == [notification])
 precondition(queue.configure(capacity: 1, maximumAge: 30, now: queuedAt.addingTimeInterval(31)) == [notification])
 print("PASS: early banner admission, overflow, discard, FIFO, source aliases and partial AX exit content.")
 print("PASS: event classification, SHM exclusion, source filtering, dropped/root events, strict banner matching, localized sources, truncated fields, off-screen geometry, hidden-preview safety and queue deduplication.")
+
+var verificationQueue = IslandNotificationQueue()
+verificationQueue.configure(capacity: 2, maximumAge: 30, now: queuedAt)
+precondition(verificationQueue.enqueue([notification, titleOnly], now: queuedAt) == [notification, titleOnly])
+let copyConfirmation = IslandNotification(id: IslandNotification.verificationCodePrefix + notification.id,
+    appIdentifier: notification.appIdentifier, title: notification.title, body: notification.body, date: queuedAt)
+precondition(copyConfirmation.showsVerificationCodeBadge && copyConfirmation.title == notification.title)
+var visibleNotification = notification
+visibleNotification.verificationCodeCopied = true
+precondition(visibleNotification.id == notification.id && visibleNotification.showsVerificationCodeBadge)
+precondition(visibleNotification.withoutPreview().title == nil && visibleNotification.withoutPreview().showsVerificationCodeBadge)
+verificationQueue.prioritizeVerificationCodeConfirmation(copyConfirmation, now: queuedAt)
+precondition(verificationQueue.enqueue([duo], now: queuedAt) == [duo])
+verificationQueue.configure(capacity: 2, maximumAge: 30, now: queuedAt)
+precondition(verificationQueue.notifications == [copyConfirmation, titleOnly, duo])
+precondition(verificationQueue.dequeueVerificationCodeConfirmation(now: queuedAt) == copyConfirmation)
+precondition(verificationQueue.dequeueVerificationCodeConfirmation(now: queuedAt) == nil)
+precondition(verificationQueue.dequeue(now: queuedAt) == titleOnly)
+precondition(verificationQueue.dequeue(now: queuedAt) == duo)
+print("PASS: verification copy feedback replaces the original and is prioritized without consuming ordinary FIFO capacity.")
 
 // Countdown completion retains the normal FIFO while awaiting confirmation.
 let alarm = IslandNotification(id: "countdown-test", appIdentifier: "com.jason.DynamicHelper",

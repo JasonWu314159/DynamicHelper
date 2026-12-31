@@ -35,7 +35,7 @@ struct IslandInteractionSettings: View {
             .disabled(displayHasNotch)
             Section("頂部工具列") {
                 Toggle("顯示音量控制", isOn: $volume)
-                Toggle("顯示遠端控制", isOn: $remote)
+                Toggle("顯示通用控制", isOn: $remote)
                 Toggle("顯示電池狀態", isOn: $battery)
                 Text("設定、首頁與鎖定按鈕固定保留。").font(.caption).foregroundStyle(.secondary)
             }

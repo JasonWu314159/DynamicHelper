@@ -48,7 +48,7 @@ struct RemoteControlHint: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(deviceName) 遠端控制中，按 Control Option Command U 解除")
+        .accessibilityLabel("\(deviceName) 通用控制中，按 Control Option Command U 解除")
     }
 
     private var shortcut: some View {

@@ -36,6 +36,8 @@ struct MenuView: View {
                 if showRemote {
                     MenuItemButton(systemName: "desktopcomputer.and.macbook",onTap: {appDelegate.showRemoteControlChooseWindow()}, width: 35)
                         .frame(width: IslandTypeManager.NotchHeight*1.1, height: IslandTypeManager.NotchHeight)
+                        .help(CompactActivityKind.remote.title)
+                        .accessibilityLabel(CompactActivityKind.remote.title)
                 }
                 
                 MenuItemButton(

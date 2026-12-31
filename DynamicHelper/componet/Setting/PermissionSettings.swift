@@ -44,7 +44,7 @@ private enum ManagedPermission: String, CaseIterable, Identifiable {
 
     var features: String {
         switch self {
-        case .inputControl: return "Windows 遠端控制、音量與亮度提示"
+        case .inputControl: return "通用控制、音量與亮度提示"
         case .inputMonitoring: return "遠端鍵鼠監聽、音量與亮度提示"
         case .accessibility: return "隱藏原生通知橫幅、加速通知偵測"
         case .notificationFiles: return "Mac 與 iPhone 通知讀取"
@@ -64,7 +64,7 @@ private enum ManagedPermission: String, CaseIterable, Identifiable {
             }
             return "讓 App 能攔截或送出全域鍵鼠事件。未授權時仍可使用其他小窗功能。"
         case .inputMonitoring:
-            return "監聽系統輸入事件，供遠端控制及自訂音量、亮度提示使用。"
+            return "監聽系統輸入事件，供通用控制及自訂音量、亮度提示使用。"
         case .accessibility:
             return "允許通知橫幅管理器與通知中心互動；不授權時仍可保留原生通知。"
         case .notificationFiles:

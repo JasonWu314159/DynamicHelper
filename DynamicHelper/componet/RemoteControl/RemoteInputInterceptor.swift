@@ -55,7 +55,7 @@ class RemoteInputInterceptor {
     @discardableResult
     private func failStart(_ message: String) -> Bool {
         if lastStartError != message {
-            print("❌ 遠端控制：\(message)")
+            print("❌ 通用控制：\(message)")
         }
         lastStartError = message
         return false
@@ -63,7 +63,7 @@ class RemoteInputInterceptor {
 
     func startContorl(edgeEntry: RemoteBoundaryEntry? = nil, onActivated: ((Bool) -> Void)? = nil) -> Bool {
         guard !isControling, !isStarting, inputWorker == nil else {
-            return failStart("已有遠端控制工作階段。")
+            return failStart("已有通用控制工作階段。")
         }
         guard let ConnectSocket = self.ConnectSocket else {
             return failStart("尚未建立連線。")
@@ -116,7 +116,7 @@ class RemoteInputInterceptor {
                 let success = self.finishStart(info: info, socket: ConnectSocket, edgeEntry: edgeEntry)
                 completion?(success)
             } else if ProcessInfo.processInfo.systemUptime >= deadline {
-                _ = self.failStart("無法取得前景焦點，已取消遠端控制。")
+                _ = self.failStart("無法取得前景焦點，已取消通用控制。")
                 self.stopControl()
             }
         }
@@ -205,7 +205,9 @@ class RemoteInputInterceptor {
         activeBroadcaster = nil
 
         let fileClipboard = RemoteFileTransfer.shared.begin(peer: info, socket: ConnectSocket)
-        if !fileClipboard, let copied = NSPasteboard.general.string(forType: .string) {
+        let pasteboard = NSPasteboard.general
+        if !fileClipboard, pasteboard.types?.contains(NotificationVerificationCode.pasteboardMarker) != true,
+           let copied = pasteboard.string(forType: .string) {
             // Windows uses a line-delimited parser. Embedded newlines would be
             // interpreted as separate protocol commands, so send one text line.
             let line = copied.replacingOccurrences(of: "\r\n", with: " ")

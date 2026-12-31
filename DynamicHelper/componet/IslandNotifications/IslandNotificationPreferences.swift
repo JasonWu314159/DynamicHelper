@@ -8,6 +8,8 @@ enum IslandNotificationPreferences {
     static let duringGameKey = "IslandNotifications.duringGame"
     static let newAppsEnabledKey = "IslandNotifications.newAppsEnabled"
     static let agentEnabledKey = "IslandNotifications.agentEnabled"
+    static let copyVerificationCodesKey = "IslandNotifications.copyVerificationCodes"
+    static var copyVerificationCodes: Bool { UserDefaults.standard.bool(forKey: copyVerificationCodesKey) }
     static let hideNativeBannerKey = "IslandNotifications.hideNativeBanner"
     static var hideNativeBanner: Bool { UserDefaults.standard.bool(forKey: hideNativeBannerKey) }
     static let nativeBannerModeKey = "IslandNotifications.nativeBannerMode"

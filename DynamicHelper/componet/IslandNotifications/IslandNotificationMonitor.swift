@@ -31,6 +31,7 @@ final class IslandNotificationMonitor: ObservableObject {
     private var readWork: DispatchWorkItem?
     private var readPending = false
     private var readPendingUrgent = false
+    private var verificationCodeTask: Task<Void, Never>?
     private lazy var bannerManager = NativeNotificationBannerManager { [weak self] message in
         guard IslandNotificationPreferences.hideNativeBanner else { return }
         self?.nativeBannerStatus = message
@@ -87,6 +88,8 @@ final class IslandNotificationMonitor: ObservableObject {
         readWork = nil
         readPending = false
         readPendingUrgent = false
+        verificationCodeTask?.cancel()
+        verificationCodeTask = nil
         lastNativeWakeLog = .distantPast
         bannerManager.end()
         generation = UUID()
@@ -218,12 +221,12 @@ final class IslandNotificationMonitor: ObservableObject {
         let token = generation
         let reader = self.reader
         let cutoff = max(startDate, Date().addingTimeInterval(-12))
-        let preview = UserDefaults.standard.bool(forKey: Self.previewKey)
+        let readText = UserDefaults.standard.bool(forKey: Self.previewKey) || IslandNotificationPreferences.copyVerificationCodes
         let source = IslandNotificationPreferences.source
         queue.async { [weak self] in
             // Only query the sources selected by the user.
-            let db = source == .remote ? nil : try? reader.readDatabase(since: cutoff, preview: preview)
-            let remote = source == .local ? nil : try? reader.readRemote(since: cutoff, preview: preview)
+            let db = source == .remote ? nil : try? reader.readDatabase(since: cutoff, preview: readText)
+            let remote = source == .local ? nil : try? reader.readRemote(since: cutoff, preview: readText)
             // SQLite returns newest first; reverse it to retain row order for ties.
             let list = Array((db ?? []).reversed()) + (remote ?? [])
             let dbOK = db != nil
@@ -272,7 +275,8 @@ final class IslandNotificationMonitor: ObservableObject {
                     // A newly discovered alias may inherit a muted preference.
                     self.appFilterChanged.send(())
                 }
-                let allowed = deliveries.filter { self.catalogue.allows($0) }.map { self.sanitized($0) }
+                let permitted = deliveries.filter { self.catalogue.allows($0) }
+                let allowed = permitted.map { self.sanitized($0) }
                 if !allowed.isEmpty {
                     #if DEBUG
                     if IslandNotificationPreferences.hideNativeBanner {
@@ -283,7 +287,43 @@ final class IslandNotificationMonitor: ObservableObject {
                     }
                     #endif
                     self.events.send(allowed)
+                    self.recognizeVerificationCode(in: permitted)
                 }
+            }
+        }
+    }
+
+    @MainActor
+    private func recognizeVerificationCode(in notifications: [IslandNotification]) {
+        guard IslandNotificationPreferences.copyVerificationCodes else { return }
+        let candidates = notifications.reversed().compactMap { notification -> (IslandNotification, NotificationVerificationCode.Candidate)? in
+            guard !catalogue.hidesPreview(notification),
+                  let candidate = NotificationVerificationCode.Candidate(title: notification.title, body: notification.body)
+            else { return nil }
+            return (notification, candidate)
+        }.prefix(4)
+        guard !candidates.isEmpty else { return }
+        verificationCodeTask?.cancel()
+        let token = generation
+        let pasteboard = NSPasteboard.general
+        let version = pasteboard.changeCount
+        verificationCodeTask = Task { @MainActor [weak self] in
+            for (notification, candidate) in candidates {
+                guard let self, !Task.isCancelled, generation == token, !locked,
+                      IslandNotificationPreferences.copyVerificationCodes,
+                      pasteboard.changeCount == version else { return }
+                guard let code = await NotificationVerificationCode.recognize(candidate) else { continue }
+                guard !Task.isCancelled, generation == token, !locked,
+                      IslandNotificationPreferences.copyVerificationCodes,
+                      Date().timeIntervalSince(notification.date) < 30 else { return }
+                guard catalogue.allows(notification), !catalogue.hidesPreview(notification) else { continue }
+                guard NotificationVerificationCode.copy(code, to: pasteboard, unchangedSince: version) else { return }
+                let original = sanitized(notification)
+                events.send([IslandNotification(id: IslandNotification.verificationCodePrefix + notification.id,
+                    appIdentifier: notification.appIdentifier, title: original.title, body: original.body,
+                    date: Date(), alternateAppIdentifier: notification.alternateAppIdentifier,
+                    sourceDisplayName: notification.sourceDisplayName)])
+                return
             }
         }
     }
@@ -294,7 +334,7 @@ final class IslandNotificationMonitor: ObservableObject {
               !IslandNotificationPreferences.hideAllNativeBanners else { return }
         let eligible = admitted.filter {
             !$0.requiresAcknowledgement && !$0.isAgendaReminder && !$0.isAgentNotification &&
-                !$0.id.hasPrefix("test-") && allows($0)
+                !$0.isVerificationCodeConfirmation && !$0.id.hasPrefix("test-") && allows($0)
         }.map { sanitized($0) }
         bannerManager.present(eligible)
     }
@@ -307,7 +347,7 @@ final class IslandNotificationMonitor: ObservableObject {
 
     func didPresent(_ notification: IslandNotification) {
         guard !notification.requiresAcknowledgement, !notification.isAgendaReminder,
-              !notification.isAgentNotification else { return }
+              !notification.isAgentNotification, !notification.isVerificationCodeConfirmation else { return }
         guard !locked, UserDefaults.standard.bool(forKey: Self.enabledKey),
               IslandNotificationPreferences.hideNativeBanner,
               !IslandNotificationPreferences.hideAllNativeBanners, allows(notification) else { return }
@@ -377,6 +417,10 @@ final class IslandNotificationMonitor: ObservableObject {
 
     func allows(_ notification: IslandNotification) -> Bool {
         if notification.isAgentNotification { return !locked && IslandNotificationPreferences.agentEnabled }
+        if notification.isVerificationCodeConfirmation {
+            return !locked && IslandNotificationPreferences.copyVerificationCodes &&
+                !catalogue.hidesPreview(notification) && catalogue.allows(notification)
+        }
         if notification.isAgendaReminder {
             let preferences = AgendaReminderPreferences.current
             return preferences.enabled && EKEventStore.authorizationStatus(for: .event) == .fullAccess &&

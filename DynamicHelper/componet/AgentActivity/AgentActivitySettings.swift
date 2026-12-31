@@ -68,6 +68,7 @@ struct AgentActivitySettings: View {
             將工作開始、要求核准命令／等待人工確認、回合結束和中斷分別對應到下方的 running、waiting（或 task request）、ended、interrupted 指令，沿用同一任務的識別碼。只設定工具有明確提供的事件。如果工具需要我審核或信任新的 hook，請告訴我在哪裡確認。
             如果你的環境沒有這類機制，或目前無法設定，就在工作開始、要求核准命令、結束或中斷時直接執行對應指令。有具體成果時，可以另外發送附摘要的完成通知。
             若 DynamicHelper 無法自動辨識你的 App 圖示，可在指令最後加上 --icon '/Applications/MyAgent.app' 或 Bundle ID。
+            若你知道本機 Agent 程序的 PID，可在 running、waiting 或 task request 指令後加上 --pid AGENT_PID。請使用實際執行任務的 Agent 程序，避免使用只負責發送指令的短命 shell。DynamicHelper 會在該程序退出後收起狀態。若無法提供 PID，狀態會在最後一次更新後 30 分鐘收起。長任務請在到期前用相同識別碼重新回報目前狀態。
 
             啟動任務或更新說明（藍色旋轉高光環）：
             \(command) task update MyAgent my-session my-turn running '正在檢查版面'

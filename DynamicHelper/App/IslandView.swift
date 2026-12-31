@@ -553,6 +553,10 @@ struct IslandView: View {
             }
             return
         }
+        if batch.count == 1, let confirmation = batch.first, let sourceID = confirmation.verificationCodeSourceID {
+            showVerificationCodeConfirmation(confirmation, sourceID: sourceID)
+            return
+        }
         if !awaitingNotificationAcknowledgement && !batch.contains(where: { $0.requiresAcknowledgement }) {
             configureNotificationQueue()
         }
@@ -567,6 +571,31 @@ struct IslandView: View {
         if canPresentCompactHint,
            IslandNotificationPreferences.allowsPlayback(music: musicMonitor.isPlaying, game: frontAppMonitor.isFrontAppGame) {
             notifications.didAccept(admitted)
+        }
+        advanceCompactHints()
+    }
+
+    private func showVerificationCodeConfirmation(_ confirmation: IslandNotification, sourceID: String) {
+        guard notifications.allows(confirmation) else { return }
+        notifications.didCompletePresentation(id: sourceID)
+        if var current = notificationPreview, current.id == sourceID {
+            notificationQueue.remove { $0.id == sourceID || $0.isVerificationCodeConfirmation }
+            notificationDismissWork?.cancel()
+            notificationDismissWork = nil
+            notificationFadingOut = false
+            current.verificationCodeCopied = true
+            notificationPreview = notifications.sanitized(current)
+            startNotificationTimerIfNeeded()
+            return
+        }
+        notificationQueue.prioritizeVerificationCodeConfirmation(confirmation)
+        if notificationPreview?.isVerificationCodeConfirmation == true {
+            notificationDismissWork?.cancel()
+            notificationDismissWork = nil
+            if let replacement = notificationQueue.dequeueVerificationCodeConfirmation() {
+                presentNotification(replacement)
+            }
+            return
         }
         advanceCompactHints()
     }
@@ -694,6 +723,11 @@ struct IslandView: View {
         }
         configureNotificationQueue()
         notifications.didDiscard(notificationQueue.remove { !notifications.allows($0) })
+        // A copy confirmation is action feedback, independent of ordinary notification playback.
+        if let confirmation = notificationQueue.dequeueVerificationCodeConfirmation() {
+            presentNotification(confirmation)
+            return true
+        }
         if allowsNotificationPlayback,
            let notificationTime = notificationQueue.nextQueuedAt(),
            pendingCompactHints.first.map({ notificationTime <= $0.queuedAt }) ?? true,
@@ -714,8 +748,13 @@ struct IslandView: View {
     }
 
     private func advanceNotificationQueue(acknowledgementOnly: Bool = false) -> Bool {
-        let current = pendingTargetType ?? island.getNowIslandType()
         guard let notification = notificationQueue.dequeue(acknowledgementOnly: acknowledgementOnly) else { return false }
+        presentNotification(notification)
+        return true
+    }
+
+    private func presentNotification(_ notification: IslandNotification) {
+        let current = pendingTargetType ?? island.getNowIslandType()
         if notification.requiresAcknowledgement, current.level >= IslandTypeManager.StandardSizeLevel {
             notificationReturnType = current
         }
@@ -733,7 +772,6 @@ struct IslandView: View {
             if notificationPreview.isAgendaReminder { AgendaReminderCoordinator.shared.didPresent(notificationPreview) }
         }
         startNotificationTimerIfNeeded()
-        return true
     }
 
     private func startNotificationTimerIfNeeded() {

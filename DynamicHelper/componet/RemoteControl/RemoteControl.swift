@@ -111,7 +111,7 @@ struct RemoteControlChooseView: View {
                             .foregroundStyle(permissions.canPost ? Color.secondary : Color.orange)
                     }
                     .buttonStyle(.borderless)
-                    .help("⌃⌥⌘U 快速切換 · 檢查遠端控制所需的 macOS 權限")
+                    .help("⌃⌥⌘U 快速切換 · 檢查通用控制所需的 macOS 權限")
                     Button { showFileTransfers = true } label: {
                         Label("檔案傳輸", systemImage: "arrow.left.arrow.right")
                     }.buttonStyle(.borderless)
@@ -385,7 +385,7 @@ struct RemoteControlChooseView: View {
         let accepted = interceptor.startContorl(onActivated: { success in
             awaitingActivation = false
             if success { appDelegate.closeRemoteControlChooseWindow() }
-            else { error = interceptor.lastStartError ?? "遠端控制已取消。" }
+            else { error = interceptor.lastStartError ?? "通用控制已取消。" }
         })
         if interceptor.isControling {
             awaitingActivation = false
@@ -405,7 +405,7 @@ private struct RemoteControlPermissionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("遠端控制權限", systemImage: "hand.raised")
+            Label("通用控制權限", systemImage: "hand.raised")
                 .font(.title2.weight(.semibold))
             Text("控制 Windows 時，DynamicHelper 需要攔截鍵盤及滑鼠事件，避免同一份輸入也作用在 Mac 上。")
                 .foregroundStyle(.secondary)
@@ -627,7 +627,7 @@ extension AppDelegate {
                 backing: .buffered,
                 defer: false)
             
-            window.title = "遠端控制"
+            window.title = "通用控制"
             window.minSize = CGSize(width: 740, height: 600)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: RemoteControlChooseView(appDelegate: self))

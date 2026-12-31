@@ -8,7 +8,7 @@ enum CompactActivityKind: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .music: return "音樂播放"
-        case .remote: return "遠端控制"
+        case .remote: return "通用控制"
         case .game: return "遊戲效能監控"
         case .countdown: return "倒數計時"
         case .agent: return "Agent 任務"

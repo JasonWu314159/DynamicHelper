@@ -22,7 +22,7 @@ struct IslandNotificationQueue {
         var ordinary = 0
         let limit = self.capacity
         pending.removeAll { entry in
-            guard !entry.retainedUntilPresented else { return false }
+            guard !entry.retainedUntilPresented, !entry.notification.isVerificationCodeConfirmation else { return false }
             ordinary += 1
             return ordinary > limit
         }
@@ -52,11 +52,25 @@ struct IslandNotificationQueue {
         for notification in notifications {
             guard ids.insert(notification.id).inserted else { continue }
             retain = retain || notification.requiresAcknowledgement
-            guard retain || pending.filter({ !$0.retainedUntilPresented }).count < capacity else { continue }
+            guard retain || pending.filter({
+                !$0.retainedUntilPresented && !$0.notification.isVerificationCodeConfirmation
+            }).count < capacity else { continue }
             pending.append(Entry(notification: notification, queuedAt: now, retainedUntilPresented: retain))
             admitted.append(notification)
         }
         return admitted
+    }
+
+    mutating func prioritizeVerificationCodeConfirmation(_ confirmation: IslandNotification, now: Date = Date()) {
+        guard let sourceID = confirmation.verificationCodeSourceID else { return }
+        remove { $0.id == sourceID || $0.isVerificationCodeConfirmation }
+        pending.insert(Entry(notification: confirmation, queuedAt: now, retainedUntilPresented: false), at: 0)
+    }
+
+    mutating func dequeueVerificationCodeConfirmation(now: Date = Date()) -> IslandNotification? {
+        prune(now: now)
+        guard pending.first?.notification.isVerificationCodeConfirmation == true else { return nil }
+        return pending.removeFirst().notification
     }
 
     // Arbitration can compare arrival order without consuming the notification.

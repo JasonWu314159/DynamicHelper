@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>用 Mac 鍵盤滑鼠控制 Windows｜DynamicHelper 設定教學</title>
+  <meta name="description" content="用 DynamicHelper 和 DynamicBridge 在同一個區域網路內，以 Mac 鍵盤滑鼠控制 Windows。包含下載、配對、游標跨螢幕與切回 Mac 的步驟。">
+  <link rel="canonical" href="https://jasonwu314159.github.io/DynamicHelper/zh-hant/windows-control/">
+  <link rel="alternate" hreflang="en" href="https://jasonwu314159.github.io/DynamicHelper/windows-control/">
+  <link rel="alternate" hreflang="zh-Hant" href="https://jasonwu314159.github.io/DynamicHelper/zh-hant/windows-control/">
+  <link rel="alternate" hreflang="x-default" href="https://jasonwu314159.github.io/DynamicHelper/windows-control/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="用 Mac 鍵盤滑鼠控制 Windows｜DynamicHelper 設定教學">
+  <meta property="og:description" content="用 DynamicHelper 和 DynamicBridge 在同一個區域網路內，以 Mac 鍵盤滑鼠控制 Windows。包含下載、配對、游標跨螢幕與切回 Mac 的步驟。">
+  <meta property="og:url" content="https://jasonwu314159.github.io/DynamicHelper/zh-hant/windows-control/">
+  <meta property="og:image" content="https://jasonwu314159.github.io/DynamicHelper/assets/dynamichelper.png">
+  <link rel="icon" href="../../assets/dynamichelper.png">
+  <link rel="stylesheet" href="../../assets/site.css">
+</head>
+<body>
+  <header class="container topbar">
+    <a class="brand" href="../">DynamicHelper</a>
+    <nav aria-label="網站導覽">
+      <a href="../../windows-control/" hreflang="en"><span lang="en">English</span></a>
+      <a href="https://github.com/JasonWu314159/DynamicHelper">GitHub</a>
+    </nav>
+  </header>
+  <main class="container guide">
+    <h1>用 Mac 鍵盤滑鼠控制 Windows</h1>
+    <p class="lead">DynamicHelper 的「通用控制」讓你用連在 Mac 上的鍵盤和滑鼠，在 Mac 與 Windows 電腦之間切換。</p>
+    <div class="actions">
+      <a class="button" href="https://github.com/JasonWu314159/DynamicHelper/releases/latest">下載 Mac 版</a>
+      <a class="button secondary" href="https://github.com/JasonWu314159/DynamicBridge/releases/latest">下載 Windows 用戶端</a>
+    </div>
+    <p class="requirements">需要 macOS 15 或更新版本、Windows x64 用戶端，以及同一個受信任的區域網路。</p>
+    <section>
+      <h2>設定通用控制</h2>
+      <ol>
+        <li><h3>安裝兩端程式</h3><p>在 Mac 解壓縮並開啟 DynamicHelper。在 Windows 下載頁的 Assets 區域找到 DynamicBridge 安裝程式並執行。</p></li>
+        <li><h3>連線到 Windows 電腦</h3><p>將兩台電腦連到同一個區域網路。在 Mac 動態島開啟「通用控制」，或按 <kbd>⌃⌥⌘U</kbd>。依設定視窗授予所需的輸入權限，再選擇你的 Windows 電腦。</p></li>
+        <li><h3>把游標移過螢幕邊緣</h3><p>啟用游標跨界，並依桌上的實際位置排列螢幕。游標移過指定的邊緣就能操作 Windows。按 <kbd>⌥⌘Esc</kbd> 或 <kbd>⌃⌥⌘U</kbd> 可切回 Mac。</p></li>
+      </ol>
+    </section>
+    <section>
+      <h2>共享檔案與剪貼簿文字</h2>
+      <p>共享檔案拖曳區和 CopyBook 文字同步需要兩端版本相容。Windows 連線時可能立即同步檔案架上的項目和近期剪貼簿文字，請只在信任的區域網路使用。</p>
+      <a href="https://github.com/JasonWu314159/DynamicBridge#readme">DynamicBridge 安裝與疑難排解</a>
+    </section>
+  </main>
+  <footer class="container footer">
+    <a href="https://github.com/JasonWu314159/DynamicHelper">GitHub 專案</a>
+    <a href="https://github.com/JasonWu314159/DynamicHelper/releases">版本說明</a>
+  </footer>
+</body>
+</html>

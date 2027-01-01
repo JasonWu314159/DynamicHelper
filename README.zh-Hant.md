@@ -1,6 +1,6 @@
 # DynamicHelper — Mac 動態島
 
-[English](README.en.md) · [繁體中文](README.zh-Hant.md)
+[官方網站](https://jasonwu314159.github.io/DynamicHelper/zh-hant/) · [English](README.en.md) · [繁體中文](README.zh-Hant.md)
 
 DynamicHelper 把 iPhone 風格的動態島帶到 Mac。把游標移到螢幕頂端，就能控制音樂、查看剪貼簿歷史，或拖放檔案暫存。
 
@@ -74,7 +74,7 @@ dynamichelper="$HOME/Applications/DynamicHelper.app/Contents/MacOS/DynamicHelper
 
 ## 連線到 Windows
 
-1. 將兩台電腦連到同一個受信任的區域網路，依照 [Windows 用戶端指南](WindowsRemoteClient/README.md) 編譯並安裝 x64 用戶端。
+1. 將兩台電腦連到同一個受信任的區域網路，下載並安裝 [DynamicBridge Windows x64 用戶端](https://github.com/JasonWu314159/DynamicBridge/releases/latest)。
 2. 從 Mac 動態島開啟通用控制，或按 **⌃⌥⌘U**，然後選擇 Windows 電腦。若要讓游標跨界，請啟用該功能並調整螢幕排列。
 3. 控制 Windows 時，按 **⌥⌘Esc** 或 **⌃⌥⌘U** 即可返回 Mac。
 

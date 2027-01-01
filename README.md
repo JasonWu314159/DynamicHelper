@@ -1,6 +1,6 @@
 # DynamicHelper — Dynamic Island for macOS
 
-[English](README.en.md) · [繁體中文｜Mac 動態島與 Windows 鍵鼠控制](README.zh-Hant.md)
+[Official website](https://jasonwu314159.github.io/DynamicHelper/) · [English](README.en.md) · [繁體中文｜Mac 動態島與 Windows 鍵鼠控制](README.zh-Hant.md)
 
 DynamicHelper brings an iPhone-style Dynamic Island to your Mac. Hover at the top of the screen for media controls, clipboard history, and a drag-and-drop file shelf.
 
@@ -74,7 +74,7 @@ Local agents can send a completion summary or reminder through the island's noti
 
 ## Connect a Windows PC
 
-1. Put both computers on the same trusted local network. Build and install the Windows x64 companion using the [Windows client guide](WindowsRemoteClient/README.md).
+1. Put both computers on the same trusted local network. Download and install the [DynamicBridge Windows x64 companion](https://github.com/JasonWu314159/DynamicBridge/releases/latest).
 2. On the Mac, open Universal Control from the island or press **⌃⌥⌘U**. Select your PC. Enable pointer crossing and arrange the displays if you want to switch at a screen edge.
 3. Press **⌥⌘Esc** or **⌃⌥⌘U** to return to the Mac while controlling Windows.
 

@@ -1,10 +1,12 @@
-# DynamicHelper
+# DynamicHelper — Dynamic Island for macOS
 
-[English](README.en.md) · [繁體中文](README.zh-Hant.md)
+[English](README.en.md) · [繁體中文｜Mac 動態島與 Windows 鍵鼠控制](README.zh-Hant.md)
 
-![DynamicHelper app icon](icon_512x512.png)
+DynamicHelper brings an iPhone-style Dynamic Island to your Mac. Hover at the top of the screen for media controls, clipboard history, and a drag-and-drop file shelf.
 
-DynamicHelper brings an iPhone-style Dynamic Island to macOS. Hover near the top of the display to open media controls, clipboard history, a file shelf, and system tools. It adapts to different displays and works across macOS Spaces.
+**Use your Mac keyboard and mouse to control a Windows PC.** With Universal Control and the Windows companion on the same local network, move your pointer across the screen edge to switch computers and share files and clipboard content.
+
+Requires macOS 15 or later. [Download for Mac](https://github.com/JasonWu314159/DynamicHelper/releases/latest) · [Set up Mac-to-Windows control](#connect-a-windows-pc) · [Build from source](#build-and-run-on-mac)
 
 ## Features
 

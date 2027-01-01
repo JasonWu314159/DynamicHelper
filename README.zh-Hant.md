@@ -1,10 +1,12 @@
-# DynamicHelper
+# DynamicHelper — Mac 動態島
 
 [English](README.en.md) · [繁體中文](README.zh-Hant.md)
 
-![DynamicHelper App 圖示](icon_512x512.png)
+DynamicHelper 把 iPhone 風格的動態島帶到 Mac。把游標移到螢幕頂端，就能控制音樂、查看剪貼簿歷史，或拖放檔案暫存。
 
-DynamicHelper 把 iPhone 的動態島帶到 macOS。把游標移到螢幕頂端，就能使用音樂控制、剪貼簿歷史、檔案拖曳區與系統工具。視窗會依螢幕調整位置與大小，並支援 macOS 桌面空間（Spaces）。
+**用 Mac 鍵盤和滑鼠控制 Windows 電腦。** 在同一個區域網路上搭配 Windows 用戶端使用「通用控制」，就能把游標移過螢幕邊緣切換電腦，並共享檔案與剪貼簿內容。
+
+需要 macOS 15 或更新版本。[下載 Mac 版](https://github.com/JasonWu314159/DynamicHelper/releases/latest) · [設定 Mac 與 Windows 通用控制](#連線到-windows) · [從原始碼編譯](#在-mac-上編譯與執行)
 
 ## 功能
 
